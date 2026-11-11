@@ -70,6 +70,63 @@ pub struct DiscordAuditEmitter {
     staff_list: Arc<StaffList>,
     watched_users: Arc<WatchedEntities>,
     playerlists: Arc<tokio::sync::Mutex<HashMap<String, PlayerListState>>>,
+    outbox: Arc<Outbox>,
+}
+
+/// One post on its way to Discord.
+struct Outgoing {
+    event: String,
+    channel_id: ChannelId,
+    message: CreateMessage,
+    log: bool,
+}
+
+/// Posts waiting for Discord, sent in order by one background task.
+///
+/// The log listener handles one line at a time and used to wait for each
+/// post to be accepted. Discord accepts about five messages per five seconds
+/// in a channel and serenity waits out the rest, so walking into a full
+/// instance left the join checks for the last players -- watched-user
+/// call-outs, auto-ban -- queued behind a minute of join posts for the first.
+#[derive(Default)]
+struct Outbox {
+    sender: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Outgoing>>,
+    waiting: std::sync::atomic::AtomicUsize,
+    overflowing: std::sync::atomic::AtomicBool,
+}
+
+/// Posts allowed to wait at once. Past this Discord is so far behind that a
+/// post would arrive too late to mean anything, and the queue must not grow
+/// without limit while it is unreachable.
+const OUTBOX_LIMIT: usize = 500;
+
+async fn deliver(
+    mut posts: tokio::sync::mpsc::UnboundedReceiver<Outgoing>,
+    http: SharedHttp,
+    outbox: Arc<Outbox>,
+) {
+    use std::sync::atomic::Ordering;
+    while let Some(post) = posts.recv().await {
+        outbox.waiting.fetch_sub(1, Ordering::Relaxed);
+        let readable = DiscordAuditEmitter::readable_event(&post.event);
+        let Some(http) = http.read().await.clone() else {
+            tracing::debug!(
+                "Nothing sent to Discord for \"{readable}\" — the connection to Discord dropped before its turn came"
+            );
+            continue;
+        };
+        match post.channel_id.send_message(&http, post.message).await {
+            Ok(sent) => {
+                if post.log {
+                    tracing::info!("{} ({}/{})", post.event.replace('.', " "), post.channel_id, sent.id);
+                }
+            }
+            Err(err) => tracing::warn!(
+                "Could not post \"{readable}\" to Discord channel {}: {err}",
+                post.channel_id
+            ),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -104,6 +161,7 @@ impl DiscordAuditEmitter {
             staff_list,
             watched_users,
             playerlists: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            outbox: Arc::new(Outbox::default()),
         }
     }
 
@@ -130,7 +188,7 @@ impl DiscordAuditEmitter {
         location: Option<&str>,
         message: CreateMessage,
     ) {
-        let Some(http) = self.http.read().await.clone() else {
+        if self.http.read().await.is_none() {
             // Not connected to Discord; Java's `jda == null` guard.
             //
             // An event that goes nowhere is the hardest kind of problem to
@@ -141,7 +199,7 @@ impl DiscordAuditEmitter {
                 Self::readable_event(audit_ex.0)
             );
             return;
-        };
+        }
         let Some(mut channel_id) = self.configured_channel(audit_ex.0, secret) else {
             tracing::debug!(
                 "Nothing sent to Discord for \"{}\" — no channel is set for it",
@@ -166,16 +224,31 @@ impl DiscordAuditEmitter {
             }
         }
 
-        match channel_id.send_message(&http, message).await {
-            Ok(sent) => {
-                if log {
-                    tracing::info!("{} ({}/{})", audit_ex.0.replace('.', " "), channel_id, sent.id);
-                }
+        // Hand the post over rather than waiting for Discord to accept it;
+        // see `Outbox`.
+        use std::sync::atomic::Ordering;
+        if self.outbox.waiting.load(Ordering::Relaxed) >= OUTBOX_LIMIT {
+            if !self.outbox.overflowing.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "Discord is {OUTBOX_LIMIT} posts behind, so instance events are being left out until it catches up"
+                );
             }
-            Err(err) => tracing::warn!(
-                "Could not post \"{}\" to Discord channel {channel_id}: {err}",
+            return;
+        }
+        self.outbox.overflowing.store(false, Ordering::Relaxed);
+        let sender = self.outbox.sender.get_or_init(|| {
+            let (sender, posts) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(deliver(posts, self.http.clone(), self.outbox.clone()));
+            sender
+        });
+        self.outbox.waiting.fetch_add(1, Ordering::Relaxed);
+        let post = Outgoing { event: audit_ex.0.to_string(), channel_id, message, log };
+        if sender.send(post).is_err() {
+            self.outbox.waiting.fetch_sub(1, Ordering::Relaxed);
+            tracing::warn!(
+                "Could not queue \"{}\" for Discord: the task that sends posts has stopped",
                 Self::readable_event(audit_ex.0)
-            ),
+            );
         }
     }
 
@@ -295,26 +368,17 @@ impl DiscordAuditEmitter {
     }
 
     fn playerlist_embed(&self, players: &[PlayerListEntry]) -> CreateEmbed {
-        let present = players.iter().filter(|player| !player.left).count();
-        let left = players.len().saturating_sub(present);
-        let mut description = if players.is_empty() {
-            "*No players yet*".to_string()
-        } else {
-            let mut text = format!("**{present} present{}**\n\n", if left == 0 { String::new() } else { format!(" · {left} left") });
-            for player in players.iter().filter(|player| !player.left) {
-                self.push_player_line(&mut text, player, false);
-            }
-            if left > 0 {
-                text.push_str("\n*Left:*\n");
-                for player in players.iter().filter(|player| player.left) {
-                    self.push_player_line(&mut text, player, true);
-                }
-            }
-            text
+        let lines = |left: bool| -> Vec<PlayerLine> {
+            players
+                .iter()
+                .filter(|player| player.left == left)
+                .map(|player| PlayerLine {
+                    full: self.player_line(player, false),
+                    compact: self.player_line(player, true),
+                })
+                .collect()
         };
-        if description.chars().count() > 4_000 {
-            description = description.chars().take(3_999).collect::<String>() + "…";
-        }
+        let description = layout_playerlist(&lines(false), &lines(true));
         CreateEmbed::new()
             .title("Live Player List")
             .description(description)
@@ -322,25 +386,31 @@ impl DiscordAuditEmitter {
             .timestamp(serenity::model::Timestamp::now())
     }
 
-    fn push_player_line(&self, text: &mut String, player: &PlayerListEntry, left: bool) {
-        if left { text.push_str("~~"); }
+    /// One player's line. The compact form keeps who they are and when they
+    /// joined, and drops the profile link, avatar and watch note -- the
+    /// link alone is about seventy characters of every full line.
+    fn player_line(&self, player: &PlayerListEntry, compact: bool) -> String {
+        let mut text = String::new();
+        if player.left { text.push_str("~~"); }
         if self.staff_list.is_id(&player.user_id) { text.push_str("⭐ "); }
         let watched = self.watched_users.get_watched_entity(&player.user_id);
         if watched.is_some() { text.push_str("⚠️ "); }
-        text.push_str(&format!(
-            "[{}]({}) · <t:{}:R>",
-            escape_markdown(&player.display_name),
-            user_link(&player.user_id),
-            player.joined_at.and_utc().timestamp(),
-        ));
-        if let Some(avatar) = player.avatar_name.as_deref().filter(|name| !name.is_empty()) {
-            text.push_str(&format!(" · *{}*", escape_markdown(avatar)));
+        let name = escape_markdown(&player.display_name);
+        let joined = player.joined_at.and_utc().timestamp();
+        if compact {
+            text.push_str(&format!("{name} · <t:{joined}:R>"));
+        } else {
+            text.push_str(&format!("[{name}]({}) · <t:{joined}:R>", user_link(&player.user_id)));
+            if let Some(avatar) = player.avatar_name.as_deref().filter(|name| !name.is_empty()) {
+                text.push_str(&format!(" · *{}*", escape_markdown(avatar)));
+            }
+            if let Some(message) = watched.and_then(|watched| watched.message).filter(|message| !message.is_empty()) {
+                text.push_str(&format!(" — {}", escape_markdown(&message)));
+            }
         }
-        if let Some(message) = watched.and_then(|watched| watched.message).filter(|message| !message.is_empty()) {
-            text.push_str(&format!(" — {}", escape_markdown(&message)));
-        }
-        if left { text.push_str("~~"); }
+        if player.left { text.push_str("~~"); }
         text.push('\n');
+        text
     }
 
     fn requesting_email(&self) -> Option<String> {
@@ -383,6 +453,72 @@ impl DiscordAuditEmitter {
             CreateMessage::new().embed(embed),
         )
         .await;
+    }
+}
+
+/// One player-list line in both of its forms; see
+/// [`DiscordAuditEmitter::player_line`].
+struct PlayerLine {
+    full: String,
+    compact: String,
+}
+
+/// The most Discord shows in an embed description is 4096 characters.
+const PLAYERLIST_LIMIT: usize = 4_000;
+
+/// Lays the player list out so that everybody present is on it.
+///
+/// A full line is over a hundred characters, so the description filled at
+/// around thirty players and the rest of a forty-to-eighty person instance
+/// was cut off, sometimes through the middle of a link. In order of
+/// preference: every line in full; the people present in full and as many
+/// of those who left as fit; the people present in compact form. Only whole
+/// lines are ever left out, and the list says how many.
+fn layout_playerlist(present: &[PlayerLine], left: &[PlayerLine]) -> String {
+    if present.is_empty() && left.is_empty() {
+        return "*No players yet*".to_string();
+    }
+    let header = format!(
+        "**{} present{}**\n\n",
+        present.len(),
+        if left.is_empty() { String::new() } else { format!(" · {} left", left.len()) }
+    );
+    let size = |text: &str| text.chars().count();
+    let present_in_full: usize = present.iter().map(|line| size(&line.full)).sum();
+    let compact = size(&header) + present_in_full > PLAYERLIST_LIMIT;
+    let form = |line: &PlayerLine| -> String {
+        if compact { line.compact.clone() } else { line.full.clone() }
+    };
+    let mut text = header;
+    push_fitting(&mut text, present.iter().map(form).collect(), "more present");
+    if !left.is_empty() {
+        const HEADING: &str = "\n*Left:*\n";
+        // Room for the heading and at least a line's worth, or leave the
+        // section out: the count of who left is already in the header.
+        if size(&text) + size(HEADING) + 80 <= PLAYERLIST_LIMIT {
+            text.push_str(HEADING);
+            push_fitting(&mut text, left.iter().map(form).collect(), "more who left");
+        }
+    }
+    text
+}
+
+/// Appends whole lines while they fit, then says how many did not.
+fn push_fitting(text: &mut String, lines: Vec<String>, what: &str) {
+    // Room kept back for the "…and N more" line itself.
+    const NOTE_ROOM: usize = 40;
+    let mut used = text.chars().count();
+    let total = lines.len();
+    for (index, line) in lines.into_iter().enumerate() {
+        let length = line.chars().count();
+        let last = index + 1 == total;
+        let room = if last { PLAYERLIST_LIMIT } else { PLAYERLIST_LIMIT - NOTE_ROOM };
+        if used + length > room {
+            text.push_str(&format!("*…and {} {what}*\n", total - index));
+            return;
+        }
+        text.push_str(&line);
+        used += length;
     }
 }
 
@@ -769,6 +905,62 @@ mod tests {
             launch_link("wrld_x:1234~group(grp_y)~region(us)"),
             "https://vrchat.com/home/launch?worldId=wrld_x&instanceId=1234~group(grp_y)~region(us)"
         );
+    }
+
+    fn lines(count: usize, left: bool) -> Vec<PlayerLine> {
+        (0..count)
+            .map(|index| {
+                let strike = if left { "~~" } else { "" };
+                PlayerLine {
+                    full: format!(
+                        "{strike}[Player Number {index:02}](https://vrchat.com/home/user/usr_00000000-0000-0000-0000-0000000000{index:02}) · <t:1794400000:R> · *Some Avatar Name*{strike}\n"
+                    ),
+                    compact: format!("{strike}Player Number {index:02} · <t:1794400000:R>{strike}\n"),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_small_instance_keeps_every_line_in_full() {
+        let text = layout_playerlist(&lines(10, false), &lines(3, true));
+        assert!(text.starts_with("**10 present · 3 left**"));
+        assert_eq!(text.matches("https://vrchat.com/home/user/").count(), 13);
+        assert!(!text.contains("more"));
+    }
+
+    #[test]
+    fn everyone_present_in_a_full_instance_is_on_the_list() {
+        let text = layout_playerlist(&lines(80, false), &lines(40, true));
+        assert!(text.chars().count() <= PLAYERLIST_LIMIT);
+        for index in 0..80 {
+            assert!(text.contains(&format!("Player Number {index:02} ·")), "player {index} is missing");
+        }
+        // Whatever was left out went as whole lines, and is counted.
+        assert!(text.contains("more who left*"));
+        assert!(text.ends_with('\n'));
+        assert_eq!(text.matches("~~").count() % 2, 0, "a struck-through line was cut in half");
+    }
+
+    #[test]
+    fn people_who_left_give_way_before_the_people_present_lose_their_links() {
+        let text = layout_playerlist(&lines(25, false), &lines(60, true));
+        assert!(text.chars().count() <= PLAYERLIST_LIMIT);
+        assert!(text.contains("[Player Number 24](https://"), "present lines stay in full");
+        assert!(text.contains("more who left*"));
+    }
+
+    #[test]
+    fn a_list_too_long_even_in_compact_form_says_how_many_are_missing() {
+        let huge: Vec<PlayerLine> = lines(99, false).into_iter().chain(lines(99, false)).chain(lines(99, false)).collect();
+        let text = layout_playerlist(&huge, &[]);
+        assert!(text.chars().count() <= PLAYERLIST_LIMIT);
+        assert!(text.contains("more present*"));
+    }
+
+    #[test]
+    fn an_empty_instance_says_so() {
+        assert_eq!(layout_playerlist(&[], &[]), "*No players yet*");
     }
 
     #[test]
