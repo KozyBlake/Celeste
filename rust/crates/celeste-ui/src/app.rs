@@ -9265,13 +9265,15 @@ impl CelesteApp {
                 .max_height(available_height.max(80.0))
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
-                    for line in self.state.cli_log() {
-                        ui.label(
-                            egui::RichText::new(&line.0)
-                                .monospace()
-                                .color(crate::theme::TEXT_DIM),
-                        );
-                    }
+                    self.state.with_cli_log(|lines| {
+                        for line in lines {
+                            ui.label(
+                                egui::RichText::new(&line.0)
+                                    .monospace()
+                                    .color(crate::theme::TEXT_DIM),
+                            );
+                        }
+                    });
                 });
         });
         ui.add_space(8.0);

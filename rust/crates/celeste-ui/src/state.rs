@@ -56,6 +56,14 @@ pub struct UiStateInner {
     pub tts_enabled: bool,
 }
 
+/// How many console lines are kept. The console used to keep every line for
+/// as long as Celeste ran -- a join, a leave and every video anyone loads --
+/// and the tab lays out each of them on every frame it is open, so both the
+/// memory held and the cost of drawing grew for the whole session.
+pub const CLI_LOG_LIMIT: usize = 2_000;
+/// How far past the limit the console may run before it is trimmed back.
+const CLI_LOG_TRIM: usize = 200;
+
 /// Cheap to clone (an `Arc` internally) so the render loop, the log-event
 /// pipeline and background tasks can all hold a handle.
 #[derive(Clone)]
@@ -327,11 +335,21 @@ impl UiState {
 
     /// Port of `appendCliOutput`.
     pub fn append_cli_output(&self, text: impl Into<String>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).cli_log.push(CliLine(text.into()));
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cli_log.push(CliLine(text.into()));
+        // Trimmed in blocks rather than a line at a time, so a busy
+        // instance is not shifting the whole list on every append.
+        if inner.cli_log.len() >= CLI_LOG_LIMIT + CLI_LOG_TRIM {
+            let excess = inner.cli_log.len() - CLI_LOG_LIMIT;
+            inner.cli_log.drain(..excess);
+        }
     }
 
-    pub fn cli_log(&self) -> Vec<CliLine> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).cli_log.clone()
+    /// Reads the console without copying it. The console tab draws from
+    /// this on every frame, and handing it a fresh copy of the whole log
+    /// each time was thousands of allocations a second on a long session.
+    pub fn with_cli_log<R>(&self, read: impl FnOnce(&[CliLine]) -> R) -> R {
+        read(&self.0.lock().unwrap_or_else(|e| e.into_inner()).cli_log)
     }
 
     pub fn clear_cli_log(&self) {
@@ -582,11 +600,25 @@ mod tests {
         let state = UiState::new();
         state.append_cli_output("hello");
         state.append_cli_output("world");
-        let log = state.cli_log();
-        assert_eq!(log.len(), 2);
-        assert_eq!(log[0].0, "hello");
+        state.with_cli_log(|log| {
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[0].0, "hello");
+        });
         state.clear_cli_log();
-        assert!(state.cli_log().is_empty());
+        assert!(state.with_cli_log(|log| log.is_empty()));
+    }
+
+    #[test]
+    fn the_console_keeps_the_newest_lines_and_stops_growing() {
+        let state = UiState::new();
+        for line in 0..(CLI_LOG_LIMIT * 3) {
+            state.append_cli_output(format!("line {line}"));
+        }
+        state.with_cli_log(|log| {
+            assert!(log.len() >= CLI_LOG_LIMIT, "a full console's worth is always kept");
+            assert!(log.len() < CLI_LOG_LIMIT + CLI_LOG_TRIM);
+            assert_eq!(log.last().unwrap().0, format!("line {}", CLI_LOG_LIMIT * 3 - 1));
+        });
     }
 
     #[test]
