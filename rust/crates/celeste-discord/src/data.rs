@@ -300,7 +300,11 @@ impl DiscordConfigStore {
     }
 
     fn save(&self) -> anyhow::Result<()> {
-        let json = serde_json::to_string_pretty(&*self.value.lock().unwrap_or_else(|e| e.into_inner()))?;
+        // Held until the file is written. Released in between, two saves
+        // could finish in the opposite order to their changes and leave the
+        // older configuration on disk.
+        let value = self.value.lock().unwrap_or_else(|e| e.into_inner());
+        let json = serde_json::to_string_pretty(&*value)?;
         Ok(celeste_core::file_backups::write(&self.file, &json)?)
     }
 }

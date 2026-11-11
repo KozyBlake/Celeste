@@ -1539,6 +1539,17 @@ async fn perform_timed_ban(
     };
     let pending = { ctx.data.read().await.get::<crate::data::PendingModerationKey>().cloned() };
     let Some(pending) = pending else { return ("Pending moderation state is unavailable.".into(), true) };
+    // Already banned with no timer is a permanent ban. Putting a timer on
+    // it would schedule that ban to be lifted, from a button that reads as
+    // adding a ban, so it is refused; changing an existing timer is fine.
+    if already_banned && !pending.timed_bans().contains_key(target_id) {
+        return (
+            format!(
+                "{name} is already banned with no end date, so nothing was changed. A timed ban here would schedule that ban to be lifted. Unban them first if that is what you want."
+            ),
+            true,
+        );
+    }
     let expires_at = chrono::Utc::now().timestamp_millis() + duration;
     let actor_id = context.actor_id.clone().unwrap_or_default();
     if !already_banned {
@@ -1552,7 +1563,7 @@ async fn perform_timed_ban(
     let human = format_duration(duration);
     let epoch = expires_at / 1000;
     let message = if already_banned {
-        format!("{name} is already banned — scheduled automatic unban in {human} (<t:{epoch}:R>)")
+        format!("{name} already had a timed ban — the automatic unban is now in {human} (<t:{epoch}:R>)")
     } else {
         format!("Banned {name} for {human} — automatic unban <t:{epoch}:R>")
     };

@@ -45,6 +45,10 @@ impl StaffList {
     }
 
     fn save(&self) {
+        // One save at a time, each reading the list after it has the turn,
+        // so a later save can never write an older list over a newer one.
+        static SAVING: Mutex<()> = Mutex::new(());
+        let _one_at_a_time = SAVING.lock().unwrap_or_else(|e| e.into_inner());
         let ids = self.get_ids();
         match serde_json::to_string_pretty(&ids) {
             Ok(json) => {

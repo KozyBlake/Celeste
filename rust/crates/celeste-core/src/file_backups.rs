@@ -31,9 +31,16 @@ pub fn write(target: &Path, contents: &str) -> io::Result<()> {
 pub fn write_keep(target: &Path, contents: &str, keep: usize) -> io::Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
+    // A name of its own for every write. With one shared `<file>.tmp`, two
+    // saves of the same file at the same moment wrote into the same
+    // temporary file, and the first rename could move the second writer's
+    // half-written contents into place.
+    static WRITE_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let temp = parent.join(format!(
-        "{}.tmp",
-        target.file_name().and_then(|n| n.to_str()).unwrap_or("celeste")
+        "{}.{}-{}.tmp",
+        target.file_name().and_then(|n| n.to_str()).unwrap_or("celeste"),
+        std::process::id(),
+        WRITE_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     ));
 
     {
@@ -52,7 +59,11 @@ pub fn write_keep(target: &Path, contents: &str, keep: usize) -> io::Result<()> 
     if target.is_file() {
         backup(target, keep);
     }
-    fs::rename(&temp, target)?;
+    if let Err(error) = fs::rename(&temp, target) {
+        // Nothing reuses this name, so do not leave it behind.
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
     fsync_dir(parent);
     Ok(())
 }

@@ -513,6 +513,17 @@ impl AuditPoller {
     }
 
     async fn emit_suggested_moderation(&self, target: &celeste_vrchat::models::User) {
+        // The answer is only ever posted to this channel. With none set the
+        // audit-log query below was still made on every kick, for a result
+        // nothing could show.
+        if self
+            .config
+            .map_value("auditExType2channelSf", "groupex.heuristic.mod")
+            .and_then(|id| id.parse::<u64>().ok())
+            .is_none()
+        {
+            return;
+        }
         let Some(client) = self.vrchat.read().await.clone() else { return };
         let Some(group_id) = self.group_id() else { return };
         let period_days = self.settings.heuristic_period_days.get();
