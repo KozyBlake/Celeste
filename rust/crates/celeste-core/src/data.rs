@@ -141,6 +141,11 @@ pub struct SubData<T> {
     subdir: PathBuf,
     values: Mutex<lru::LruCache<String, T>>,
     dirties: Mutex<HashSet<String>>,
+    /// Held across a whole [`SubData::update`]. The read and the write-back
+    /// each take `values` on their own, so without this two edits of one
+    /// record at the same moment both start from the old copy and the
+    /// second write discards the first.
+    updating: Mutex<()>,
 }
 
 const SUB_DATA_CACHE_SIZE: usize = 1024;
@@ -151,6 +156,7 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> SubData<T> {
             subdir: dir.join(kind),
             values: Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(SUB_DATA_CACHE_SIZE).unwrap())),
             dirties: Mutex::new(HashSet::new()),
+            updating: Mutex::new(()),
         }
     }
 
@@ -201,6 +207,7 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> SubData<T> {
     /// value (matches the common `xMetadata(id, edit)` call shape used
     /// throughout Celeste).
     pub fn update(&self, id: &str, edit: impl FnOnce(&mut T)) -> T {
+        let _one_at_a_time = self.updating.lock().unwrap_or_else(|e| e.into_inner());
         let mut value = self.get(id);
         edit(&mut value);
         self.put(id, value.clone());
@@ -1087,6 +1094,27 @@ mod tests {
         assert!(!data.audit_entry_metadata_exists("gaud_1"));
         data.set_audit_entry_metadata("gaud_1", AuditEntryMetadata::default());
         assert!(data.audit_entry_metadata_exists("gaud_1"));
+    }
+
+    #[test]
+    fn edits_made_at_the_same_moment_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = std::sync::Arc::new(CelesteData::open(dir.path()));
+        data.set_audit_entry_metadata("gaud_1", AuditEntryMetadata::default());
+        let workers: Vec<_> = (0..8)
+            .map(|worker| {
+                let data = data.clone();
+                std::thread::spawn(move || {
+                    for step in 0..25 {
+                        data.audit_entry_metadata_edit_tags("gaud_1", &[], vec![format!("tag-{worker}-{step}")]);
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(data.audit_entry_metadata("gaud_1").entry_tags.iter().count(), 200);
     }
 
     #[test]

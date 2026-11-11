@@ -753,18 +753,25 @@ impl AuditPoller {
                 let _ = pending.remove_timed_ban(&target_id);
                 continue;
             }
-            match pending.add_pending("group.user.unban", &target_id, &timed.actor_user_id) {
-                Ok(true) => {}
-                Ok(false) => continue,
+            // `false` means an unban of this person is already marked as
+            // on its way. Skipping here made that permanent whenever the
+            // marker outlived the attempt that wrote it -- Celeste closing
+            // between writing it and unbanning -- and the ban never lifted.
+            // They are still banned, so go ahead; the marker is only left
+            // for whoever wrote it to clear.
+            let marked_here = match pending.add_pending("group.user.unban", &target_id, &timed.actor_user_id) {
+                Ok(added) => added,
                 Err(error) => {
                     tracing::warn!(%error, target_id, "Could not queue expired timed ban");
                     continue;
                 }
-            }
+            };
             match client.unban_from_group(&group_id, &target_id).await {
                 Ok(_) => { let _ = pending.remove_timed_ban(&target_id); }
                 Err(error) => {
-                    let _ = pending.take_pending("group.user.unban", &target_id);
+                    if marked_here {
+                        let _ = pending.take_pending("group.user.unban", &target_id);
+                    }
                     tracing::warn!(%error, target_id, "Timed unban failed; will retry");
                 }
             }
@@ -1146,17 +1153,20 @@ fn entry_embed(entry: &GroupAuditLogEntry, target: Option<&celeste_vrchat::model
             embed = embed.title(title);
             if entry.event_type == "group.update" { embed = embed.url(format!("https://vrchat.com/home/group/{group_id}")); }
             if let Some(data) = data {
+                let mut fields = Vec::new();
                 for (key, change) in data {
                     if let Some(change) = change.as_object() {
                         let old = change.get("old").map(render_json_value).unwrap_or_else(|| "null".into());
                         let new = change.get("new").map(render_json_value).unwrap_or_else(|| "null".into());
-                        embed = embed.field(format!("`{key}`"), format!("old: `{}`\nnew: `{}`", truncate(&old, 480), truncate(&new, 480)), false);
+                        fields.push((format!("`{key}`"), format!("old: `{}`\nnew: `{}`", truncate(&old, 480), truncate(&new, 480))));
                     }
                 }
+                embed = push_data_fields(embed, fields);
             }
         }
         _ => {
             if let Some(data) = data {
+                let mut fields = Vec::new();
                 for (key, value) in data {
                     let rendered = if let Some(change) = value.as_object()
                         .filter(|change| change.len() == 2 && change.contains_key("old") && change.contains_key("new"))
@@ -1167,10 +1177,53 @@ fn entry_embed(entry: &GroupAuditLogEntry, target: Option<&celeste_vrchat::model
                     } else {
                         format!("`{}`", truncate(&render_json_value(value), 960))
                     };
-                    embed = embed.field(format!("`{key}`"), rendered, false);
+                    fields.push((format!("`{key}`"), rendered));
                 }
+                embed = push_data_fields(embed, fields);
             }
         }
+    }
+    embed
+}
+
+/// The most of an entry's data shown as embed fields. Discord rejects an
+/// embed with more than 25 fields or more than 6000 characters in total,
+/// and the fixed fields above (target id, account age and the rest) need
+/// their share of both.
+const MAX_DATA_FIELDS: usize = 18;
+const MAX_DATA_CHARS: usize = 3_500;
+
+/// Which of an entry's data fields fit, and how many had to be left out.
+fn fit_data_fields(fields: Vec<(String, String)>) -> (Vec<(String, String)>, usize) {
+    let total = fields.len();
+    let mut used = 0usize;
+    let mut shown = Vec::new();
+    for (name, value) in fields {
+        let length = name.chars().count() + value.chars().count();
+        if shown.len() == MAX_DATA_FIELDS || used + length > MAX_DATA_CHARS {
+            break;
+        }
+        used += length;
+        shown.push((name, value));
+    }
+    let omitted = total - shown.len();
+    (shown, omitted)
+}
+
+/// Adds an entry's data to its embed without taking it past what Discord
+/// accepts. A group update that changed many settings at once used to
+/// produce an embed Discord refused outright, losing the whole post.
+fn push_data_fields(mut embed: CreateEmbed, fields: Vec<(String, String)>) -> CreateEmbed {
+    let (shown, omitted) = fit_data_fields(fields);
+    for (name, value) in shown {
+        embed = embed.field(name, value, false);
+    }
+    if omitted > 0 {
+        embed = embed.field(
+            "More",
+            format!("{omitted} more changed {} not shown here", if omitted == 1 { "value is" } else { "values are" }),
+            false,
+        );
     }
     embed
 }
@@ -1257,6 +1310,23 @@ mod tests {
         let metadata = AuditEntryMetadata::default();
         assert_eq!(moderation_aux_content(&metadata, &tags, true), "");
         assert_eq!(moderation_aux_content(&metadata, &tags, false), "Unclaimed");
+    }
+
+    #[test]
+    fn an_entry_with_a_great_many_changes_still_makes_an_embed_discord_accepts() {
+        let few: Vec<_> = (0..3).map(|n| (format!("`k{n}`"), "v".repeat(20))).collect();
+        assert_eq!(fit_data_fields(few), ((0..3).map(|n| (format!("`k{n}`"), "v".repeat(20))).collect(), 0));
+
+        let many: Vec<_> = (0..40).map(|n| (format!("`k{n}`"), "v".to_string())).collect();
+        let (shown, omitted) = fit_data_fields(many);
+        assert_eq!((shown.len(), omitted), (MAX_DATA_FIELDS, 40 - MAX_DATA_FIELDS));
+
+        let long: Vec<_> = (0..10).map(|n| (format!("`k{n}`"), "v".repeat(970))).collect();
+        let (shown, omitted) = fit_data_fields(long);
+        let size: usize = shown.iter().map(|(name, value)| name.len() + value.len()).sum();
+        assert!(size <= MAX_DATA_CHARS);
+        assert_eq!(shown.len() + omitted, 10);
+        assert!(omitted > 0);
     }
 
     #[test]
