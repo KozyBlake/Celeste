@@ -175,7 +175,16 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> SubData<T> {
         if let Some(v) = cache.get(id) {
             return v.clone();
         }
-        let value: T = read_json(&self.path(id), true).unwrap();
+        // Nothing stored for this id: answer with a blank, and keep it out of
+        // the cache. `exists` counts a cached entry as stored, so remembering
+        // the blank made a read-only lookup look like a write -- the audit
+        // poller then skipped the entry as already handled, and `save` wrote
+        // the blank to disk at shutdown, making that permanent.
+        let path = self.path(id);
+        if !path.is_file() {
+            return T::default();
+        }
+        let value: T = read_json(&path, true).unwrap();
         cache.put(id.to_string(), value.clone());
         value
     }
@@ -1078,5 +1087,25 @@ mod tests {
         assert!(!data.audit_entry_metadata_exists("gaud_1"));
         data.set_audit_entry_metadata("gaud_1", AuditEntryMetadata::default());
         assert!(data.audit_entry_metadata_exists("gaud_1"));
+    }
+
+    #[test]
+    fn looking_an_entry_up_does_not_make_it_exist() {
+        // The suggested-moderation check and `/moderation-history` both look
+        // up entries the poller has not reached yet. That must stay a read.
+        let dir = tempfile::tempdir().unwrap();
+        let data = CelesteData::open(dir.path());
+        assert!(!data.audit_entry_metadata("gaud_unseen").entry_redacted);
+        assert!(!data.audit_entry_metadata_exists("gaud_unseen"));
+
+        // Nor may an orderly shutdown turn the lookup into a file.
+        data.save_all();
+        assert!(!dir.path().join("gaud").join("gaud_unseen").is_file());
+        let reopened = CelesteData::open(dir.path());
+        assert!(!reopened.audit_entry_metadata_exists("gaud_unseen"));
+
+        // An edit of an entry nobody stored still persists, as before.
+        data.audit_entry_metadata_set_description("gaud_edited", Some("note".to_string()));
+        assert!(data.audit_entry_metadata_exists("gaud_edited"));
     }
 }
