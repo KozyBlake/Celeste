@@ -34,7 +34,7 @@
 //! an actual live `output_log_*.txt`. Confirm on a machine that's actually
 //! running VRChat before trusting the live-tailing half of this.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -308,13 +308,15 @@ pub struct LogEvent {
 /// (timestamp, level, text). VRChat's log line shape is
 /// `yyyy.MM.dd HH:mm:ss LEVEL  -  text`.
 pub fn parse_log_line(line: &str) -> Option<(NaiveDateTime, &str, &str)> {
-    // "YYYY.MM.DD HH:MM:SS" is always exactly 19 bytes/chars (ASCII digits
-    // and separators), so slicing is safe and avoids pulling in `regex`
-    // just for this.
-    if line.len() < 20 {
-        return None;
-    }
-    let (ts_part, rest) = line.split_at(19);
+    // "YYYY.MM.DD HH:MM:SS" is exactly 19 ASCII bytes on a header line. Not
+    // every line that gets here is one: a continuation line of a multi-line
+    // entry has no timestamp, can carry any text a world or a player
+    // supplied, and reaches this function whenever it contains one of the
+    // tailer's markers. Slicing such a line at byte 19 panicked when that
+    // fell inside a multi-byte character, which ended the tailer task for
+    // the rest of the run. `get` declines instead.
+    let ts_part = line.get(..19)?;
+    let rest = line.get(19..)?;
     let timestamp = NaiveDateTime::parse_from_str(ts_part, "%Y.%m.%d %H:%M:%S").ok()?;
     let rest = rest.strip_prefix(' ')?;
     let level_end = rest.find(char::is_whitespace)?;
@@ -352,7 +354,7 @@ pub fn parse_entry_text(text: &str) -> Option<LogEventKind> {
         let id_end = rest.rfind(')')?;
         return Some(LogEventKind::UserAuthenticated {
             display_name: rest[..name_end].to_string(),
-            user_id: rest[name_end + 2..id_end].to_string(),
+            user_id: rest.get(name_end + 2..id_end)?.to_string(),
         });
     }
 
@@ -374,7 +376,10 @@ pub fn parse_entry_text(text: &str) -> Option<LogEventKind> {
             let cparen = rest.rfind(')')?;
             return Some(LogEventKind::PlayerJoined {
                 display_name: rest[..oparen].to_string(),
-                user_id: rest[oparen + 2..cparen].to_string(),
+                // `get`, here and below: a display name is whatever its
+                // owner typed, and one whose last `)` comes before its last
+                // ` (` must be a line this parser declines, not a panic.
+                user_id: rest.get(oparen + 2..cparen)?.to_string(),
             });
         }
         if let Some(rest) = after_behaviour.strip_prefix("OnPlayerLeft ") {
@@ -382,7 +387,10 @@ pub fn parse_entry_text(text: &str) -> Option<LogEventKind> {
             let cparen = rest.rfind(')')?;
             return Some(LogEventKind::PlayerLeft {
                 display_name: rest[..oparen].to_string(),
-                user_id: rest[oparen + 2..cparen].to_string(),
+                // `get`, here and below: a display name is whatever its
+                // owner typed, and one whose last `)` comes before its last
+                // ` (` must be a line this parser declines, not a panic.
+                user_id: rest.get(oparen + 2..cparen)?.to_string(),
             });
         }
         if let Some(rest) = after_behaviour.strip_prefix("Switching ") {
@@ -464,8 +472,8 @@ pub fn parse_entry_text(text: &str) -> Option<LogEventKind> {
             let rest = &after[cidx + ") created sharing pedestal for ".len()..];
             let sidx = rest.rfind(' ')?;
             return Some(LogEventKind::PlayerSpawnPedestal {
-                user_id: after[..oidx].to_string(),
-                display_name: after[oidx + 2..cidx].to_string(),
+                user_id: after.get(..oidx)?.to_string(),
+                display_name: after.get(oidx + 2..cidx)?.to_string(),
                 content_type: rest[..sidx].to_string(),
                 content_id: rest[sidx + 1..].to_string(),
             });
@@ -477,8 +485,8 @@ pub fn parse_entry_text(text: &str) -> Option<LogEventKind> {
         if let Some(cidx) = after.rfind(") spawned sticker ") {
             let oidx = after.find(" (")?;
             return Some(LogEventKind::PlayerSpawnSticker {
-                user_id: after[..oidx].to_string(),
-                display_name: after[oidx + 2..cidx].to_string(),
+                user_id: after.get(..oidx)?.to_string(),
+                display_name: after.get(oidx + 2..cidx)?.to_string(),
                 sticker_id: after[cidx + ") spawned sticker ".len()..].to_string(),
             });
         }
@@ -660,9 +668,9 @@ pub async fn tail_forever(app_data_dir: PathBuf, sender: mpsc::UnboundedSender<T
         let mut grew_while_live = false;
 
         loop {
-            match read_new_lines(&current_path, &mut position) {
-                Ok(lines) => {
-                    if !lines.is_empty() {
+            match read_new_lines(&current_path, &mut position, might_contain_event) {
+                Ok((grew, lines)) => {
+                    if grew {
                         last_growth = std::time::Instant::now();
                         if !preamble {
                             grew_while_live = true;
@@ -691,16 +699,12 @@ pub async fn tail_forever(app_data_dir: PathBuf, sender: mpsc::UnboundedSender<T
                         }
                     }
                     let mut events = Vec::new();
+                    // `read_new_lines` has already dropped every line that
+                    // cannot be an event, which is nearly all of them: real
+                    // VRChat logs are hundreds of thousands of unrelated
+                    // Unity lines, and parsing a timestamp out of each made
+                    // a large previous-session log take minutes to catch up.
                     for line in lines {
-                        // Parsing a NaiveDateTime is comparatively expensive.
-                        // Real VRChat logs contain hundreds of thousands of
-                        // unrelated Unity lines, so reject those before doing
-                        // any timestamp work. A large previous-session log
-                        // otherwise takes minutes to catch up and prevents a
-                        // newly-created log from becoming the active target.
-                        if !might_contain_event(&line) {
-                            continue;
-                        }
                         if let Some((timestamp, _level, text)) = parse_log_line(&line) {
                             if let Some(kind) = parse_entry_text(text) {
                                 events.push(LogEvent { preamble, timestamp, kind });
@@ -821,12 +825,23 @@ fn file_name_of(path: &Path) -> std::borrow::Cow<'_, str> {
     path.file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| path.to_string_lossy())
 }
 
-/// Reads any bytes appended to `path` since `*position`, advances
-/// `*position` past every complete line found, and returns those lines. A
-/// trailing partial line (no newline yet — VRChat may still be mid-write)
-/// is left unconsumed so it's re-read whole on the next call, matching
-/// `Tail.java`'s buffering behavior instead of splitting a line in half.
-fn read_new_lines(path: &Path, position: &mut u64) -> std::io::Result<Vec<String>> {
+/// Reads what has been appended to `path` since `*position`, advances
+/// `*position` past every complete line, and returns whether there were any
+/// along with the ones `keep` wants. A trailing partial line (no newline yet
+/// — VRChat may still be mid-write) is left unconsumed so it is re-read
+/// whole on the next call, matching `Tail.java`'s buffering instead of
+/// splitting a line in half.
+///
+/// The file is walked a line at a time and unwanted lines are dropped as
+/// they pass. Catching up with a session that has been running for hours
+/// means a log of hundreds of megabytes, nearly all of it Unity chatter;
+/// reading it whole and then turning every line into its own string held
+/// several times the file's size in memory for a few dozen useful lines.
+fn read_new_lines(
+    path: &Path,
+    position: &mut u64,
+    keep: impl Fn(&str) -> bool,
+) -> std::io::Result<(bool, Vec<String>)> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     if len < *position {
@@ -835,29 +850,33 @@ fn read_new_lines(path: &Path, position: &mut u64) -> std::io::Result<Vec<String
         *position = 0;
     }
     if len == *position {
-        return Ok(Vec::new());
+        return Ok((false, Vec::new()));
     }
 
     file.seek(SeekFrom::Start(*position))?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
-
+    let mut reader = std::io::BufReader::with_capacity(1 << 16, file);
     let mut lines = Vec::new();
-    let mut line_start = 0usize;
-    let mut consumed = 0usize;
-    for (i, &byte) in buf.iter().enumerate() {
-        if byte == b'\n' {
-            let mut line_end = i;
-            if line_end > line_start && buf[line_end - 1] == b'\r' {
-                line_end -= 1;
-            }
-            lines.push(String::from_utf8_lossy(&buf[line_start..line_end]).into_owned());
-            line_start = i + 1;
-            consumed = line_start;
+    let mut line = Vec::new();
+    let mut grew = false;
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        if read == 0 || line.last() != Some(&b'\n') {
+            // End of file, or a line VRChat has not finished writing.
+            break;
+        }
+        *position += read as u64;
+        grew = true;
+        let mut end = line.len() - 1;
+        if end > 0 && line[end - 1] == b'\r' {
+            end -= 1;
+        }
+        let text = String::from_utf8_lossy(&line[..end]);
+        if keep(&text) {
+            lines.push(text.into_owned());
         }
     }
-    *position += consumed as u64;
-    Ok(lines)
+    Ok((grew, lines))
 }
 
 #[cfg(test)]
@@ -969,6 +988,24 @@ mod tests {
             &compact[3].kind,
             LogEventKind::PlayerJoined { display_name, .. } if display_name == "Current player"
         ));
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_header_but_carries_a_marker_is_declined() {
+        // A continuation line of a multi-line entry: no timestamp, some
+        // non-ASCII text, and one of the markers the tailer lets through.
+        let line = format!("{} [Behaviour] Joining in", "あ".repeat(7));
+        assert!(might_contain_event(&line));
+        assert_eq!(parse_log_line(&line), None);
+    }
+
+    #[test]
+    fn a_display_name_with_stray_brackets_is_declined_rather_than_crashing() {
+        // No `(usr_...)` suffix, and the name's last `)` precedes its ` (`.
+        assert_eq!(parse_entry_text("[Behaviour] OnPlayerJoined a) (b"), None);
+        assert_eq!(parse_entry_text("[Behaviour] OnPlayerLeft a) (b"), None);
+        assert_eq!(parse_entry_text("User Authenticated: a) (b"), None);
+        assert_eq!(parse_entry_text("[StickersManager] User x) spawned sticker a (b"), None);
     }
 
     #[test]
@@ -1269,13 +1306,29 @@ mod tests {
         std::fs::write(&path, "line one\nline two\npartial-no-newline-yet").unwrap();
 
         let mut position = 0u64;
-        let lines = read_new_lines(&path, &mut position).unwrap();
+        let (grew, lines) = read_new_lines(&path, &mut position, |_| true).unwrap();
+        assert!(grew);
         assert_eq!(lines, vec!["line one".to_string(), "line two".to_string()]);
         assert!(position < std::fs::metadata(&path).unwrap().len());
 
         std::fs::write(&path, "line one\nline two\npartial-no-newline-yet, now finished\n").unwrap();
-        let more = read_new_lines(&path, &mut position).unwrap();
+        let (_, more) = read_new_lines(&path, &mut position, |_| true).unwrap();
         assert_eq!(more, vec!["partial-no-newline-yet, now finished".to_string()]);
+        assert_eq!(read_new_lines(&path, &mut position, |_| true).unwrap(), (false, Vec::new()));
+    }
+
+    #[test]
+    fn unwanted_lines_still_count_as_the_log_growing() {
+        // The stall check asks whether VRChat wrote anything at all, and a
+        // healthy client mostly writes lines Celeste has no use for.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chatter.txt");
+        std::fs::write(&path, "unity noise\r\nwanted\r\nmore noise\n").unwrap();
+        let mut position = 0u64;
+        let (grew, lines) = read_new_lines(&path, &mut position, |line| line == "wanted").unwrap();
+        assert!(grew);
+        assert_eq!(lines, vec!["wanted".to_string()]);
+        assert_eq!(position, std::fs::metadata(&path).unwrap().len());
     }
 }
 
