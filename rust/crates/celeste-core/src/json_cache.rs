@@ -51,6 +51,16 @@ pub const ALWAYS_PREFER_CACHED: i64 = i64::MIN;
 
 const DEFAULT_MAX_ENTRIES: usize = 1024;
 
+/// Whether `id` can be used as a file name as it stands.
+///
+/// Ids become file names here and in [`crate::data`], and some of them are
+/// typed into a Discord command. One containing a path separator would name
+/// a file somewhere other than the directory it is meant to live in, so it
+/// is treated as an id nothing is stored under.
+pub(crate) fn is_plain_file_name(id: &str) -> bool {
+    !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\'])
+}
+
 #[derive(Clone)]
 pub struct Entry<T> {
     id: String,
@@ -283,6 +293,9 @@ where
     }
 
     fn load_entry(&self, id: &str, min_epoch: i64) -> Option<Entry<T>> {
+        if !is_plain_file_name(id) {
+            return None;
+        }
         let file = self.entry_path(id);
         if !file.is_file() {
             return None;
@@ -314,6 +327,9 @@ where
     }
 
     fn save_entry(&self, entry: &mut Entry<T>) {
+        if !is_plain_file_name(&entry.id) {
+            return;
+        }
         let _ = std::fs::create_dir_all(&self.dir);
         let file = self.entry_path(&entry.id);
         let json = match serde_json::to_string_pretty(&entry.value) {

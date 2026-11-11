@@ -165,10 +165,15 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> SubData<T> {
     }
 
     pub fn exists(&self, id: &str) -> bool {
-        self.values.lock().unwrap_or_else(|e| e.into_inner()).contains(id) || self.path(id).is_file()
+        crate::json_cache::is_plain_file_name(id)
+            && (self.values.lock().unwrap_or_else(|e| e.into_inner()).contains(id) || self.path(id).is_file())
     }
 
     fn save_one(&self, id: &str, value: &T) {
+        if !crate::json_cache::is_plain_file_name(id) {
+            tracing::warn!("Not storing a record under `{id}`: it is not usable as a file name");
+            return;
+        }
         // High-cardinality per-entity files: keep=0, no dated backups per
         // user/audit-entry/event -- only the crash-safe atomic write.
         write_json(&self.path(id), value, 0);
@@ -187,7 +192,7 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> SubData<T> {
         // poller then skipped the entry as already handled, and `save` wrote
         // the blank to disk at shutdown, making that permanent.
         let path = self.path(id);
-        if !path.is_file() {
+        if !crate::json_cache::is_plain_file_name(id) || !path.is_file() {
             return T::default();
         }
         let value: T = read_json(&path, true).unwrap();
@@ -215,6 +220,10 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> SubData<T> {
     }
 
     pub fn put(&self, id: &str, value: T) {
+        if !crate::json_cache::is_plain_file_name(id) {
+            tracing::warn!("Not storing a record under `{id}`: it is not usable as a file name");
+            return;
+        }
         self.save_one(id, &value);
         self.values.lock().unwrap_or_else(|e| e.into_inner()).put(id.to_string(), value);
         self.dirties.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
@@ -422,6 +431,55 @@ impl CelesteData {
     }
     pub fn user_metadata_get_snowflake(&self, user_id: &str) -> Option<String> {
         self.users.get(user_id).user_snowflake
+    }
+
+    /// Notes on a user's own record that `audit_entry_id` is about them.
+    ///
+    /// `/moderation-log` and `/vrchat-user-info` list a user's history from
+    /// this, and Java filled it in as each moderation entry arrived. The
+    /// port never wrote it: every moderation Celeste recorded was stored,
+    /// posted and threaded, and then missing from both commands, which
+    /// answered that the user had no history.
+    ///
+    /// Returns whether the id was new.
+    pub fn user_metadata_add_audit_entry(&self, user_id: &str, audit_entry_id: &str) -> bool {
+        if self.users.get(user_id).audit_entry_ids.iter().any(|known| known == audit_entry_id) {
+            return false;
+        }
+        let mut added = false;
+        self.users.update(user_id, |meta| {
+            if !meta.audit_entry_ids.iter().any(|known| known == audit_entry_id) {
+                meta.add_audit_entry_id(audit_entry_id.to_string());
+                added = true;
+            }
+        });
+        added
+    }
+
+    /// Rebuilds every user's list of moderation entries from the stored
+    /// entries themselves, oldest first, for the entries recorded before
+    /// [`Self::user_metadata_add_audit_entry`] was being called. Reads every
+    /// stored entry once; returns how many were newly linked.
+    pub fn rebuild_user_audit_index(&self, is_moderation: impl Fn(&str) -> bool) -> usize {
+        let Ok(files) = std::fs::read_dir(self.dir.join("gaud")) else { return 0 };
+        let mut found: Vec<(String, String, String)> = Vec::new();
+        for file in files.filter_map(Result::ok) {
+            let Ok(text) = std::fs::read_to_string(file.path()) else { continue };
+            let Ok(record) = serde_json::from_str::<Value>(&text) else { continue };
+            let Some(entry) = record.get("entry").filter(|entry| entry.is_object()) else { continue };
+            let field = |name: &str| entry.get(name).and_then(Value::as_str);
+            let (Some(event_type), Some(target_id)) = (field("eventType"), field("targetId")) else { continue };
+            if !is_moderation(event_type) || !target_id.starts_with("usr_") {
+                continue;
+            }
+            let Some(id) = file.file_name().to_str().map(str::to_string) else { continue };
+            found.push((field("createdAt").unwrap_or_default().to_string(), target_id.to_string(), id));
+        }
+        found.sort();
+        found
+            .iter()
+            .filter(|(_, target_id, id)| self.user_metadata_add_audit_entry(target_id, id))
+            .count()
     }
 
     // ---- audit entry metadata ----
@@ -1094,6 +1152,40 @@ mod tests {
         assert!(!data.audit_entry_metadata_exists("gaud_1"));
         data.set_audit_entry_metadata("gaud_1", AuditEntryMetadata::default());
         assert!(data.audit_entry_metadata_exists("gaud_1"));
+    }
+
+    #[test]
+    fn a_users_history_can_be_rebuilt_from_the_stored_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = CelesteData::open(dir.path());
+        let entry = |event_type: &str, target: &str, at: &str| AuditEntryMetadata {
+            entry: Some(serde_json::json!({ "eventType": event_type, "targetId": target, "createdAt": at })),
+            ..Default::default()
+        };
+        data.set_audit_entry_metadata("gaud_later", entry("group.instance.kick", "usr_a", "2026-10-02T00:00:00Z"));
+        data.set_audit_entry_metadata("gaud_first", entry("group.instance.warn", "usr_a", "2026-10-01T00:00:00Z"));
+        data.set_audit_entry_metadata("gaud_join", entry("group.member.join", "usr_a", "2026-10-03T00:00:00Z"));
+        data.set_audit_entry_metadata("gaud_open", entry("group.instance.kick", "wrld_x:1", "2026-10-03T00:00:00Z"));
+
+        let is_moderation = |event: &str| event != "group.member.join";
+        assert_eq!(data.rebuild_user_audit_index(is_moderation), 2);
+        assert_eq!(data.user_metadata("usr_a").audit_entry_ids, vec!["gaud_first", "gaud_later"]);
+        // Running it again, or recording the same entry again, adds nothing.
+        assert_eq!(data.rebuild_user_audit_index(is_moderation), 0);
+        assert!(!data.user_metadata_add_audit_entry("usr_a", "gaud_first"));
+        assert_eq!(data.user_metadata("usr_a").audit_entry_ids.len(), 2);
+    }
+
+    #[test]
+    fn an_id_that_is_really_a_path_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = CelesteData::open(&dir.path().join("data"));
+        data.user_metadata_set_snowflake("../escaped", Some("1".to_string()));
+        data.user_metadata_set_snowflake("../../escaped", Some("1".to_string()));
+        assert!(!dir.path().join("data").join("escaped").exists());
+        assert!(!dir.path().join("escaped").exists());
+        assert!(!data.user_metadata_exists("../escaped"));
+        assert_eq!(data.user_metadata("../escaped").user_snowflake, None);
     }
 
     #[test]

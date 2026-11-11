@@ -494,6 +494,13 @@ impl AuditPoller {
         // Java records known entries even when no route is configured, so
         // overlap polling cannot repeatedly process the same event.
         self.data.set_audit_entry_metadata(&entry.id, metadata);
+        // The user's own record lists the moderation entries about them;
+        // `/moderation-log` and `/vrchat-user-info` read nothing else.
+        if is_moderation(&entry.event_type) {
+            if let Some(target_id) = entry.target_id.as_deref().filter(|id| id.starts_with("usr_")) {
+                self.data.user_metadata_add_audit_entry(target_id, &entry.id);
+            }
+        }
         if matches!(entry.event_type.as_str(), "group.instance.kick" | "group.instance.warn") {
             if let Some(target) = target.as_ref() {
                 if entry.event_type == "group.instance.kick" {
@@ -828,7 +835,33 @@ fn is_outage(consecutive_failures: u32) -> bool {
     consecutive_failures >= FAILURES_BEFORE_ALERT
 }
 
+/// Links the moderation entries recorded before Celeste kept each user's
+/// list of them, once per install. It reads every stored entry, so it runs
+/// off the async threads and leaves a marker behind.
+async fn link_earlier_moderation_to_users(poller: &AuditPoller) {
+    let done = celeste_core::settings::registry::registry_string(
+        poller.settings.registry_store.clone(),
+        "auditUserIndexBuilt",
+    );
+    if done.get_or_null().is_some() {
+        return;
+    }
+    let data = poller.data.clone();
+    match tokio::task::spawn_blocking(move || data.rebuild_user_audit_index(is_moderation)).await {
+        Ok(linked) => {
+            if linked > 0 {
+                tracing::info!(
+                    "Linked {linked} earlier moderation entries to the users they were about, so they appear in /moderation-log"
+                );
+            }
+            done.set(Some(celeste_core::identity::VERSION.to_string()));
+        }
+        Err(error) => tracing::warn!(%error, "Could not link earlier moderation entries to their users; will try again next launch"),
+    }
+}
+
 pub async fn run(poller: AuditPoller) {
+    link_earlier_moderation_to_users(&poller).await;
     let mut consecutive_failures: u32 = 0;
     loop {
         match poller.poll_once().await {
