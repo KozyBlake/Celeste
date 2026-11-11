@@ -51,6 +51,49 @@ pub struct AuditPoller {
     /// and the window carries on looking healthy while no moderation
     /// reaches Discord — which is indistinguishable from a quiet night.
     health: Arc<crate::health::OpsHealthReporter>,
+    /// The entry currently being held back because Discord refused it, and
+    /// when that started. See [`AuditPoller::keep_holding`].
+    held: std::sync::Mutex<Option<(String, std::time::Instant)>>,
+}
+
+/// What became of one audit entry.
+enum Delivery {
+    /// Recorded, and posted wherever it was routed.
+    Done,
+    /// Discord could not take it. Nothing was recorded, so the next poll
+    /// meets it again; the reason is for the log.
+    Held(String),
+}
+
+/// How long one entry may be refused with a "try again later" answer before
+/// Celeste records it undelivered and moves on. Only an entry Discord keeps
+/// rejecting reaches this; a Discord that is simply down holds without limit.
+const GIVE_UP_AFTER: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Whether an entry that has been refused for `held_for` is still worth
+/// holding the queue for.
+fn worth_holding(held_for: std::time::Duration) -> bool {
+    held_for < GIVE_UP_AFTER
+}
+
+/// Discord's own "not now" answers: a server-side failure, or a rate limit
+/// serenity did not absorb. Every other status is a verdict on the request.
+fn status_is_transient(status: u16) -> bool {
+    status >= 500 || status == 429
+}
+
+/// Whether a failed Discord request is the kind that succeeds later: Discord
+/// answering with a server error or a rate limit, or not being reachable.
+/// Anything else -- no permission in the channel, a deleted channel, a
+/// message Discord rejects -- fails the same way every time.
+fn is_transient(error: &serenity::Error) -> bool {
+    match error {
+        serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response)) => {
+            status_is_transient(response.status_code.as_u16())
+        }
+        serenity::Error::Http(serenity::http::HttpError::Request(_)) => true,
+        _ => false,
+    }
 }
 
 impl AuditPoller {
@@ -68,6 +111,55 @@ impl AuditPoller {
             moderation_tags: shared.moderation_tags.clone(),
             watched_users: shared.watched_users.clone(),
             health: shared.health_reporter.clone(),
+            held: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Whether to go on holding `entry_id` after Discord refused it again.
+    /// The clock starts at the first refusal and belongs to that entry.
+    fn keep_holding(&self, entry_id: &str) -> bool {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        match held.as_ref() {
+            Some((id, since)) if id == entry_id => worth_holding(since.elapsed()),
+            _ => {
+                *held = Some((entry_id.to_string(), std::time::Instant::now()));
+                true
+            }
+        }
+    }
+
+    /// Whether this install is meant to be connected to Discord at all. An
+    /// install with no bot token records entries without posting them, as
+    /// Java's staff mode does, and must never wait for a connection.
+    fn discord_token_stored(&self) -> bool {
+        celeste_core::settings::registry::registry_string_encrypted(
+            self.settings.encrypted.clone(),
+            "discord.token",
+        )
+        .get_or_null()
+        .is_some_and(|token| !token.trim().is_empty())
+    }
+
+    /// Returns to the pending file what a held entry took out of it, so the
+    /// retry finds the moderator and the ban's tags where the first attempt
+    /// did.
+    fn put_back(
+        &self,
+        entry: &GroupAuditLogEntry,
+        actor_id: Option<String>,
+        ban_info: Option<crate::pending_moderation::PendingBanInfo>,
+    ) {
+        let Some(target_id) = entry.target_id.as_deref() else { return };
+        let pending = crate::pending_moderation::PendingModeration::open(self.config.data_dir());
+        if let Some(actor_id) = actor_id {
+            if let Err(error) = pending.add_pending(&entry.event_type, target_id, &actor_id) {
+                tracing::warn!(%error, target_id, "Could not put a held entry's moderator back");
+            }
+        }
+        if let Some(info) = ban_info {
+            if let Err(error) = pending.restore_ban_info(target_id, info) {
+                tracing::warn!(%error, target_id, "Could not put a held ban's tags and description back");
+            }
         }
     }
 
@@ -96,17 +188,42 @@ impl AuditPoller {
             .await?;
         let fetched = entries.len();
         let mut handled = 0usize;
-        for entry in entries {
-            next_cursor = next_cursor.max(entry.created_at);
+        let mut held = None;
+        for (index, entry) in entries.into_iter().enumerate() {
+            let created_at = entry.created_at;
             if self.data.audit_entry_metadata_exists(&entry.id) {
+                next_cursor = next_cursor.max(created_at);
                 continue;
             }
-            handled += 1;
-            if let Err(err) = self.process_entry(entry).await {
-                tracing::error!("Failed to process VRChat audit entry: {err}");
+            match self.process_entry(entry).await {
+                Ok(Delivery::Done) => handled += 1,
+                Ok(Delivery::Held(reason)) => {
+                    // Entries are oldest first, so everything before this
+                    // one is recorded. Leave the cursor on it: the next
+                    // window then starts before it and meets it again, and
+                    // nothing after it is posted out of order.
+                    next_cursor = created_at;
+                    held = Some((fetched - index, reason));
+                    break;
+                }
+                Err(err) => {
+                    handled += 1;
+                    tracing::error!("Failed to process VRChat audit entry: {err}");
+                }
             }
+            next_cursor = next_cursor.max(created_at);
         }
-        self.settings.last_audit_query.set(Some(next_cursor));
+        if let Some((waiting, reason)) = &held {
+            tracing::warn!(
+                "Holding {waiting} audit {} back: {reason}. Nothing is lost; they are tried again at the next check",
+                if *waiting == 1 { "entry" } else { "entries" }
+            );
+        }
+        // A quiet group leaves the cursor where it was, and rewriting the
+        // same value every poll only churns the file and its backups.
+        if next_cursor != cursor {
+            self.settings.last_audit_query.set(Some(next_cursor));
+        }
         // Every poll says what it found and whether the cursor moved. A
         // cursor that stops moving is the signature of moderation silently
         // not reaching Discord, and this is where somebody reading the log
@@ -130,8 +247,30 @@ impl AuditPoller {
         Ok(())
     }
 
-    async fn process_entry(&self, mut entry: GroupAuditLogEntry) -> anyhow::Result<()> {
+    async fn process_entry(&self, mut entry: GroupAuditLogEntry) -> anyhow::Result<Delivery> {
         let client = self.vrchat.read().await.clone();
+        let secret = entry.actor_id.as_deref().is_some_and(|id| self.secret_staff.is_id(id));
+        let map = if secret { "auditType2secretChannelSf" } else { "auditType2channelSf" };
+        let channel = self
+            .config
+            .map_value(map, &entry.event_type)
+            .and_then(|id| id.parse::<u64>().ok())
+            .map(ChannelId::new);
+
+        // Decide whether Discord can take this before doing anything that
+        // cannot be done twice. Recording an entry while Discord is between
+        // connections used to mark it handled without ever posting it.
+        let monitored = entry.event_type == "group.instance.create"
+            && self
+                .config
+                .map_value("auditExType2channelSf", "groupex.instance.monitor")
+                .is_some_and(|value| !value.trim().is_empty());
+        if (channel.is_some() || monitored)
+            && self.http.read().await.is_none()
+            && self.discord_token_stored()
+        {
+            return Ok(Delivery::Held("Celeste is not connected to Discord right now".to_string()));
+        }
         if entry.actor_display_name.is_none() {
             if let (Some(client), Some(actor_id)) = (client.as_ref(), entry.actor_id.as_deref()) {
                 if let Ok(actor) = client.get_user(actor_id).await {
@@ -165,6 +304,10 @@ impl AuditPoller {
                 }
             }
         }
+        // What this attempt takes out of the pending file, kept so a held
+        // entry can put it back.
+        let mut taken_actor = None;
+        let mut taken_ban = None;
         if let Some(target_id) = entry.target_id.as_deref() {
             match crate::pending_moderation::PendingModeration::take_pending_from_dir(
                 self.config.data_dir(),
@@ -172,6 +315,7 @@ impl AuditPoller {
                 target_id,
             ) {
                 Ok(Some(actor_id)) => {
+                    taken_actor = Some(actor_id.clone());
                     metadata.aux_actor_display_name = match client.as_ref() {
                         Some(client) => client.get_user(&actor_id).await.ok()
                             .and_then(|user| user.display_name)
@@ -196,6 +340,7 @@ impl AuditPoller {
                         // the record's contents, so a Celeste-issued ban is
                         // never labelled "Unclaimed".
                         pending_claimed = true;
+                        taken_ban = Some(info.clone());
                         if let Some(tags) = info.tags {
                             metadata.entry_tags.add_all(tags);
                         }
@@ -208,16 +353,26 @@ impl AuditPoller {
                 }
             }
         }
-        let secret = entry.actor_id.as_deref().is_some_and(|id| self.secret_staff.is_id(id));
         if entry.event_type == "group.instance.create" {
-            self.create_instance_monitor(&entry, client.as_deref()).await;
-            if let (Some(client), Some(location)) = (client.as_deref(), entry.target_id.as_deref()) {
-                super::instance_lifecycle::launch_client_into_instance_if_enabled(
-                    client,
-                    &self.settings,
-                    location,
-                )
-                .await;
+            // The monitor records this entry against the location as its
+            // first step, so finding it there means an earlier attempt at
+            // this same entry already opened the monitor and launched the
+            // client, and was then held.
+            let already_opened = entry
+                .target_id
+                .as_deref()
+                .and_then(|location| self.data.live_instances_get_location_audit(location, false))
+                .is_some_and(|audit_id| audit_id == entry.id);
+            if !already_opened {
+                self.create_instance_monitor(&entry, client.as_deref()).await;
+                if let (Some(client), Some(location)) = (client.as_deref(), entry.target_id.as_deref()) {
+                    super::instance_lifecycle::launch_client_into_instance_if_enabled(
+                        client,
+                        &self.settings,
+                        location,
+                    )
+                    .await;
+                }
             }
         } else if entry.event_type == "group.instance.close" {
             if let Some(location) = entry.target_id.as_deref() {
@@ -225,13 +380,6 @@ impl AuditPoller {
                 self.finalise_playerlist(location).await;
             }
         }
-        let map = if secret { "auditType2secretChannelSf" } else { "auditType2channelSf" };
-        let channel = self
-            .config
-            .map_value(map, &entry.event_type)
-            .and_then(|id| id.parse::<u64>().ok())
-            .map(ChannelId::new);
-
         let previous_instance = if entry.event_type == "group.instance.close" {
             entry
                 .target_id
@@ -243,10 +391,14 @@ impl AuditPoller {
             None
         };
 
-        let target = if let (Some(client), Some(target_id)) = (client.as_ref(), entry.target_id.as_deref()) {
-            client.get_user(target_id).await.ok()
-        } else {
-            None
+        // Only a user has a profile to fetch. An instance, role or post id
+        // here cost a request VRChat could only answer with a 404, and left
+        // the id in the user cache's known-404 list for good.
+        let target = match (client.as_ref(), entry.target_id.as_deref()) {
+            (Some(client), Some(target_id)) if target_id.starts_with("usr_") => {
+                client.get_user(target_id).await.ok()
+            }
+            _ => None,
         };
 
         if let (Some(http), Some(channel)) = (self.http.read().await.clone(), channel) {
@@ -279,6 +431,10 @@ impl AuditPoller {
             }
             match channel.send_message(&http, message).await {
                 Ok(message) => {
+                    *self.held.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    self.health
+                        .recovered("Audit delivery", "Audit events are reaching their Discord channel again.")
+                        .await;
                     metadata.guild_snowflake =
                         crate::data::configured_guild_id(&self.settings, &self.config)
                             .map(|id| id.to_string());
@@ -311,7 +467,27 @@ impl AuditPoller {
                         }
                     }
                 }
-                Err(err) => tracing::warn!("Could not emit audit entry {}: {err}", entry.id),
+                Err(err) => {
+                    if is_transient(&err) && self.keep_holding(&entry.id) {
+                        self.put_back(&entry, taken_actor, taken_ban);
+                        return Ok(Delivery::Held(format!("Discord did not accept one ({err})")));
+                    }
+                    tracing::error!(
+                        "Could not post audit entry {} to Discord channel {channel}, and it will not be tried again: {err}",
+                        entry.id
+                    );
+                    self.health
+                        .incident(
+                            "Audit delivery",
+                            format!(
+                                "Celeste could not post a \"{}\" event to <#{channel}>, so it is recorded but \
+                                 missing from Discord. Check that the bot can still see and send messages in that \
+                                 channel. Error: {err}",
+                                event_title(&entry.event_type)
+                            ),
+                        )
+                        .await;
+                }
             }
         }
 
@@ -326,7 +502,7 @@ impl AuditPoller {
                 self.emit_watched_moderation(target).await;
             }
         }
-        Ok(())
+        Ok(Delivery::Done)
     }
 
     async fn emit_suggested_moderation(&self, target: &celeste_vrchat::models::User) {
@@ -1081,6 +1257,26 @@ mod tests {
         let metadata = AuditEntryMetadata::default();
         assert_eq!(moderation_aux_content(&metadata, &tags, true), "");
         assert_eq!(moderation_aux_content(&metadata, &tags, false), "Unclaimed");
+    }
+
+    #[test]
+    fn only_a_not_now_answer_from_discord_holds_an_entry() {
+        // Holding on a permanent refusal would stop the queue behind an
+        // entry that can never be posted.
+        for status in [500, 502, 503, 504, 429] {
+            assert!(status_is_transient(status), "{status} clears on its own");
+        }
+        for status in [400, 401, 403, 404] {
+            assert!(!status_is_transient(status), "{status} fails the same way every time");
+        }
+        assert!(!is_transient(&serenity::Error::Other("not a Discord answer")));
+    }
+
+    #[test]
+    fn an_entry_discord_keeps_refusing_is_given_up_on_eventually() {
+        assert!(worth_holding(std::time::Duration::ZERO));
+        assert!(worth_holding(GIVE_UP_AFTER - std::time::Duration::from_secs(1)));
+        assert!(!worth_holding(GIVE_UP_AFTER));
     }
 
     #[test]

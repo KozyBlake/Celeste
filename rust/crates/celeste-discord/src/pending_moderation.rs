@@ -117,6 +117,15 @@ impl PendingModeration {
         self.edit_bans(|bans| bans.remove(target))
     }
 
+    /// Puts back a record [`Self::take_ban_info`] removed, for an audit entry
+    /// that could not be delivered and will be met again. A record written
+    /// for the same target in the meantime is newer and is left alone.
+    pub fn restore_ban_info(&self, target: &str, info: PendingBanInfo) -> anyhow::Result<()> {
+        self.edit_bans(|bans| {
+            bans.entry(target.to_string()).or_insert(info);
+        })
+    }
+
     /// The audit poller does not run inside Serenity's type map, so it opens
     /// the same Java-compatible file at the moment a ban audit arrives.
     pub fn take_from_dir(data_dir: &Path, target: &str) -> anyhow::Result<Option<PendingBanInfo>> {
@@ -193,6 +202,26 @@ impl PendingModeration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_bans_record_goes_back_without_replacing_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let pending = PendingModeration::open(dir.path());
+        pending.add_ban_info("usr_x", "111").unwrap();
+        pending.set_ban_info_description("usr_x", "first".to_string()).unwrap();
+        let taken = pending.take_ban_info("usr_x").unwrap().expect("the record just written");
+        assert!(pending.take_ban_info("usr_x").unwrap().is_none());
+
+        pending.restore_ban_info("usr_x", taken.clone()).unwrap();
+        let again = pending.take_ban_info("usr_x").unwrap().expect("restored");
+        assert_eq!(again.description.as_deref(), Some("first"));
+        assert_eq!(again.owner_snowflake.as_deref(), Some("111"));
+
+        pending.add_ban_info("usr_x", "222").unwrap();
+        pending.restore_ban_info("usr_x", taken).unwrap();
+        let newer = pending.take_ban_info("usr_x").unwrap().expect("the newer record");
+        assert_eq!(newer.owner_snowflake.as_deref(), Some("222"));
+    }
 
     #[test]
     fn preserves_java_sibling_fields_and_round_trips_ban_info() {
