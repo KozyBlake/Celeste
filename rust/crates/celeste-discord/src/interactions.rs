@@ -470,16 +470,16 @@ async fn handle_audit_edit_component(
             return ephemeral_component(ctx, interaction, "You do not have permission to modify audit event moderation state.").await;
         }
         let redact = custom_id.starts_with("event-redact:");
-        let mut metadata = data.audit_entry_metadata(audit_id);
-        if metadata.entry_redacted == redact {
+        if data.audit_entry_metadata(audit_id).entry_redacted == redact {
             return ephemeral_component(
                 ctx,
                 interaction,
                 if redact { "Event is already redacted." } else { "Event isn't yet redacted." },
             ).await;
         }
-        metadata.entry_redacted = redact;
-        data.set_audit_entry_metadata(audit_id, metadata.clone());
+        // Through `update`, so a tag or description edit landing at the
+        // same moment is not overwritten by a copy read before it.
+        let metadata = data.audit_entries.update(audit_id, |metadata| metadata.entry_redacted = redact);
         crate::commands::tag::refresh_aux_message(ctx, &metadata, &tags).await;
         return ephemeral_component(ctx, interaction, if redact { "Event redacted." } else { "Event unredacted." }).await;
     }
@@ -1436,8 +1436,15 @@ fn parse_duration_millis(input: &str) -> Option<i64> {
         _ => 3_600_000.0,
     };
     let millis = (value * unit) as i64;
-    (millis > 0).then_some(millis)
+    // Without an upper bound a very large entry saturated here and then
+    // overflowed when added to the current time, giving an expiry in the
+    // past: the ban was applied and lifted again at the next poll.
+    (millis > 0 && millis <= MAX_TIMED_BAN_MILLIS).then_some(millis)
 }
+
+/// The longest timed ban accepted. Anything meant to last longer than five
+/// years is a permanent ban, which is what the Ban button is for.
+const MAX_TIMED_BAN_MILLIS: i64 = 5 * 365 * 86_400_000;
 
 fn format_duration(millis: i64) -> String {
     let total_minutes = millis / 60_000;
@@ -1492,7 +1499,7 @@ async fn handle_timed_ban_button(ctx: &Context, interaction: &ComponentInteracti
 async fn handle_timed_ban_modal(ctx: &Context, interaction: &ModalInteraction) -> serenity::Result<()> {
     let target_id = interaction.data.custom_id.strip_prefix("timed-ban-custom:").unwrap_or_default();
     let Some(duration) = parse_duration_millis(&modal_text(interaction, &format!("input-duration:{target_id}"))) else {
-        return ephemeral_modal(ctx, interaction, "Couldn't read that duration. Try e.g. 30m, 6h, 3d, 2w, or a plain number of hours.").await;
+        return ephemeral_modal(ctx, interaction, "Couldn't use that duration. Try e.g. 30m, 6h, 3d, 2w, or a plain number of hours, up to five years.").await;
     };
     interaction.create_response(&ctx.http, CreateInteractionResponse::Defer(
         CreateInteractionResponseMessage::new().ephemeral(true),
@@ -1745,7 +1752,10 @@ async fn handle_ticket_message_modal(
 
 fn find_user_ids(input: &str) -> Vec<String> {
     let regex = regex::Regex::new(
-        r"(?:[a-zA-Z0-9]{10}|usr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+        // `\b` on both sides: without it the ten-character legacy form
+        // matched the first ten letters of any longer word in the text, and
+        // each of those went to VRChat as somebody's user id.
+        r"\b(?:[a-zA-Z0-9]{10}|usr_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
     )
     .expect("static VRChat user id regex");
     regex
@@ -2124,12 +2134,25 @@ mod tests {
     }
 
     #[test]
+    fn a_long_word_is_not_read_as_a_user_id() {
+        // The first ten letters of "troublemakers" used to be banned.
+        assert_eq!(
+            find_user_ids("troublemakers: usr_12345678-1234-1234-1234-123456789abc and 8JoV9XEdpo"),
+            ["usr_12345678-1234-1234-1234-123456789abc", "8JoV9XEdpo"]
+        );
+    }
+
+    #[test]
     fn timed_ban_duration_parser_matches_java_units() {
         assert_eq!(parse_duration_millis("30m"), Some(1_800_000));
         assert_eq!(parse_duration_millis("6"), Some(21_600_000));
         assert_eq!(parse_duration_millis("2w"), Some(1_209_600_000));
         assert_eq!(format_duration(3 * 86_400_000 + 2 * 3_600_000), "3d2h");
         assert_eq!(parse_duration_millis("tomorrow"), None);
+        // Too long to be a timed ban; and it must never reach the addition
+        // that turns it into an expiry.
+        assert_eq!(parse_duration_millis("99999999999w"), None);
+        assert_eq!(parse_duration_millis("260w"), Some(260 * 604_800_000));
     }
 
     #[test]

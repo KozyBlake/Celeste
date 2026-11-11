@@ -14,6 +14,27 @@ pub struct PendingBanInfo {
     pub owner_snowflake: Option<String>,
     pub description: Option<String>,
     pub tags: Option<Vec<String>>,
+    /// When the dialog that owns this record was opened, in epoch
+    /// milliseconds. Absent on records written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+}
+
+/// How long a pending ban-with-tags record keeps its target to itself. The
+/// record is written when the dialog opens and only removed by Cancel, by
+/// Ban, or by the ban's audit entry. A moderator who simply closed the
+/// dialog left it behind for good, and every later attempt on that user was
+/// told moderation was already pending.
+const BAN_DIALOG_FRESH_MS: i64 = 15 * 60 * 1000;
+
+/// How long a "this action is on its way" marker blocks another action on
+/// the same user. A real one lives for the length of one VRChat request. One
+/// that outlived its attempt -- Celeste closing between writing it and
+/// calling VRChat -- used to block that user's ban or unban for ever.
+const ACTION_MARKER_FRESH_MS: i64 = 10 * 60 * 1000;
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,10 +62,18 @@ impl PendingModeration {
     }
 
     pub fn add_ban_info(&self, target: &str, owner: &str) -> anyhow::Result<bool> {
+        self.add_ban_info_at(target, owner, now_ms())
+    }
+
+    fn add_ban_info_at(&self, target: &str, owner: &str, now: i64) -> anyhow::Result<bool> {
         let added = self.edit_bans(|bans| {
-            if bans.contains_key(target) { return false; }
+            let in_use = bans.get(target).is_some_and(|info| {
+                info.created_at.is_some_and(|at| now - at < BAN_DIALOG_FRESH_MS)
+            });
+            if in_use { return false; }
             bans.insert(target.to_string(), PendingBanInfo {
                 owner_snowflake: Some(owner.to_string()),
+                created_at: Some(now),
                 ..PendingBanInfo::default()
             });
             true
@@ -53,19 +82,29 @@ impl PendingModeration {
     }
 
     pub fn add_pending(&self, event_type: &str, target: &str, actor: &str) -> anyhow::Result<bool> {
+        self.add_pending_at(event_type, target, actor, now_ms())
+    }
+
+    fn add_pending_at(&self, event_type: &str, target: &str, actor: &str, now: i64) -> anyhow::Result<bool> {
         let key = format!("{event_type}:{target}");
-        self.edit_pending(|pending| {
-            if pending.contains_key(&key) {
+        self.edit_pending(|pending, written| {
+            let in_flight = pending.contains_key(&key)
+                && written.get(&key).is_some_and(|at| now - at < ACTION_MARKER_FRESH_MS);
+            if in_flight {
                 return false;
             }
-            pending.insert(key, actor.to_string());
+            pending.insert(key.clone(), actor.to_string());
+            written.insert(key, now);
             true
         })
     }
 
     pub fn take_pending(&self, event_type: &str, target: &str) -> anyhow::Result<Option<String>> {
         let key = format!("{event_type}:{target}");
-        self.edit_pending(|pending| pending.remove(&key))
+        self.edit_pending(|pending, written| {
+            written.remove(&key);
+            pending.remove(&key)
+        })
     }
 
     pub fn take_pending_from_dir(
@@ -160,7 +199,13 @@ impl PendingModeration {
         Ok(output)
     }
 
-    fn edit_pending<T>(&self, edit: impl FnOnce(&mut HashMap<String, String>) -> T) -> anyhow::Result<T> {
+    /// Edits the action markers together with the time each was written.
+    /// The times live in a map of their own so `pendingModActions` keeps the
+    /// shape Java reads.
+    fn edit_pending<T>(
+        &self,
+        edit: impl FnOnce(&mut HashMap<String, String>, &mut HashMap<String, i64>) -> T,
+    ) -> anyhow::Result<T> {
         let _file_guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut value = self.value.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(fresh) = self.read_disk() {
@@ -169,8 +214,15 @@ impl PendingModeration {
         let mut pending: HashMap<String, String> = value.get("pendingModActions").cloned()
             .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
-        let output = edit(&mut pending);
-        value.as_object_mut().expect("object established by open").insert(
+        let mut written: HashMap<String, i64> = value.get("pendingModActionTimes").cloned()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        let output = edit(&mut pending, &mut written);
+        // A time with no marker is left over from a marker Java removed.
+        written.retain(|key, _| pending.contains_key(key));
+        let object = value.as_object_mut().expect("object established by open");
+        object.insert("pendingModActionTimes".to_string(), serde_json::to_value(written)?);
+        object.insert(
             "pendingModActions".to_string(), serde_json::to_value(pending)?);
         let text = serde_json::to_string_pretty(&*value)?;
         celeste_core::file_backups::write(&self.file, &text)?;
@@ -221,6 +273,43 @@ mod tests {
         pending.restore_ban_info("usr_x", taken).unwrap();
         let newer = pending.take_ban_info("usr_x").unwrap().expect("the newer record");
         assert_eq!(newer.owner_snowflake.as_deref(), Some("222"));
+    }
+
+    #[test]
+    fn a_marker_left_behind_stops_blocking_once_it_is_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PendingModeration::open(dir.path());
+        let start = 1_000_000_000_000;
+        assert!(store.add_pending_at("group.user.ban", "usr_x", "usr_first", start).unwrap());
+        // Seconds later it is a real action in flight.
+        assert!(!store.add_pending_at("group.user.ban", "usr_x", "usr_second", start + 5_000).unwrap());
+        // Long after, nothing is in flight; the user must be actionable again.
+        let later = start + ACTION_MARKER_FRESH_MS;
+        assert!(store.add_pending_at("group.user.ban", "usr_x", "usr_second", later).unwrap());
+        assert_eq!(store.take_pending("group.user.ban", "usr_x").unwrap().as_deref(), Some("usr_second"));
+
+        // A marker from before times were recorded counts as old.
+        std::fs::write(
+            dir.path().join("pending_moderation_actions.json"),
+            r#"{"pendingModActions":{"group.user.unban:usr_y":"usr_old"}}"#,
+        ).unwrap();
+        assert!(store.add_pending("group.user.unban", "usr_y", "usr_new").unwrap());
+    }
+
+    #[test]
+    fn an_abandoned_ban_dialog_stops_blocking_once_it_is_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PendingModeration::open(dir.path());
+        let start = 1_000_000_000_000;
+        assert!(store.add_ban_info_at("usr_x", "111", start).unwrap());
+        store.set_ban_info_tags("usr_x", vec!["old-tag".into()]).unwrap();
+        assert!(!store.add_ban_info_at("usr_x", "222", start + 60_000).unwrap());
+        // The first moderator closed the dialog and never came back.
+        assert!(store.add_ban_info_at("usr_x", "222", start + BAN_DIALOG_FRESH_MS).unwrap());
+        assert!(!store.is_ban_info_owner("usr_x", "111"));
+        let info = store.take_ban_info("usr_x").unwrap().unwrap();
+        assert_eq!(info.owner_snowflake.as_deref(), Some("222"));
+        assert!(info.tags.is_none(), "the abandoned dialog's tags do not carry over");
     }
 
     #[test]
