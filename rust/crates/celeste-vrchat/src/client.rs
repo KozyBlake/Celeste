@@ -170,6 +170,10 @@ pub struct NewGroupPost<'a> {
     pub role_id: Option<&'a str>,
 }
 
+/// How long one VRChat request may take to connect, and to finish.
+const REQUEST_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
 pub struct VrChatClient {
     http: Client,
     base_url: String,
@@ -249,6 +253,16 @@ impl VrChatClient {
         let http = Client::builder()
             .cookie_provider(cookies.clone())
             .user_agent(celeste_core::identity::user_agent())
+            // reqwest waits for ever by default. The log listener and the
+            // audit poller each make their requests one at a time, so a
+            // single connection that stopped answering -- a dropped route,
+            // a server that accepted and then went quiet -- froze join
+            // checks or audit polling for the rest of the run, with no
+            // error to log because nothing had failed yet. Every request
+            // here is a small JSON exchange; these are generous for that
+            // and turn a hang into a failed lookup that gets retried.
+            .connect_timeout(REQUEST_CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
             .build()?;
         Ok(VrChatClient {
             http,
