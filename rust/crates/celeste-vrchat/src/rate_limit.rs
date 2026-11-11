@@ -204,80 +204,102 @@ fn human(duration: Duration) -> String {
 
 impl SendLimited for reqwest::RequestBuilder {
     async fn send_limited(self, limiter: &VrcRateLimiter) -> reqwest::Result<reqwest::Response> {
-        // Describe the request before sending, because `send` consumes the
-        // builder. The path only: a query string can carry a display name
-        // somebody searched for, which has no business in a log file.
-        let described = self
-            .try_clone()
-            .and_then(|builder| builder.build().ok())
-            .map(|request| {
-                (
-                    request.method().to_string(),
-                    request.url().path().to_string(),
-                )
-            });
-        let (method, path) = described.unwrap_or_else(|| ("?".to_string(), "?".to_string()));
-
-        let backoff_before = limiter.backoff_remaining();
-        if !backoff_before.is_zero() {
-            tracing::info!(
-                "Holding {method} {path} for up to {} — VRChat asked this client to slow down and it is still waiting that out",
-                human(backoff_before)
-            );
+        // A 429 means VRChat did not act on the request, so it is safe to
+        // ask again whatever the method. Without this the request that drew
+        // the 429 was the one request that never benefited from the wait:
+        // everything queued behind it went through afterwards, and it
+        // failed -- a moderation post without its profile, a snapshot that
+        // was never taken. Once only: a second refusal is VRChat's answer.
+        let again = self.try_clone();
+        let response = send_once(self, limiter).await?;
+        if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Ok(response);
         }
-
-        let queued_at = std::time::Instant::now();
-        limiter.acquire().await;
-        let waited = queued_at.elapsed();
-
-        let sent_at = std::time::Instant::now();
-        let response = match self.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                tracing::warn!(
-                    "Could not reach VRChat for {method} {path} after {}: {error}",
-                    human(sent_at.elapsed())
-                );
-                return Err(error);
-            }
-        };
-        let took = sent_at.elapsed();
-
-        // A wait under a tenth of a second is the token bucket doing its
-        // job invisibly; saying so on every request would bury the ones
-        // that actually queued.
-        let queueing = if waited >= Duration::from_millis(100) {
-            format!(" (waited {} for the rate limit first)", human(waited))
-        } else {
-            String::new()
-        };
-        tracing::debug!(
-            "Asked VRChat: {method} {path} — {} in {}{queueing}",
-            response.status(),
-            human(took)
-        );
-
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            let backoff = parse_retry_after(
-                response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|value| value.to_str().ok()),
-            );
-            let told_us = if response.headers().contains_key("retry-after") {
-                "VRChat said how long to wait"
-            } else {
-                "VRChat did not say how long, so this is Celeste's own default"
-            };
-            tracing::warn!(
-                "VRChat refused {method} {path} for going too fast (HTTP 429). Every request is \
-                 held for {} — {told_us}",
-                human(backoff)
-            );
-            limiter.penalize(backoff);
-        }
-        Ok(response)
+        let Some(again) = again else { return Ok(response) };
+        tracing::info!("Asking VRChat again once that wait is over, rather than giving the request up");
+        send_once(again, limiter).await
     }
+}
+
+/// One pass through the limiter: wait for a token, send, and on a 429 back
+/// the whole client off.
+async fn send_once(
+    request: reqwest::RequestBuilder,
+    limiter: &VrcRateLimiter,
+) -> reqwest::Result<reqwest::Response> {
+    // Describe the request before sending, because `send` consumes the
+    // builder. The path only: a query string can carry a display name
+    // somebody searched for, which has no business in a log file.
+    let described = request
+        .try_clone()
+        .and_then(|builder| builder.build().ok())
+        .map(|request| {
+            (
+                request.method().to_string(),
+                request.url().path().to_string(),
+            )
+        });
+    let (method, path) = described.unwrap_or_else(|| ("?".to_string(), "?".to_string()));
+
+    let backoff_before = limiter.backoff_remaining();
+    if !backoff_before.is_zero() {
+        tracing::info!(
+            "Holding {method} {path} for up to {} — VRChat asked this client to slow down and it is still waiting that out",
+            human(backoff_before)
+        );
+    }
+
+    let queued_at = std::time::Instant::now();
+    limiter.acquire().await;
+    let waited = queued_at.elapsed();
+
+    let sent_at = std::time::Instant::now();
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(
+                "Could not reach VRChat for {method} {path} after {}: {error}",
+                human(sent_at.elapsed())
+            );
+            return Err(error);
+        }
+    };
+    let took = sent_at.elapsed();
+
+    // A wait under a tenth of a second is the token bucket doing its
+    // job invisibly; saying so on every request would bury the ones
+    // that actually queued.
+    let queueing = if waited >= Duration::from_millis(100) {
+        format!(" (waited {} for the rate limit first)", human(waited))
+    } else {
+        String::new()
+    };
+    tracing::debug!(
+        "Asked VRChat: {method} {path} — {} in {}{queueing}",
+        response.status(),
+        human(took)
+    );
+
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let backoff = parse_retry_after(
+            response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok()),
+        );
+        let told_us = if response.headers().contains_key("retry-after") {
+            "VRChat said how long to wait"
+        } else {
+            "VRChat did not say how long, so this is Celeste's own default"
+        };
+        tracing::warn!(
+            "VRChat refused {method} {path} for going too fast (HTTP 429). Every request is \
+             held for {} — {told_us}",
+            human(backoff)
+        );
+        limiter.penalize(backoff);
+    }
+    Ok(response)
 }
 
 #[cfg(test)]

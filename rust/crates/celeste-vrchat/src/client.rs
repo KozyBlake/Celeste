@@ -513,8 +513,12 @@ impl VrChatClient {
             let page = self
                 .get_group_audit_logs_filtered(group_id, PAGE_SIZE, offset, filter)
                 .await?;
+            // An empty page ends the walk whatever `hasNext` claims: with
+            // nothing to add, asking again could only loop, at the rate
+            // limiter's full ten requests a second.
+            let empty = page.results.is_empty();
             entries.extend(page.results);
-            if !page.has_next {
+            if !page.has_next || empty {
                 break;
             }
             offset = offset.saturating_add(PAGE_SIZE);
@@ -3507,6 +3511,52 @@ mod tests {
             blocked.is_err(),
             "the next request must share audit's backoff"
         );
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_request_is_asked_again_after_the_wait() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/users/usr_1"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/users/usr_1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "usr_1",
+                "displayName": "Someone"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = VrChatClient::with_base_url(&server.uri()).unwrap();
+        let started = std::time::Instant::now();
+        let user = client.get_user("usr_1").await.expect("the second answer is the one that counts");
+        assert_eq!(user.display_name.as_deref(), Some("Someone"));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(900), "it waited as asked first");
+    }
+
+    #[tokio::test]
+    async fn an_empty_audit_page_ends_the_query_even_if_more_is_promised() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/groups/grp_1/auditLogs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [],
+                "totalCount": 0,
+                "hasNext": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = VrChatClient::with_base_url(&server.uri()).unwrap();
+        let entries = client
+            .query_group_audit_logs("grp_1", &GroupAuditLogFilter::default())
+            .await
+            .unwrap();
+        assert!(entries.is_empty());
     }
 
     #[test]
