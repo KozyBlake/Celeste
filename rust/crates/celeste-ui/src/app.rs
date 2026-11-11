@@ -10212,26 +10212,25 @@ fn system_font_paths_for(characters: &std::collections::BTreeSet<char>) -> Vec<P
 
     #[cfg(target_os = "windows")]
     {
-        // Windows picks a fixed set of CJK faces rather than asking the
-        // system which font covers each glyph.
-        let _ = characters;
         let fonts = std::env::var_os("WINDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
             .join("Fonts");
-        // These cover Japanese, Korean and Simplified/Traditional Chinese.
-        // They are loaded only after egui reports a missing live-name glyph.
-        [
-            "YuGothR.ttc",
-            "meiryo.ttc",
-            "malgun.ttf",
-            "msyh.ttc",
-            "msjh.ttc",
-        ]
-        .into_iter()
-        .map(|name| fonts.join(name))
-        .filter(|path| path.is_file())
-        .collect()
+        // One face per script that is actually missing: the first of each
+        // group of alternatives that this copy of Windows has.
+        let mut found = Vec::new();
+        for alternatives in windows_cjk_fonts_for(characters) {
+            let installed = alternatives
+                .iter()
+                .map(|name| fonts.join(name))
+                .find(|path| path.is_file());
+            if let Some(path) = installed {
+                if !found.contains(&path) {
+                    found.push(path);
+                }
+            }
+        }
+        found
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -10239,6 +10238,59 @@ fn system_font_paths_for(characters: &std::collections::BTreeSet<char>) -> Vec<P
         let _ = characters;
         Vec::new()
     }
+}
+
+/// Which of Windows' East Asian faces the missing characters call for, as
+/// groups of alternatives in order of preference.
+///
+/// Windows has no cheap way to ask which font covers a glyph, so this used
+/// to answer every missing character -- one Korean name, say -- by loading
+/// all five faces, tens of megabytes that then stayed loaded for the rest
+/// of the run. Each is held whole in memory, and beside them everything
+/// else Celeste itself allocates is small. The script of a character says
+/// which face is needed, so only that one is loaded.
+#[cfg(any(target_os = "windows", test))]
+fn windows_cjk_fonts_for(
+    characters: &std::collections::BTreeSet<char>,
+) -> Vec<&'static [&'static str]> {
+    const JAPANESE: &[&str] = &["YuGothR.ttc", "meiryo.ttc"];
+    const KOREAN: &[&str] = &["malgun.ttf"];
+    const TRADITIONAL: &[&str] = &["msjh.ttc", "msyh.ttc"];
+    const HAN: &[&str] = &["msyh.ttc", "msjh.ttc", "YuGothR.ttc", "meiryo.ttc"];
+    // Anything else the base fonts lack: a symbol, a full-width form. One
+    // broad face, where every such character used to bring in all five.
+    const GENERAL: &[&str] = &["YuGothR.ttc", "msyh.ttc", "meiryo.ttc", "malgun.ttf"];
+
+    let (mut kana, mut hangul, mut bopomofo, mut han, mut other) = (false, false, false, false, false);
+    for character in characters {
+        match u32::from(*character) {
+            0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => kana = true,
+            0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF => hangul = true,
+            0x3100..=0x312F | 0x31A0..=0x31BF => bopomofo = true,
+            0x2E80..=0x2FDF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F => han = true,
+            _ => other = true,
+        }
+    }
+    let mut wanted = Vec::new();
+    if kana {
+        wanted.push(JAPANESE);
+    }
+    if hangul {
+        wanted.push(KOREAN);
+    }
+    if bopomofo {
+        wanted.push(TRADITIONAL);
+    }
+    // A Japanese face carries the Han characters too, so kanji beside kana
+    // need nothing more. Han on its own cannot be told apart by language;
+    // the Simplified Chinese face has the widest coverage.
+    if han && !kana {
+        wanted.push(HAN);
+    }
+    if other && wanted.is_empty() {
+        wanted.push(GENERAL);
+    }
+    wanted
 }
 
 fn apply_font_fallbacks(ctx: &egui::Context, paths: &[PathBuf]) {
@@ -10492,6 +10544,28 @@ fn spawn_unattended_vrchat_login(
 
 #[cfg(test)]
 mod tests {
+    fn fonts_for(text: &str) -> Vec<&'static str> {
+        windows_cjk_fonts_for(&text.chars().collect())
+            .into_iter()
+            .map(|alternatives| alternatives[0])
+            .collect()
+    }
+
+    #[test]
+    fn a_missing_character_loads_the_one_windows_font_its_script_needs() {
+        assert_eq!(fonts_for("한국어"), vec!["malgun.ttf"]);
+        assert_eq!(fonts_for("ひらがなカタカナ"), vec!["YuGothR.ttc"]);
+        // Kanji beside kana are Japanese, and the Japanese face has them.
+        assert_eq!(fonts_for("日本語のなまえ"), vec!["YuGothR.ttc"]);
+        assert_eq!(fonts_for("中文名字"), vec!["msyh.ttc"]);
+        assert_eq!(fonts_for("ㄅㄆㄇ"), vec!["msjh.ttc"]);
+        // Two scripts in the instance at once: one face each, not all five.
+        assert_eq!(fonts_for("한국어かな"), vec!["YuGothR.ttc", "malgun.ttf"]);
+        // Something else the base fonts lack still gets one broad face.
+        assert_eq!(fonts_for("★"), vec!["YuGothR.ttc"]);
+        assert!(fonts_for("").is_empty());
+    }
+
     #[test]
     fn bundled_window_icon_is_valid_and_square() {
         let icon = decode_window_icon(BUNDLED_WINDOW_ICON).expect("bundled icon must decode");
