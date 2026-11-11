@@ -61,6 +61,7 @@ or from Discord with `/settings edit`.
 |---|---|---|---|
 | Advisory: flag a bot service advertised in a bio | `advisory_flag_bot_indicator` | boolean (default `true`) | Flags a player whose VRChat bio advertises an automation service, from the list in bot_bio_markers.json. Celeste never acts on this by itself: a bio is text its owner typed, so it can be a joke or a frame-up as easily as a confession. Reading a bio costs one extra API request per join, made only while this or the matching TTS setting is on. |
 | Advisory: flag Nuisance trust rank | `advisory_flag_nuisance_rank` | boolean (default `true`) | Flags players VRChat has marked as a probable nuisance. |
+| Advisory: flag repeated join-and-leave cycling | `advisory_flag_rejoin_pattern` | boolean (default `true`) | Flags a player who joins and leaves repeatedly in a short time, the pattern harvesting bots show. Read from VRChat's own log, so it costs no API requests, and it still works when an account advertises nothing. Someone whose game keeps crashing on load looks the same from outside, so this reports what it counted and never acts on it. |
 | Advisory: flag Visitor trust rank | `advisory_flag_visitor_rank` | boolean (default `false`) | Flags players still on Visitor rank. |
 | Advisory: mixed-character names | `advisory_show_mixed_character_names` | boolean (default `true`) | Flags display names that mix scripts, a common way to impersonate another member. |
 | Advisory: new players | `advisory_show_new_players` | boolean (default `true`) | Flags accounts younger than the age set below. |
@@ -95,6 +96,7 @@ or from Discord with `/settings edit`.
 | TTS: Announce new players | `tts_announce_new_players` | boolean (default `true`) | Speaks a warning when an account younger than the age below joins. |
 | TTS: announce Nuisance rank (with alarm chime) | `tts_announce_nuisance_rank` | boolean (default `true`) | Speaks a warning when a probable-nuisance player joins. |
 | TTS: Announce players newer than (days) | `tts_announce_players_newer_than_days` | integer `1`–`365` (default `30`) | How new an account has to be, in days, to count as a new player. |
+| TTS: announce repeated join-and-leave cycling | `tts_announce_rejoin_pattern` | boolean (default `true`) | Speaks a warning when a player has joined and left several times in a few minutes. |
 | TTS: Announce suspicious pronouns | `tts_announce_suspicious_pronouns` | boolean (default `true`) | Speaks a warning when a pronoun field matches your bad-pronoun list. |
 | TTS: announce Visitor rank | `tts_announce_visitor_rank` | boolean (default `false`) | Speaks a warning when a Visitor-rank player joins. |
 | TTS: Announce Votes-to-Kick | `tts_announce_votes_to_kick` | boolean (default `true`) | Speaks a warning when a vote-kick starts. |
@@ -165,4 +167,4 @@ or from Discord with `/settings edit`.
 
 ---
 
-108 settings in 6 categories.
+110 settings in 6 categories.

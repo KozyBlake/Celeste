@@ -28,6 +28,8 @@ pub fn describe(id: &str) -> Option<&'static str> {
         "advisory_show_mixed_character_names" => "Flags display names that mix scripts, a common way to impersonate another member.",
         "advisory_show_votes_to_kick" => "Flags players the instance has started a vote-kick against.",
         "advisory_flag_visitor_rank" => "Flags players still on Visitor rank.",
+        "advisory_flag_rejoin_pattern" => "Flags a player who joins and leaves repeatedly in a short time, the pattern harvesting bots show. Read from VRChat's own log, so it costs no API requests, and it still works when an account advertises nothing. Someone whose game keeps crashing on load looks the same from outside, so this reports what it counted and never acts on it.",
+        "tts_announce_rejoin_pattern" => "Speaks a warning when a player has joined and left several times in a few minutes.",
         "advisory_flag_bot_indicator" => "Flags a player whose VRChat bio advertises an automation service, from the list in bot_bio_markers.json. Celeste never acts on this by itself: a bio is text its owner typed, so it can be a joke or a frame-up as easily as a confession. Reading a bio costs one extra API request per join, made only while this or the matching TTS setting is on.",
         "tts_announce_bot_indicator" => "Speaks a warning, naming the matched string, when a joining player's bio advertises an automation service.",
         "advisory_flag_nuisance_rank" => "Flags players VRChat has marked as a probable nuisance.",

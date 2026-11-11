@@ -205,9 +205,11 @@ pub struct Settings {
     pub advisory_flag_nuisance_rank: Arc<FileValued<bool>>,
     pub advisory_flag_visitor_rank: Arc<FileValued<bool>>,
     pub advisory_flag_bot_indicator: Arc<FileValued<bool>>,
+    pub advisory_flag_rejoin_pattern: Arc<FileValued<bool>>,
     pub announce_nuisance_rank: Arc<FileValued<bool>>,
     pub announce_visitor_rank: Arc<FileValued<bool>>,
     pub announce_bot_indicator: Arc<FileValued<bool>>,
+    pub announce_rejoin_pattern: Arc<FileValued<bool>>,
 
     // --- ScarletEventListener.java: Moderation ---
     pub attempt_avatar_image_match: Arc<FileValued<bool>>,
@@ -827,6 +829,18 @@ impl Settings {
             advisory_flag_bot_indicator: registry.boolean(
                 "advisory_flag_bot_indicator",
                 "Advisory: flag a bot service advertised in a bio",
+                SettingCategory::Notifications,
+                true,
+            ),
+            advisory_flag_rejoin_pattern: registry.boolean(
+                "advisory_flag_rejoin_pattern",
+                "Advisory: flag repeated join-and-leave cycling",
+                SettingCategory::Notifications,
+                true,
+            ),
+            announce_rejoin_pattern: registry.boolean(
+                "tts_announce_rejoin_pattern",
+                "TTS: announce repeated join-and-leave cycling",
                 SettingCategory::Notifications,
                 true,
             ),

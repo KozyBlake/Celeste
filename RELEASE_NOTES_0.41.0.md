@@ -1,6 +1,7 @@
 # Celeste 0.41.0
 
-A call-out when an account advertising an automation service joins, and two
+Two call-outs for the automated accounts harvesting instances -- one for what
+they say about themselves, one for how they behave -- and two
 release-pipeline faults that had been quietly wrong for several versions —
 one of which meant **the in-app update check had never worked at all**.
 
@@ -56,6 +57,40 @@ join cache with the existing user lookup, on the grounds that a bio does
 not change minute to minute. For scale: the join path already made two
 requests per player, so this is a third rather than a new kind of traffic.
 
+## A call-out for accounts that cycle in and out
+
+A bio marker only works while the operator is advertising. Several of
+these accounts join and leave with nothing in their bio at all, so the
+other half of this release watches behaviour instead.
+
+Harvesting bots work by cycling: enter, record who is present and what
+each person is wearing, leave, come back. Celeste now measures how long
+each player stays, and says something when one of them joins and leaves
+repeatedly in a short time:
+
+> Vex joined and left 3 times in 4 minutes.
+
+This reads VRChat's own log, so it costs no API request at all, and it
+keeps working on an account that advertises nothing.
+
+The thresholds are deliberately dull -- three visits under ninety seconds
+inside fifteen minutes -- because people land in the wrong instance and
+leave again constantly, and a call-out for every brief visitor is a
+call-out everybody learns to ignore. It reports once per run of the
+pattern rather than once per visit, so an account cycling for an hour
+interrupts a moderator once. Counts are per instance and reset when you
+move, so following friends around does not accumulate.
+
+As with the bio markers, **nothing acts on this.** It reports what it
+counted, not what it concluded: somebody whose game is crashing on load
+produces exactly the same shape from the outside, and that person wants
+help rather than suspicion.
+
+Two settings, both on by default, under **Notifications**:
+
+- `advisory_flag_rejoin_pattern`
+- `tts_announce_rejoin_pattern`
+
 ## The update check had never once worked
 
 Releases here are tagged `Celeste-0.40.0`. The version parser stripped a
@@ -103,7 +138,7 @@ triggers on `Celeste-*` too, and checks the tag against the version in
 
 ## Also in this release
 
-- `SETTINGS.md` regenerated: 108 settings in 6 categories.
+- `SETTINGS.md` regenerated: 110 settings in 6 categories.
 
 Celeste is still a vibe-coded project, and it is still looking for Rust
 developers willing to improve it and for testers willing to run it.

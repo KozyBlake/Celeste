@@ -61,6 +61,7 @@ use celeste_core::data::CelesteData;
 use celeste_core::instance_roster::InstanceRoster;
 use celeste_core::pacer::Pacer;
 use celeste_core::pronoun_lists::PronounLists;
+use celeste_core::rejoin_pattern::RejoinTracker;
 use celeste_core::settings::Settings;
 use celeste_core::staff_list::StaffList;
 use celeste_core::trust_rank::TrustRank;
@@ -153,6 +154,10 @@ pub struct CelesteEventListener {
     /// Tracks whether the session being tailed ended cleanly, and who was
     /// last loading an avatar if it did not.
     crash_watch: celeste_core::crash_watch::CrashWatch,
+    /// Who has been cycling in and out of this instance. Per-instance: a
+    /// pattern is about one room, and carrying counts across instances
+    /// would accumulate them for somebody following their friends around.
+    rejoins: RejoinTracker,
     /// Each user's watched-group standing, from the check run on join.
     ///
     /// Kept because a crash report names a person and the next question
@@ -293,6 +298,7 @@ impl CelesteEventListener {
             warned_no_vrchat_session: false,
             seen_api_log_lines: false,
             crash_watch: celeste_core::crash_watch::CrashWatch::new(),
+            rejoins: RejoinTracker::new(),
             seen_moderation_shapes: std::collections::HashSet::new(),
             watched_group_profiles: std::collections::HashMap::new(),
             auto_ban_attempted: HashSet::new(),
@@ -537,6 +543,7 @@ impl CelesteEventListener {
         self.user_ids_join_order.clear();
         self.left_user_ids.clear();
         self.auto_ban_attempted.clear();
+        self.rejoins.reset();
 
         self.deps.ui.set_instance(Some(InstanceState {
             location: location.clone(),
@@ -586,6 +593,11 @@ impl CelesteEventListener {
             self.user_ids_join_order.push(user_id.clone());
         }
         self.user_id_to_joined.insert(user_id.clone(), joined_utc);
+        // Only live joins: a catch-up replay of an old log would otherwise
+        // manufacture a cycling pattern out of history.
+        if !preamble {
+            self.rejoins.record_join(&user_id, timestamp);
+        }
         let is_rejoin_from_prev = self.prev_instance_user_ids.remove(&user_id) && self.is_same_as_previous_instance;
         // Rejoin of the current instance: this user has left it at least
         // once already this session.
@@ -678,6 +690,47 @@ impl CelesteEventListener {
         self.user_ids_join_order.retain(|id| id != &user_id);
         if !user_id.is_empty() {
             self.left_user_ids.insert(user_id.clone());
+        }
+
+        // Harvesting bots join, record who is present and what they are
+        // wearing, and leave again, on the order of a minute. That shape
+        // comes out of VRChat's own log, so it costs no API request -- and
+        // unlike a bio marker it still holds the day an operator stops
+        // advertising, because the cycling is what the bot is for.
+        //
+        // Reported once per run of the pattern, not once per visit, and
+        // only after several inside a window: people land in the wrong
+        // instance and leave constantly, and a call-out for every brief
+        // visitor is one everybody learns to ignore.
+        //
+        // It states what it counted and takes no action. Someone whose
+        // game is crashing on load looks identical from out here, and that
+        // person needs help rather than suspicion.
+        if !preamble {
+            if let Some(pattern) = self.rejoins.record_leave(&user_id, &display_name, timestamp) {
+                let counted = pattern.describe();
+                if self.deps.settings.advisory_flag_rejoin_pattern.get() {
+                    self.deps.ui.append_cli_output(&format!(
+                        "\u{26a0} {display_name} {counted} - the pattern harvesting bots show. Nothing has been done about it."
+                    ));
+                }
+                if self.deps.settings.announce_rejoin_pattern.get() {
+                    self.deps.tts.speak(
+                        &marker("rejoin"),
+                        &format!(
+                            "{} {counted}.",
+                            celeste_core::names::sanitize_name_for_speech(&display_name)
+                        ),
+                    );
+                }
+                tracing::warn!(
+                    user_id = %user_id,
+                    display_name = %display_name,
+                    short_visits = pattern.short_visits,
+                    span_minutes = pattern.span_minutes,
+                    "Player {display_name} {counted}"
+                );
+            }
         }
         // Their last-known avatar name, stats and name->id mapping are kept
         // deliberately, so the row still shows what they were wearing.

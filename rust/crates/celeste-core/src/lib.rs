@@ -25,6 +25,7 @@ pub mod paths;
 pub mod permission;
 pub mod player_search;
 pub mod readiness;
+pub mod rejoin_pattern;
 pub mod pronoun_lists;
 pub mod pronoun_validator;
 pub mod secure_store;
