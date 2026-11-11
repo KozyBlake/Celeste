@@ -51,6 +51,7 @@ celeste-testing
 # running-run.json marks a run as in progress; one left behind is how the
 # next start knows the last one was killed. Never a committed file.
 rust/running-run.json
+rust/bot_bio_markers.json
 rust/live.json
 rust/global.json
 rust/registry.json
@@ -80,6 +81,7 @@ home/
 /secure-prefs.json
 /global-prefs.key
 /running-run.json
+/bot_bio_markers.json
 /discord_bot.json
 /staff_list.json
 /secret_staff_list.json
