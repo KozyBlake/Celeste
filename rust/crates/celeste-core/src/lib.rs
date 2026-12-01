@@ -15,6 +15,7 @@ pub mod java_hash;
 pub mod json_cache;
 pub mod legacy_import;
 pub mod legacy_archive;
+pub mod license;
 pub mod log;
 pub mod maths;
 pub mod misc_utils;

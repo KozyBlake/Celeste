@@ -11,6 +11,31 @@ group yet. Your current version stays a safe fallback: this build adds a
 few fields to its data files that older builds ignore, so going back loses
 nothing.
 
+## Licence agreement on first start
+
+Celeste is licensed under the PolyForm Shield License 1.0.0, and that licence
+only applies to people who agree to it. Until now nothing in the app said so.
+Celeste now asks once, before anything else runs, with a short plain summary
+of the terms and a link to the full licence (a copy is also saved in the data
+folder as `LICENSE.txt`). "I don't agree" closes Celeste.
+
+Everyone sees this once, including existing users. Updating Celeste does not
+ask again; only a change to the licence itself does. Without a screen, start
+Celeste with `--accept-license` or set `CELESTE_ACCEPT_LICENSE=1`. On Linux
+the dialog uses zenity, or kdialog where zenity is not installed; with
+neither, use the same flag.
+
+The same screen explains the antivirus warning below.
+
+## About the ClamAV warning
+
+ClamAV, one of the engines on VirusTotal, flags Celeste's Windows builds as
+`Win.Trojan.ChaosBotDLL`. This is a false detection, and it has been reported
+to ClamAV. Celeste is a Rust program with a built-in Discord bot that uses
+Windows' speech engine through PowerShell, which is the same broad shape as
+that malware family. Every other engine reports the build as clean, and the
+source and the GitHub Actions build that produced it are public.
+
 ## Moderation pings now work
 
 The "Discord: Ping on Instance Warn / Instance Kick / Member Remove / User

@@ -52,6 +52,75 @@ fn main() {
     }
 }
 
+/// Asks for the licence agreement if this data folder has not accepted the
+/// licence now in force. Returns whether Celeste may carry on.
+///
+/// With a screen, that is a dialog whose only ways out are "I agree" and
+/// closing Celeste. `--accept-license` or `CELESTE_ACCEPT_LICENSE=1` agree
+/// without it, which is the only way with no screen, or when the dialog
+/// cannot be shown; either of those otherwise closes Celeste with the
+/// terms and those instructions in the log and on the terminal.
+fn ensure_license_accepted(data_dir: &std::path::Path, headless: bool) -> bool {
+    use celeste_core::license;
+
+    let license_copy = match license::save_license_copy(data_dir) {
+        Ok(path) => Some(path),
+        Err(error) => {
+            tracing::warn!(%error, "Could not save a copy of the licence in the data folder");
+            None
+        }
+    };
+    if license::accepted(data_dir) {
+        return true;
+    }
+
+    let refuse = |why: &str| {
+        eprintln!(
+            "{}\n\n{why} Start Celeste with {} or set {}=1 to agree.",
+            license::agreement_text(license_copy.as_deref()),
+            license::ACCEPT_FLAG,
+            license::ACCEPT_ENV
+        );
+        tracing::error!(
+            "The licence agreement has not been accepted ({why}); Celeste is closing. \
+             Start it with {} or set {}=1 to agree.",
+            license::ACCEPT_FLAG,
+            license::ACCEPT_ENV
+        );
+        false
+    };
+
+    // Agreeing on the command line is an explicit answer too, and the only
+    // one there is with no screen, or no program to draw the dialog.
+    let how = if license::accepted_on_command_line(
+        std::env::args_os().skip(1),
+        std::env::var_os(license::ACCEPT_ENV),
+    ) {
+        "command line"
+    } else if headless {
+        return refuse("There is no screen to ask on.");
+    } else {
+        match celeste_ui::dialogs::agreement(
+            "Celeste licence agreement",
+            license::agreement_text(license_copy.as_deref()),
+        ) {
+            Ok(true) => "dialog",
+            Ok(false) => {
+                tracing::info!("The licence agreement was not accepted; Celeste is closing");
+                return false;
+            }
+            Err(error) => return refuse(&format!("The agreement could not be shown: {error}.")),
+        }
+    };
+
+    if let Err(error) = license::record_acceptance(data_dir, how) {
+        // Agreed, so carry on; it will only be asked again next time.
+        tracing::warn!(%error, "Could not record that the licence was accepted");
+    }
+    tracing::info!(license = license::LICENSE_ID, how, "The licence agreement was accepted");
+    true
+}
+
 fn run() -> anyhow::Result<()> {
     // A splash helper is the same executable on a deliberately tiny code
     // path. Keeping its eframe event loop in a separate process is reliable
@@ -108,6 +177,13 @@ fn run() -> anyhow::Result<()> {
         // Java prompts when a config exists in more than one known
         // location; at minimum, say so rather than silently preferring one.
         tracing::warn!("Another Celeste config also exists at {} - it is not being used", other.display());
+    }
+
+    // Nothing past here runs until the licence is accepted: no imports, no
+    // run marker, no services. Declining ends the launch.
+    startup_splash.status("Checking the licence agreement...");
+    if !ensure_license_accepted(&data_dir, headless) {
+        return Ok(());
     }
 
     // The panic hook above covers a Rust panic. It cannot cover being

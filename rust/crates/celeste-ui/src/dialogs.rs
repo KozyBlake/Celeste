@@ -37,6 +37,48 @@ pub fn pick_archive(
     run(dialog.pick_file()).map(|picked| picked.map(|file| file.path().to_path_buf()))
 }
 
+/// Asks for an agreement with "I agree" / "I don't agree" buttons. Only
+/// "I agree" counts as agreeing; closing the dialog does not.
+pub fn agreement(title: &str, description: impl Into<String>) -> Result<bool, String> {
+    const AGREE: &str = "I agree";
+    const DISAGREE: &str = "I don't agree";
+    // On Linux rfd draws this with zenity, and with no zenity it answers
+    // "Cancel" without showing anything. For an agreement that would close
+    // Celeste on every launch with no explanation, so look first, and use
+    // KDE's kdialog where zenity is missing.
+    #[cfg(target_os = "linux")]
+    if !on_path("zenity") {
+        if !on_path("kdialog") {
+            return Err("neither zenity nor kdialog is installed to show it".to_string());
+        }
+        let description = description.into();
+        let status = std::process::Command::new("kdialog")
+            .args(["--title", title, "--yes-label", AGREE, "--no-label", DISAGREE, "--yesno"])
+            .arg(&description)
+            .status()
+            .map_err(|error| format!("kdialog could not be started: {error}"))?;
+        return Ok(status.success());
+    }
+    let answer = message(
+        title,
+        description,
+        rfd::MessageButtons::OkCancelCustom(AGREE.to_string(), DISAGREE.to_string()),
+        rfd::MessageLevel::Info,
+    )?;
+    Ok(match answer {
+        rfd::MessageDialogResult::Custom(label) => label == AGREE,
+        // Some backends report a custom first button as plain Ok.
+        rfd::MessageDialogResult::Ok | rfd::MessageDialogResult::Yes => true,
+        _ => false,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
 pub fn message(
     title: &str,
     description: impl Into<String>,
