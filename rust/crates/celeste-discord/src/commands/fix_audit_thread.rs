@@ -108,7 +108,13 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
                 .content(// Java re-enters `emitUserModeration_auxMessage`, where `pollBanInfo`
                 // has already been consumed by the original poll, so no pending
                 // record is claimed on a re-fix.
-                crate::events::audit_poller::moderation_aux_content(&metadata, &tags, false))
+                crate::events::audit_poller::moderation_aux_message(
+                    &metadata,
+                    &tags,
+                    false,
+                    settings.as_deref(),
+                    &data,
+                ))
                 .components(crate::events::audit_poller::moderation_controls(
                     &entry,
                     settings.is_some_and(|settings| settings.timed_bans_enabled.get()),

@@ -449,6 +449,14 @@ fn merge_missing(destination: &mut Value, source: &mut Value, report: &mut Impor
                 }
             }
         }
+        // An empty value on the Celeste side is not a choice to keep. A
+        // user record Celeste wrote before the import says `null` for a
+        // Discord link it never had, and treating that as a conflict threw
+        // away the link Scarlet held for the same moderator.
+        (destination @ Value::Null, source) if !source.is_null() => {
+            *destination = std::mem::take(source);
+            report.records_added += 1;
+        }
         (destination, source) if destination != source => report.conflicts_preserved += 1,
         _ => {}
     }
@@ -500,6 +508,22 @@ fn merge_record_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_link_on_the_celeste_side_takes_the_link_scarlet_had() {
+        let mut destination = serde_json::json!({ "userSnowflake": null, "auditEntryIds": ["gaud_new"] });
+        let mut source = serde_json::json!({ "userSnowflake": "123", "auditEntryIds": ["gaud_old"] });
+        let mut report = ImportReport::default();
+        merge_missing(&mut destination, &mut source, &mut report);
+        assert_eq!(destination["userSnowflake"], "123");
+        assert_eq!(destination["auditEntryIds"], serde_json::json!(["gaud_new", "gaud_old"]));
+
+        // A real value on the Celeste side still wins over Scarlet's.
+        let mut destination = serde_json::json!({ "userSnowflake": "999" });
+        let mut source = serde_json::json!({ "userSnowflake": "123" });
+        merge_missing(&mut destination, &mut source, &mut report);
+        assert_eq!(destination["userSnowflake"], "999");
+    }
 
     #[test]
     fn additive_import_preserves_celeste_conflicts_and_skips_settings() {

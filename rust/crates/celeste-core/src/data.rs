@@ -323,6 +323,21 @@ impl CelesteData {
 
     // ---- global metadata (Discord<->VRChat snowflake links) ----
 
+    /// The Discord account linked to a VRChat user, from either side of the
+    /// link. The user's own record is what Java read; the global table is
+    /// what `/staff-list add` and every permission check use, and an import
+    /// can leave the two disagreeing, so a link present on either counts.
+    pub fn linked_snowflake_for(&self, user_id: &str) -> Option<String> {
+        self.user_metadata_get_snowflake(user_id).or_else(|| {
+            self.global
+                .get()
+                .user_snowflake_to_user_id
+                .iter()
+                .find(|(_, linked)| linked.as_str() == user_id)
+                .map(|(snowflake, _)| snowflake.clone())
+        })
+    }
+
     pub fn global_get_snowflake_id(&self, user_snowflake: &str) -> Option<String> {
         self.global.get().user_snowflake_to_user_id.get(user_snowflake).cloned()
     }

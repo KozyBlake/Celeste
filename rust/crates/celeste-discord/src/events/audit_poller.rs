@@ -454,7 +454,13 @@ impl AuditPoller {
                             Ok(thread) => {
                                 metadata.thread_snowflake = Some(thread.id.get().to_string());
                                 let aux = CreateMessage::new()
-                                    .content(moderation_aux_content(&metadata, &self.moderation_tags, pending_claimed))
+                                    .content(moderation_aux_message(
+                                        &metadata,
+                                        &self.moderation_tags,
+                                        pending_claimed,
+                                        Some(&self.settings),
+                                        &self.data,
+                                    ))
                                     .components(moderation_controls(
                                         &entry,
                                         self.settings.timed_bans_enabled.get(),
@@ -832,6 +838,83 @@ pub(crate) fn moderation_aux_content(
         content.push_str(description);
     }
     content.trim_start().to_string()
+}
+
+/// Whether the "Discord: Ping on …" setting for this event type is on.
+pub(crate) fn pings_on(settings: &Settings, event_type: &str) -> bool {
+    match event_type {
+        "group.instance.warn" => settings.ping_on_moderation_instance_warn.get(),
+        "group.instance.kick" => settings.ping_on_moderation_instance_kick.get(),
+        "group.member.remove" => settings.ping_on_moderation_member_remove.get(),
+        "group.user.ban" => settings.ping_on_moderation_user_ban.get(),
+        "group.user.unban" => settings.ping_on_moderation_user_unban.get(),
+        _ => false,
+    }
+}
+
+/// The first line of a moderation thread's message: who did it.
+///
+/// Port of the `content` half of Java's `emitUserModeration_auxMessage`.
+/// The "Discord: Ping on …" settings existed in the port but nothing read
+/// them, so turning one on did nothing and the moderator was never named
+/// either. As in Java: a moderator with a linked Discord account is pinged
+/// when the setting for that event type is on and named when it is off,
+/// and one with no link gets the instruction for making one -- without a
+/// link there is nobody to ping.
+pub(crate) fn moderation_actor_line(
+    metadata: &AuditEntryMetadata,
+    ping: bool,
+    snowflake: Option<&str>,
+) -> String {
+    let entry_field = |name: &str| {
+        metadata
+            .entry
+            .as_ref()
+            .and_then(|entry| entry.get(name))
+            .and_then(serde_json::Value::as_str)
+    };
+    let aux = metadata.has_aux_actor();
+    let actor_id = if aux { metadata.aux_actor_id.as_deref() } else { entry_field("actorId") }.unwrap_or("unknown");
+    let display = if aux { metadata.aux_actor_display_name.as_deref() } else { entry_field("actorDisplayName") }
+        .unwrap_or(actor_id);
+    match snowflake {
+        Some(snowflake) if ping => format!("<@{snowflake}>"),
+        Some(_) => display.to_string(),
+        None => format!(
+            "Unknown Discord id for {} {display}\n(Use `/staff-list add` `vrchat-user`:*{actor_id}* `discord-user`:*<your Discord user>* to accomplish this)",
+            if aux { "aux actor" } else { "actor" },
+        ),
+    }
+}
+
+/// The whole first message of a moderation thread: who did it, then the
+/// claim, tags and description.
+pub(crate) fn moderation_aux_message(
+    metadata: &AuditEntryMetadata,
+    moderation_tags: &ModerationTags,
+    pending_claimed: bool,
+    settings: Option<&Settings>,
+    data: &CelesteData,
+) -> String {
+    let event_type = metadata
+        .entry
+        .as_ref()
+        .and_then(|entry| entry.get("eventType"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let actor_id = metadata.aux_actor_id.clone().or_else(|| {
+        metadata
+            .entry
+            .as_ref()
+            .and_then(|entry| entry.get("actorId"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    });
+    let snowflake = actor_id.as_deref().and_then(|id| data.linked_snowflake_for(id));
+    let ping = settings.is_some_and(|settings| pings_on(settings, event_type));
+    let actor = moderation_actor_line(metadata, ping, snowflake.as_deref());
+    let rest = moderation_aux_content(metadata, moderation_tags, pending_claimed);
+    if rest.is_empty() { actor } else { format!("{actor}\n{rest}") }
 }
 
 /// Consecutive failed polls before Celeste calls it an outage rather than a
@@ -1354,6 +1437,44 @@ mod tests {
         let metadata = AuditEntryMetadata::default();
         assert_eq!(moderation_aux_content(&metadata, &tags, true), "");
         assert_eq!(moderation_aux_content(&metadata, &tags, false), "Unclaimed");
+    }
+
+    #[test]
+    fn the_moderator_is_pinged_named_or_told_how_to_link() {
+        let metadata = AuditEntryMetadata {
+            entry: Some(serde_json::json!({
+                "eventType": "group.instance.kick",
+                "actorId": "usr_mod",
+                "actorDisplayName": "SomeMod"
+            })),
+            ..AuditEntryMetadata::default()
+        };
+        assert_eq!(moderation_actor_line(&metadata, true, Some("123")), "<@123>");
+        assert_eq!(moderation_actor_line(&metadata, false, Some("123")), "SomeMod");
+        let unlinked = moderation_actor_line(&metadata, true, None);
+        assert!(unlinked.starts_with("Unknown Discord id for actor SomeMod"));
+        assert!(unlinked.contains("`vrchat-user`:*usr_mod*"));
+
+        // An action issued through Celeste is credited to the moderator
+        // who pressed the button, not to the bot account VRChat names.
+        let through_celeste = AuditEntryMetadata {
+            aux_actor_id: Some("usr_button".to_string()),
+            aux_actor_display_name: Some("ButtonMod".to_string()),
+            ..metadata
+        };
+        assert_eq!(moderation_actor_line(&through_celeste, false, Some("9")), "ButtonMod");
+        assert!(moderation_actor_line(&through_celeste, true, None).starts_with("Unknown Discord id for aux actor ButtonMod"));
+    }
+
+    #[test]
+    fn a_link_on_either_side_finds_the_moderators_discord_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = CelesteData::open(dir.path());
+        assert_eq!(data.linked_snowflake_for("usr_mod"), None);
+        data.global_set_snowflake_id("555", "usr_mod");
+        assert_eq!(data.linked_snowflake_for("usr_mod").as_deref(), Some("555"));
+        data.link_id_to_snowflake("usr_other", "777");
+        assert_eq!(data.linked_snowflake_for("usr_other").as_deref(), Some("777"));
     }
 
     #[test]
