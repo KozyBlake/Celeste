@@ -37,6 +37,24 @@ characters before comparing, along with full-width letters and invisible
 characters, so the entries in `bot_bio_markers.json` match bios as VRChat
 actually sends them.
 
+## A call-out for accounts that are in and out within a second
+
+Some harvesting accounts never advertise in their bio. What they do
+instead is join, often for less than a second, and leave. Celeste now calls
+out a Visitor (or Nuisance) account that leaves within 10 seconds of
+joining, saying what its join check found:
+
+> Brief visit: SomeName - Visitor, 0 days old, left within a second, in 14
+> groups, wearing Robot.
+
+It shows in the console, is spoken, and is posted to Discord, to a channel
+set for **User Brief Visit** or, if there is none, to the **User Leave**
+channel. All of that is on by default. The threshold is in Settings
+(`brief_visit_seconds`).
+
+Like the other bot call-outs it takes no action. A new player whose game
+crashed on load looks exactly the same from outside.
+
 ## Moderation events no longer go missing
 
 - **A second kick of the same person in one check was dropped.** Looking a

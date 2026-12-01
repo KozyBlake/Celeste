@@ -44,6 +44,8 @@ pub mod audit_type {
     pub const STAFF_LEAVE: (&str, u32) = ("groupex.instance.staff.leave", 0xFFFF00);
     pub const USER_JOIN: (&str, u32) = ("groupex.instance.user.join", 0x007F00);
     pub const USER_LEAVE: (&str, u32) = ("groupex.instance.user.leave", 0x7F7F00);
+    /// Celeste's own: a low-rank account in and out within seconds.
+    pub const USER_BRIEF_VISIT: (&str, u32) = ("groupex.instance.user.brief", 0xFF7F00);
     pub const USER_AVATAR: (&str, u32) = ("groupex.instance.user.avatar", 0xFF00FF);
     pub const USER_VIDEO: (&str, u32) = ("groupex.instance.user.video", 0x7F00FF);
     pub const VTK_START: (&str, u32) = ("groupex.instance.vtk", 0xFF7F00);
@@ -591,6 +593,43 @@ impl celeste_events::AuditEmitter for DiscordAuditEmitter {
         self.cond_emit_ex(
             audit_type::USER_LEAVE,
             false,
+            false,
+            Some(location),
+            CreateMessage::new().embed(embed).components(vec![Self::moderation_buttons(user_id)]),
+        )
+        .await;
+    }
+
+    /// Posted where brief visits are routed, or failing that where leaves
+    /// are: a brief visit is a kind of leave, and an install that already
+    /// watches leaves should see these without setting anything up.
+    async fn emit_user_brief_visit(
+        &self,
+        _timestamp: NaiveDateTime,
+        location: &str,
+        user_id: &str,
+        display_name: &str,
+        summary: &str,
+    ) {
+        let route = if self.configured_channel(audit_type::USER_BRIEF_VISIT.0, false).is_some() {
+            audit_type::USER_BRIEF_VISIT
+        } else {
+            (audit_type::USER_LEAVE.0, audit_type::USER_BRIEF_VISIT.1)
+        };
+        let embed = self
+            .base_embed(audit_type::USER_BRIEF_VISIT)
+            .title("Brief Visit")
+            .description(format!(
+                "### [{}]({}) was in [a group instance]({}) only briefly\n{}",
+                escape_markdown(display_name),
+                user_link(user_id),
+                launch_link(location),
+                escape_markdown(summary),
+            ))
+            .field("User ID", format!("`{user_id}`"), false);
+        self.cond_emit_ex(
+            route,
+            true,
             false,
             Some(location),
             CreateMessage::new().embed(embed).components(vec![Self::moderation_buttons(user_id)]),

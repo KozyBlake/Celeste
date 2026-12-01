@@ -115,6 +115,9 @@ impl crate::AuditEmitter for RecordingEmitter {
     async fn emit_user_leave(&self, _t: NaiveDateTime, _l: &str, u: &str, _d: &str) {
         self.record(format!("user_leave:{u}"));
     }
+    async fn emit_user_brief_visit(&self, _t: NaiveDateTime, _l: &str, u: &str, _d: &str, s: &str) {
+        self.record(format!("brief_visit:{u}:{s}"));
+    }
     async fn emit_staff_join(&self, _t: NaiveDateTime, _l: &str, u: &str, _d: &str) {
         self.record(format!("staff_join:{u}"));
     }

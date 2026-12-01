@@ -158,6 +158,9 @@ pub struct CelesteEventListener {
     /// pattern is about one room, and carrying counts across instances
     /// would accumulate them for somebody following their friends around.
     rejoins: RejoinTracker,
+    /// What each live join's check learned, until that person leaves.
+    /// Per-instance, like `rejoins`.
+    join_facts: HashMap<String, JoinFacts>,
     /// Each user's watched-group standing, from the check run on join.
     ///
     /// Kept because a crash report names a person and the next question
@@ -205,6 +208,51 @@ struct CheckOutcome {
     /// Why a match must not be banned, when it must not be. `None` with a
     /// non-empty `auto_ban_matches` is the ban-them case.
     auto_ban_exempt: Option<String>,
+    /// How many groups the account shows, when they could be read.
+    group_count: Option<usize>,
+}
+
+/// What the join check learned about someone, kept until they leave so a
+/// brief visit can be described without asking VRChat again.
+#[derive(Debug, Clone, Copy)]
+struct JoinFacts {
+    trust_rank: TrustRank,
+    account_age: Option<(i32, i32, i32)>,
+    group_count: Option<usize>,
+}
+
+/// Whether a visit this short, by an account of this rank, is the shape of
+/// an account harvesting instances: in and out again within seconds, often
+/// in under one. Only the two ranks VRChat gives a brand-new or flagged
+/// account count; a real player of any standing who leaves at once has
+/// usually just landed in the wrong instance.
+fn is_brief_visit(rank: TrustRank, seconds: i64, threshold_seconds: i64) -> bool {
+    matches!(rank, TrustRank::Visitor | TrustRank::Nuisance) && seconds < threshold_seconds
+}
+
+/// The facts of a brief visit, said plainly: "Visitor, 0 days old, left
+/// within a second, in 14 groups, wearing Robot".
+fn describe_brief_visit(facts: &JoinFacts, seconds: i64, avatar: Option<&str>) -> String {
+    let mut parts = vec![facts.trust_rank.label().to_string()];
+    if let Some((years, months, days)) = facts.account_age {
+        parts.push(match (years, months) {
+            (0, 0) => format!("{days} day{} old", if days == 1 { "" } else { "s" }),
+            (0, _) => format!("{months} month{} old", if months == 1 { "" } else { "s" }),
+            _ => format!("{years} year{} old", if years == 1 { "" } else { "s" }),
+        });
+    }
+    parts.push(if seconds < 1 {
+        "left within a second".to_string()
+    } else {
+        format!("left after {seconds} second{}", if seconds == 1 { "" } else { "s" })
+    });
+    if let Some(groups) = facts.group_count {
+        parts.push(format!("in {groups} group{}", if groups == 1 { "" } else { "s" }));
+    }
+    if let Some(avatar) = avatar.filter(|name| !name.trim().is_empty()) {
+        parts.push(format!("wearing {avatar}"));
+    }
+    parts.join(", ")
 }
 
 #[derive(Debug, Clone, Default)]
@@ -214,6 +262,8 @@ struct GroupChecks {
     /// A `STAFF`-typed watched group this account is in, by the name worth
     /// showing. Free: it falls out of the memberships already fetched.
     staff_group: Option<String>,
+    /// Every group the account shows, watched or not.
+    total: usize,
 }
 
 /// Group permissions that mean "this account has moderation authority
@@ -267,6 +317,7 @@ impl CheckOutcome {
             watched_memberships: Vec::new(),
             auto_ban_matches: Vec::new(),
             auto_ban_exempt: None,
+            group_count: None,
         }
     }
 }
@@ -299,6 +350,7 @@ impl CelesteEventListener {
             seen_api_log_lines: false,
             crash_watch: celeste_core::crash_watch::CrashWatch::new(),
             rejoins: RejoinTracker::new(),
+            join_facts: HashMap::new(),
             seen_moderation_shapes: std::collections::HashSet::new(),
             watched_group_profiles: std::collections::HashMap::new(),
             auto_ban_attempted: HashSet::new(),
@@ -544,6 +596,7 @@ impl CelesteEventListener {
         self.left_user_ids.clear();
         self.auto_ban_attempted.clear();
         self.rejoins.reset();
+        self.join_facts.clear();
 
         self.deps.ui.set_instance(Some(InstanceState {
             location: location.clone(),
@@ -615,6 +668,14 @@ impl CelesteEventListener {
             self.deferred_checks.push((user_id.clone(), display_name.clone()));
         } else {
             let outcome = self.check_player(false, &display_name, &user_id, rejoined_instance).await;
+            self.join_facts.insert(
+                user_id.clone(),
+                JoinFacts {
+                    trust_rank: outcome.trust_rank,
+                    account_age: outcome.account_age,
+                    group_count: outcome.group_count,
+                },
+            );
             let ui = Arc::clone(&self.deps.ui);
             let mut join = PlayerJoin::new(user_id.clone(), display_name.clone(), timestamp);
             join.is_rejoin_from_prev = is_rejoin_from_prev;
@@ -732,6 +793,51 @@ impl CelesteEventListener {
                 );
             }
         }
+        // An account harvesting instances often stays less than a second:
+        // in, record who is here and what they wear, out. The join check
+        // has already finished by now - the log is read a line at a time -
+        // so its rank and age are known even for a visit that short.
+        // Like the call-outs above, this reports and never acts: a new
+        // player whose game crashed on load looks exactly the same.
+        let facts = self.join_facts.remove(&user_id);
+        if !preamble && self.client_user_id.as_deref() != Some(user_id.as_str()) {
+            if let (Some(facts), Some(joined)) = (facts, self.user_id_to_joined.get(&user_id).copied()) {
+                let seconds = (Utc.from_utc_datetime(&timestamp) - joined).num_seconds().max(0);
+                let threshold = i64::from(self.deps.settings.brief_visit_seconds.get());
+                if is_brief_visit(facts.trust_rank, seconds, threshold) {
+                    let avatar = self.display_name_to_avatar_name.get(&display_name).cloned();
+                    let summary = describe_brief_visit(&facts, seconds, avatar.as_deref());
+                    if self.deps.settings.advisory_flag_brief_visit.get() {
+                        self.deps.ui.append_cli_output(&format!(
+                            "\u{26a0} Brief visit: {display_name} - {summary}. Nothing has been done about it."
+                        ));
+                        if self.is_in_group_instance {
+                            let location = self.client_location.clone().unwrap_or_default();
+                            self.deps
+                                .emitter
+                                .emit_user_brief_visit(timestamp, &location, &user_id, &display_name, &summary)
+                                .await;
+                        }
+                    }
+                    if self.deps.settings.announce_brief_visit.get() {
+                        self.deps.tts.speak(
+                            &marker("brief"),
+                            &format!(
+                                "Brief visit, {}, {summary}.",
+                                celeste_core::names::sanitize_name_for_speech(&display_name)
+                            ),
+                        );
+                    }
+                    tracing::warn!(
+                        user_id = %user_id,
+                        display_name = %display_name,
+                        seconds,
+                        "Brief visit: {display_name} - {summary}"
+                    );
+                }
+            }
+        }
+
         // Their last-known avatar name, stats and name->id mapping are kept
         // deliberately, so the row still shows what they were wearing.
         // Marking them absent is what matters: any avatar change after they
@@ -1219,6 +1325,7 @@ impl CelesteEventListener {
                 checked_groups = Some(fresh);
             }
         }
+        outcome.group_count = checked_groups.as_ref().map(|checked| checked.total);
         // Record the standing only when the lookup actually succeeded.
         // "In nothing" is evidence against a lead and is worth keeping;
         // "could not check" must stay absent rather than be rendered as
@@ -1495,6 +1602,7 @@ impl CelesteEventListener {
                 return None;
             }
         };
+        let total = groups.len();
         let mut watched: Vec<WatchedGroupHit> = Vec::new();
         let mut auto_ban = Vec::new();
         let mut staff_group = None;
@@ -1558,6 +1666,7 @@ impl CelesteEventListener {
             watched,
             auto_ban,
             staff_group,
+            total,
         })
     }
 
@@ -3005,6 +3114,90 @@ mod tests {
 
     /// Rejoining the *same* instance marks the row as a carried-over rejoin
     /// so its original join time is kept.
+    #[test]
+    fn only_a_low_rank_account_leaving_within_the_threshold_is_a_brief_visit() {
+        assert!(is_brief_visit(TrustRank::Visitor, 0, 10));
+        assert!(is_brief_visit(TrustRank::Nuisance, 9, 10));
+        assert!(!is_brief_visit(TrustRank::Visitor, 10, 10));
+        assert!(!is_brief_visit(TrustRank::NewUser, 0, 10));
+        assert!(!is_brief_visit(TrustRank::Unknown, 0, 10), "a failed lookup is not evidence");
+    }
+
+    #[test]
+    fn a_brief_visit_is_described_with_what_the_join_check_found() {
+        let facts = JoinFacts {
+            trust_rank: TrustRank::Visitor,
+            account_age: Some((0, 0, 0)),
+            group_count: Some(14),
+        };
+        assert_eq!(
+            describe_brief_visit(&facts, 0, Some("Robot")),
+            "Visitor, 0 days old, left within a second, in 14 groups, wearing Robot"
+        );
+        let sparse = JoinFacts { trust_rank: TrustRank::Visitor, account_age: None, group_count: None };
+        assert_eq!(describe_brief_visit(&sparse, 1, None), "Visitor, left after 1 second");
+    }
+
+    async fn mount_profile(server: &MockServer, user_id: &str, tags: serde_json::Value, groups: usize) {
+        Mock::given(method("GET"))
+            .and(path(format!("/users/{user_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": user_id,
+                "displayName": "Snap",
+                "tags": tags,
+                "date_joined": Utc::now().date_naive().to_string()
+            })))
+            .mount(server)
+            .await;
+        let memberships: Vec<_> = (0..groups)
+            .map(|n| serde_json::json!({ "groupId": format!("grp_{n:08}-0000-0000-0000-000000000000"), "name": format!("Group {n}") }))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path(format!("/users/{user_id}/groups")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Array(memberships)))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_visitor_in_and_out_within_a_second_is_called_out_spoken_and_posted() {
+        const SNAP: &str = "usr_55555555-5555-5555-5555-555555555555";
+        let server = MockServer::start().await;
+        mount_profile(&server, SNAP, serde_json::json!([]), 14).await;
+        let mut h = harness(true);
+        *h.listener.deps.vrchat.write().await =
+            Some(Arc::new(VrChatClient::with_base_url(&server.uri()).unwrap()));
+        h.listener.handle(entry(false, 100, joined(GROUP_LOCATION))).await;
+        h.listener.handle(entry(false, 200, player_joined("Snap", SNAP))).await;
+        h.listener.handle(entry(false, 200, player_left("Snap", SNAP))).await;
+
+        let said = "Visitor, 0 days old, left within a second, in 14 groups";
+        assert!(h.ui.calls().cli.iter().any(|line| line.contains("Brief visit: Snap") && line.contains(said)));
+        assert!(h.tts.spoken().iter().any(|line| line.starts_with("Brief visit, Snap,") && line.contains(said)));
+        assert!(h.emitter.events().iter().any(|event| event == &format!("brief_visit:{SNAP}:{said}")));
+    }
+
+    #[tokio::test]
+    async fn an_established_account_or_a_longer_stay_is_left_alone() {
+        const KNOWN: &str = "usr_66666666-6666-6666-6666-666666666666";
+        const STAYER: &str = "usr_77777777-7777-7777-7777-777777777777";
+        let server = MockServer::start().await;
+        mount_profile(&server, KNOWN, serde_json::json!(["system_trust_basic", "system_trust_known"]), 3).await;
+        mount_profile(&server, STAYER, serde_json::json!([]), 3).await;
+        let mut h = harness(true);
+        *h.listener.deps.vrchat.write().await =
+            Some(Arc::new(VrChatClient::with_base_url(&server.uri()).unwrap()));
+        h.listener.handle(entry(false, 100, joined(GROUP_LOCATION))).await;
+        h.listener.handle(entry(false, 200, player_joined("Known", KNOWN))).await;
+        h.listener.handle(entry(false, 200, player_left("Known", KNOWN))).await;
+        h.listener.handle(entry(false, 300, player_joined("Stayer", STAYER))).await;
+        h.listener.handle(entry(false, 360, player_left("Stayer", STAYER))).await;
+
+        assert!(!h.ui.calls().cli.iter().any(|line| line.contains("Brief visit")));
+        assert!(!h.tts.spoken().iter().any(|line| line.starts_with("Brief visit")));
+        assert!(!h.emitter.events().iter().any(|event| event.starts_with("brief_visit:")));
+    }
+
     #[tokio::test]
     async fn rejoining_the_same_instance_is_flagged_as_a_rejoin() {
         let mut h = harness(true);

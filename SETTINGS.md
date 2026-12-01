@@ -60,6 +60,7 @@ or from Discord with `/settings edit`.
 | Setting | Id | Type | What it does |
 |---|---|---|---|
 | Advisory: flag a bot service advertised in a bio | `advisory_flag_bot_indicator` | boolean (default `true`) | Flags a player whose VRChat bio advertises an automation service, from the list in bot_bio_markers.json. Celeste never acts on this by itself: a bio is text its owner typed, so it can be a joke or a frame-up as easily as a confession. Reading a bio costs one extra API request per join, made only while this or the matching TTS setting is on. |
+| Advisory: flag a Visitor who leaves within seconds | `advisory_flag_brief_visit` | boolean (default `true`) | Flags a Visitor or Nuisance-rank account that leaves within a few seconds of joining - often less than one - the way accounts harvesting instances do. Says the rank, account age, group count and avatar Celeste already looked up at join, and posts to Discord under User Brief Visit, or to the User Leave channel when that has none. A new player whose game crashed on load looks the same from outside, so this states what happened and never acts on it. |
 | Advisory: flag Nuisance trust rank | `advisory_flag_nuisance_rank` | boolean (default `true`) | Flags players VRChat has marked as a probable nuisance. |
 | Advisory: flag repeated join-and-leave cycling | `advisory_flag_rejoin_pattern` | boolean (default `true`) | Flags a player who joins and leaves repeatedly in a short time, the pattern harvesting bots show. Read from VRChat's own log, so it costs no API requests, and it still works when an account advertises nothing. Someone whose game keeps crashing on load looks the same from outside, so this reports what it counted and never acts on it. |
 | Advisory: flag Visitor trust rank | `advisory_flag_visitor_rank` | boolean (default `false`) | Flags players still on Visitor rank. |
@@ -71,6 +72,7 @@ or from Discord with `/settings edit`.
 | Advisory: watched groups | `advisory_show_watched_groups` | boolean (default `true`) | Flags players who represent a watched group when they join. |
 | Advisory: watched users | `advisory_show_watched_users` | boolean (default `true`) | Flags players on your watched-users list when they join. |
 | Announce when a verified member is auto-invited (staff log channel + the user's ticket) | `announce_verify_complete` | boolean (default `true`) | Posts a message when someone finishes linking their account. |
+| Brief visit: seconds | `brief_visit_seconds` | integer `1`–`120` (default `10`) | How quickly a Visitor has to leave for the brief-visit call-out. VRChat's log is timed to the whole second, so a visit shorter than a second counts as 0. |
 | Mobile minimum severity | `mobile_min_severity` | one of `INFO`, `WATCH`, `WARNING`, `CRITICAL` (default `WATCH`) | Lowest severity worth sending to a phone. |
 | Mobile: mixed-character names | `mobile_notify_mixed_character_names` | boolean (default `false`) | Pushes one for a mixed-script display name. |
 | Mobile: moderation | `mobile_notify_moderation` | boolean (default `true`) | Pushes one when a moderation action is logged. |
@@ -92,6 +94,7 @@ or from Discord with `/settings edit`.
 | Toast: watched groups | `toast_notify_watched_groups` | boolean (default `true`) | Raises one when someone representing a watched group joins. |
 | Toast: watched users | `toast_notify_watched_users` | boolean (default `true`) | Raises a desktop notification when a watched user joins. |
 | TTS: announce a bot indicator | `tts_announce_bot_indicator` | boolean (default `true`) | Speaks a warning, naming the matched string, when a joining player's bio advertises an automation service. |
+| TTS: announce a Visitor who leaves within seconds | `tts_announce_brief_visit` | boolean (default `true`) | Speaks the brief-visit call-out. |
 | TTS: Announce mixed-character names | `tts_announce_mixed_character_names` | boolean (default `true`) | Speaks a warning for display names that mix scripts. |
 | TTS: Announce new players | `tts_announce_new_players` | boolean (default `true`) | Speaks a warning when an account younger than the age below joins. |
 | TTS: announce Nuisance rank (with alarm chime) | `tts_announce_nuisance_rank` | boolean (default `true`) | Speaks a warning when a probable-nuisance player joins. |
@@ -167,4 +170,4 @@ or from Discord with `/settings edit`.
 
 ---
 
-110 settings in 6 categories.
+113 settings in 6 categories.

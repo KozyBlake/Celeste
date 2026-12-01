@@ -210,6 +210,12 @@ pub struct Settings {
     pub announce_visitor_rank: Arc<FileValued<bool>>,
     pub announce_bot_indicator: Arc<FileValued<bool>>,
     pub announce_rejoin_pattern: Arc<FileValued<bool>>,
+    /// Flag a Visitor-rank account that leaves within seconds of joining.
+    pub advisory_flag_brief_visit: Arc<FileValued<bool>>,
+    /// Speak the brief-visit call-out.
+    pub announce_brief_visit: Arc<FileValued<bool>>,
+    /// How short a visit counts as brief, in seconds.
+    pub brief_visit_seconds: Arc<FileValued<i32>>,
 
     // --- ScarletEventListener.java: Moderation ---
     pub attempt_avatar_image_match: Arc<FileValued<bool>>,
@@ -843,6 +849,26 @@ impl Settings {
                 "TTS: announce repeated join-and-leave cycling",
                 SettingCategory::Notifications,
                 true,
+            ),
+            advisory_flag_brief_visit: registry.boolean(
+                "advisory_flag_brief_visit",
+                "Advisory: flag a Visitor who leaves within seconds",
+                SettingCategory::Notifications,
+                true,
+            ),
+            announce_brief_visit: registry.boolean(
+                "tts_announce_brief_visit",
+                "TTS: announce a Visitor who leaves within seconds",
+                SettingCategory::Notifications,
+                true,
+            ),
+            brief_visit_seconds: registry.int_range(
+                "brief_visit_seconds",
+                "Brief visit: seconds",
+                SettingCategory::Notifications,
+                10,
+                1,
+                120,
             ),
             announce_bot_indicator: registry.boolean(
                 "tts_announce_bot_indicator",

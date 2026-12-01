@@ -59,6 +59,18 @@ pub trait AuditEmitter: Send + Sync {
 
     async fn emit_user_join(&self, timestamp: NaiveDateTime, location: &str, user_id: &str, display_name: &str);
     async fn emit_user_leave(&self, timestamp: NaiveDateTime, location: &str, user_id: &str, display_name: &str);
+    /// A low-rank account that left within seconds of joining. `summary`
+    /// is the sentence the call-out uses, e.g. "Visitor, 0 days old, left
+    /// within a second, in 14 groups, wearing Robot".
+    async fn emit_user_brief_visit(
+        &self,
+        _timestamp: NaiveDateTime,
+        _location: &str,
+        _user_id: &str,
+        _display_name: &str,
+        _summary: &str,
+    ) {
+    }
     async fn emit_staff_join(&self, timestamp: NaiveDateTime, location: &str, user_id: &str, display_name: &str);
     async fn emit_staff_leave(&self, timestamp: NaiveDateTime, location: &str, user_id: &str, display_name: &str);
     async fn emit_user_avatar(
