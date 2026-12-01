@@ -27,6 +27,16 @@ That first message now starts with the moderator, as Scarlet's did:
   there is nobody to ping, so this is also the quickest way to see who
   still needs linking.
 
+## The bot-indicator call-out now fires
+
+The `hexed.cc` call-out added in 0.41.0 never matched anyone. VRChat does
+not return a bio as it was typed: it swaps most punctuation for lookalike
+characters, so `hexed.cc` arrives as `hexed․cc` with a "one dot leader"
+in place of the full stop. Celeste now turns those back into ordinary
+characters before comparing, along with full-width letters and invisible
+characters, so the entries in `bot_bio_markers.json` match bios as VRChat
+actually sends them.
+
 ## Moderation events no longer go missing
 
 - **A second kick of the same person in one check was dropped.** Looking a

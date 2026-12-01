@@ -22,8 +22,17 @@
 //!
 //! ## Matching
 //!
-//! Case-insensitive, whitespace removed from both sides, then a substring
-//! test -- so `hexed.cc` is found in `check out HEXED . CC`. It will not
+//! VRChat does not return a bio as it was typed. It swaps most ASCII
+//! punctuation for a lookalike character -- `.` comes back as `․` (U+2024),
+//! `/` as `⁄`, `:` as `˸`, `@` as `＠` -- so a bio reading `hexed.cc`
+//! arrives as `hexed․cc`. Matching the raw text against `hexed.cc` could
+//! therefore never succeed, which is why this check never fired. Both sides
+//! are first put back into plain text: VRChat's substitutions reversed,
+//! full-width and other compatibility forms folded (NFKC), invisible
+//! formatting characters dropped.
+//!
+//! Then case-insensitive, whitespace removed from both sides, and a
+//! substring test -- so `hexed.cc` is found in `check out HEXED . CC`. It will not
 //! survive other obfuscation: `h-e-x-e-d.cc` or a lookalike character
 //! passes. Widening it further would start matching ordinary bios, and a
 //! deny-list that cries wolf is one people stop reading.
@@ -107,13 +116,13 @@ impl BotMarkers {
         if bio.trim().is_empty() {
             return None;
         }
-        let haystack = despace(&bio.to_ascii_lowercase());
+        let haystack = plain(bio);
         self.markers
             .read()
             .unwrap()
             .iter()
-            .filter(|marker| !marker.is_empty())
-            .find(|marker| haystack.contains(&despace(marker)))
+            .filter(|marker| !plain(marker).is_empty())
+            .find(|marker| haystack.contains(&plain(marker)))
             .cloned()
     }
 
@@ -123,8 +132,38 @@ impl BotMarkers {
     }
 }
 
-fn despace(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace()).collect()
+/// The ASCII character VRChat replaced with each lookalike in profile text.
+fn vrchat_original(c: char) -> char {
+    match c {
+        '\u{2024}' => '.',  // ONE DOT LEADER
+        '\u{2044}' => '/',  // FRACTION SLASH
+        '\u{02F8}' => ':',  // MODIFIER LETTER RAISED COLON
+        '\u{037E}' => ';',  // GREEK QUESTION MARK
+        '\u{201A}' => ',',  // SINGLE LOW-9 QUOTATION MARK
+        '\u{01C3}' => '!',  // LATIN LETTER RETROFLEX CLICK
+        '\u{2217}' => '*',  // ASTERISK OPERATOR
+        '\u{227A}' => '<',  // PRECEDES
+        '\u{227B}' => '>',  // SUCCEEDS
+        other => other,
+    }
+}
+
+/// Text as it was typed, for comparison: VRChat's substitutions reversed,
+/// compatibility forms folded (which turns the full-width `＠＃％＆＋（）［］｛｝｜`
+/// VRChat also uses back into ASCII), invisible formatting characters and
+/// whitespace removed, lower case.
+fn plain(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    text.chars()
+        .map(vrchat_original)
+        .nfkc()
+        .filter(|c| {
+            !c.is_whitespace()
+                && unicode_general_category::get_general_category(*c)
+                    != unicode_general_category::GeneralCategory::Format
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 #[cfg(test)]
@@ -155,6 +194,23 @@ mod tests {
         ] {
             assert_eq!(list.matched(bio).as_deref(), Some("hexed.cc"), "for {bio:?}");
         }
+    }
+
+    #[test]
+    fn a_bio_as_vrchat_returns_it_still_matches() {
+        // Shapes taken from real cached profiles: VRChat hands back `.` as
+        // U+2024 and `/` as U+2044, and some bios are written full-width.
+        let dir = tempfile::tempdir().unwrap();
+        let list = markers(dir.path());
+        for bio in [
+            "hexed\u{2024}cc",
+            "bots by hexed\u{2024}cc \u{2044} dm for prices",
+            "\u{ff48}\u{ff45}\u{ff58}\u{ff45}\u{ff44}\u{2024}\u{ff43}\u{ff43}",
+            "hex\u{200b}ed\u{2024}cc",
+        ] {
+            assert_eq!(list.matched(bio).as_deref(), Some("hexed.cc"), "for {bio:?}");
+        }
+        assert_eq!(list.matched("hexxed\u{2024}cc").as_deref(), Some("hexxed.cc"));
     }
 
     #[test]
