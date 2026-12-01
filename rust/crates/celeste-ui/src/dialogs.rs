@@ -40,25 +40,58 @@ pub fn pick_archive(
 /// Asks for an agreement with "I agree" / "I don't agree" buttons. Only
 /// "I agree" counts as agreeing; closing the dialog does not.
 pub fn agreement(title: &str, description: impl Into<String>) -> Result<bool, String> {
-    const AGREE: &str = "I agree";
-    const DISAGREE: &str = "I don't agree";
-    // On Linux rfd draws this with zenity, and with no zenity it answers
-    // "Cancel" without showing anything. For an agreement that would close
-    // Celeste on every launch with no explanation, so look first, and use
-    // KDE's kdialog where zenity is missing.
-    #[cfg(target_os = "linux")]
-    if !on_path("zenity") {
-        if !on_path("kdialog") {
-            return Err("neither zenity nor kdialog is installed to show it".to_string());
-        }
-        let description = description.into();
-        let status = std::process::Command::new("kdialog")
-            .args(["--title", title, "--yes-label", AGREE, "--no-label", DISAGREE, "--yesno"])
-            .arg(&description)
-            .status()
-            .map_err(|error| format!("kdialog could not be started: {error}"))?;
-        return Ok(status.success());
+    platform_agreement(title, description.into())
+}
+
+const AGREE: &str = "I agree";
+const DISAGREE: &str = "I don't agree";
+
+// On Linux rfd draws this with zenity, with no way to set its width,
+// so a page of text comes out as a narrow column taller than the
+// screen, buttons off the bottom. With no zenity it answers "Cancel"
+// without showing anything, which for an agreement would close Celeste
+// on every launch unexplained. So Linux runs zenity itself, at a
+// readable width, or KDE's kdialog where zenity is missing.
+#[cfg(target_os = "linux")]
+fn platform_agreement(title: &str, description: String) -> Result<bool, String> {
+    let mut command = if on_path("zenity") {
+        let mut command = std::process::Command::new("zenity");
+        command.args([
+            "--question",
+            "--title",
+            title,
+            "--width=640",
+            "--no-markup",
+            "--icon=dialog-information",
+            "--ok-label",
+            AGREE,
+            "--cancel-label",
+            DISAGREE,
+            "--text",
+        ]);
+        command
+    } else if on_path("kdialog") {
+        let mut command = std::process::Command::new("kdialog");
+        command.args(["--title", title, "--yes-label", AGREE, "--no-label", DISAGREE, "--yesno"]);
+        command
+    } else {
+        return Err("neither zenity nor kdialog is installed to show it".to_string());
+    };
+    // Both read their arguments in the locale's encoding. In the plain
+    // "C" locale zenity rejects the bullets outright, with a misleading
+    // "This option is not available", which would read as declining.
+    if !locale_is_utf8() {
+        command.env("LC_ALL", "C.UTF-8");
     }
+    let status = command
+        .arg(&description)
+        .status()
+        .map_err(|error| format!("the dialog could not be started: {error}"))?;
+    Ok(status.success())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn platform_agreement(title: &str, description: String) -> Result<bool, String> {
     let answer = message(
         title,
         description,
@@ -71,6 +104,18 @@ pub fn agreement(title: &str, description: impl Into<String>) -> Result<bool, St
         rfd::MessageDialogResult::Ok | rfd::MessageDialogResult::Yes => true,
         _ => false,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn locale_is_utf8() -> bool {
+    // The first of these that is set decides the character encoding.
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok().filter(|value| !value.is_empty()))
+        .is_some_and(|value| {
+            let value = value.to_ascii_lowercase();
+            value.contains("utf-8") || value.contains("utf8")
+        })
 }
 
 #[cfg(target_os = "linux")]

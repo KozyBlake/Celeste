@@ -99,29 +99,26 @@ pub fn accepted_on_command_line(
 /// and it says that the licence itself is what counts.
 pub fn agreement_text(license_copy: Option<&Path>) -> String {
     let saved = license_copy
-        .map(|path| format!("\nA copy is saved at:\n{}\n", path.display()))
+        .map(|path| format!("A copy is saved at {}\n", path.display()))
         .unwrap_or_default();
     format!(
-        "Celeste is licensed under the PolyForm Shield License 1.0.0. You need to \
-         agree to it to use Celeste.\n\
+        "Celeste is licensed under the PolyForm Shield License 1.0.0. To use \
+         Celeste, you need to agree to it.\n\
          \n\
          In short (the licence itself is what counts):\n\
-         \u{2022} You may use, change and share Celeste for any purpose, including in \
-         a business, except to provide a product that competes with Celeste.\n\
-         \u{2022} If you share Celeste, include these terms (or their address) and the \
-         \"Required Notice\" lines.\n\
-         \u{2022} Celeste comes as is, without any warranty, and the author is not \
-         liable for damages.\n\
+         \u{2022} Use, change and share Celeste for any purpose, including in a \
+         business, except to make a product that competes with it.\n\
+         \u{2022} When sharing it, include these terms and the \"Required Notice\" lines.\n\
+         \u{2022} It comes as is, with no warranty.\n\
          \n\
-         Full licence:\n{url}\n{saved}\
+         Full licence: {url}\n\
+         {saved}\
          \n\
-         About antivirus warnings: ClamAV flags Celeste's Windows builds as \
-         \"Win.Trojan.ChaosBotDLL\". That is a false detection. Celeste is a Rust \
-         program with a built-in Discord bot that uses Windows' speech engine through \
-         PowerShell, the same broad shape as that malware, and the detection has been \
-         reported. Celeste's source and builds are public at {repo}.\n\
-         \n\
-         Choose \"I agree\" to continue, or \"I don't agree\" to close Celeste.",
+         About antivirus warnings: ClamAV flags Celeste for Windows as \
+         \"Win.Trojan.ChaosBotDLL\". This is a false detection, and it has been \
+         reported. Celeste is a Rust program with a Discord bot that speaks through \
+         Windows' speech engine using PowerShell, which looks broadly like that \
+         malware. The source is public at {repo}.",
         url = crate::identity::LICENSE_URL,
         repo = "https://github.com/KozyBlake/Celeste",
     )
