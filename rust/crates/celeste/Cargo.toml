@@ -3,6 +3,7 @@ name = "celeste"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Celeste VRChat moderation logger"
 
 [[bin]]

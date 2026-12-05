@@ -3,6 +3,7 @@ name = "celeste-gif"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Rust port of com.madgag.gif.fmsware (AnimatedGifEncoder/GifDecoder/LZWEncoder/NeuQuant)"
 
 [dependencies]
