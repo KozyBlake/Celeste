@@ -24,6 +24,9 @@ open = "5"
 # The launch update check (`crate::update_check`) asks GitHub for the
 # latest release tag.
 reqwest.workspace = true
+# Help → Diagnostics reports this process's memory use, so a report from a
+# window that has been open for days can be compared with a fresh one.
+sysinfo.workspace = true
 # Native file/message dialogs: the data-folder question has to be asked
 # before the egui event loop exists, and the import buttons need a real
 # file picker.

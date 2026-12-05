@@ -46,6 +46,11 @@ pub struct UiStateInner {
     /// without touching player data — Java's "resort the table model" step.
     pub player_order: Vec<String>,
     pending_updates: HashMap<String, Vec<PendingUpdate>>,
+    /// Bumped whenever a row's contents change or rows come and go, so the
+    /// window can skip work that only needs redoing when the roster changed
+    /// (looking for characters the loaded fonts cannot draw) instead of
+    /// repeating it over every player on every frame.
+    roster_revision: u64,
     /// The instance the local VRChat client is currently in, if any.
     pub instance: Option<InstanceState>,
     /// Set when a VRChat session ended without shutting down cleanly, so
@@ -149,6 +154,7 @@ impl UiState {
                 inner.players.insert(id.clone(), player);
             }
         }
+        inner.roster_revision = inner.roster_revision.wrapping_add(1);
         Self::apply_pending(&mut inner, &id);
     }
 
@@ -176,6 +182,7 @@ impl UiState {
             match inner.players.get_mut(id) {
                 Some(player) => {
                     update(player);
+                    inner.roster_revision = inner.roster_revision.wrapping_add(1);
                     true
                 }
                 None => {
@@ -219,6 +226,7 @@ impl UiState {
                 inner.players.insert(id.to_string(), player);
             }
         }
+        inner.roster_revision = inner.roster_revision.wrapping_add(1);
         Self::apply_pending(&mut inner, id);
     }
 
@@ -228,6 +236,7 @@ impl UiState {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(player) = inner.players.values_mut().find(|p| p.name == name) {
             update(player);
+            inner.roster_revision = inner.roster_revision.wrapping_add(1);
         }
     }
 
@@ -239,6 +248,7 @@ impl UiState {
         inner.players.clear();
         inner.player_order.clear();
         inner.pending_updates.clear();
+        inner.roster_revision = inner.roster_revision.wrapping_add(1);
     }
 
     /// Port of `fireSort` with Java's real `COMPARE`: present players first,
@@ -246,9 +256,12 @@ impl UiState {
     /// sorted on priority alone, so departed players stayed interleaved with
     /// present ones.)
     pub fn fire_sort(&self) {
-        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let players = inner.players.clone();
-        inner.player_order.sort_by(|a, b| match (players.get(a), players.get(b)) {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Borrow the map and the order separately rather than copying every
+        // player first: this runs on every live update, and the copy grew
+        // with each person who had passed through the instance.
+        let UiStateInner { players, player_order, .. } = &mut *guard;
+        player_order.sort_by(|a, b| match (players.get(a), players.get(b)) {
             (Some(a), Some(b)) => compare_players(a, b),
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (Some(_), None) => std::cmp::Ordering::Less,
@@ -297,6 +310,12 @@ impl UiState {
 
     pub fn set_ui_scale(&self, scale: f32) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).ui_scale = scale;
+    }
+
+    /// Changes whenever the roster's rows or their contents change. Compare
+    /// two readings to know whether anything about the players is new.
+    pub fn roster_revision(&self) -> u64 {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).roster_revision
     }
 
     /// Snapshot of players in current display order, for rendering.
@@ -393,7 +412,10 @@ impl CelesteUi for UiState {
         // apply it inline rather than queueing a boxed copy.
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         match inner.players.get_mut(id) {
-            Some(player) => update(player),
+            Some(player) => {
+                update(player);
+                inner.roster_revision = inner.roster_revision.wrapping_add(1);
+            }
             None => {
                 // Nothing to apply yet. Java queues the update; queueing a
                 // borrowed closure isn't possible, so the caller (the event
@@ -627,6 +649,42 @@ mod tests {
         assert!(state.tts_enabled());
         state.set_tts_enabled(false);
         assert!(!state.tts_enabled());
+    }
+
+    /// The window skips its per-player font scan while this reading stays
+    /// the same, so every change to what a row shows has to move it --
+    /// otherwise a new name in a script the fonts cannot draw would show as
+    /// boxes until something else happened to change the roster.
+    #[test]
+    fn roster_revision_moves_on_every_row_change_and_not_on_a_sort() {
+        let state = UiState::new();
+        let mut last = state.roster_revision();
+        let mut moved = |state: &UiState, what: &str| {
+            let now = state.roster_revision();
+            assert_ne!(now, last, "{what} should change the roster revision");
+            last = now;
+        };
+
+        state.player_join(false, join("usr_a", 0));
+        moved(&state, "a join");
+        state.player_update(false, "usr_a", |p| p.avatar_name = Some("Avatar".to_string()));
+        moved(&state, "an update");
+        state.player_update_by_name("usr_a", |p| p.pronouns = Some("they/them".to_string()));
+        moved(&state, "an update by name");
+        let ui: &dyn CelesteUi = &state;
+        ui.player_update(false, "usr_a", &mut |p| p.avatar_name = None);
+        moved(&state, "an update through the trait");
+        state.player_leave(false, "usr_a", "usr_a", at(2_000));
+        moved(&state, "a leave");
+        state.clear_instance();
+        moved(&state, "clearing the instance");
+
+        state.player_join(false, join("usr_b", 0));
+        state.player_join(false, join("usr_c", 5));
+        let before_sort = state.roster_revision();
+        state.fire_sort();
+        assert_eq!(state.roster_revision(), before_sort, "sorting changes no row's contents");
+        assert_eq!(state.ordered_players()[0].id, "usr_c", "the sort itself still works");
     }
 
     #[test]

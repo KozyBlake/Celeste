@@ -1879,6 +1879,126 @@ struct AvatarProviderChoice {
     enabled: bool,
 }
 
+/// How long recent frames took, kept for Help → Diagnostics.
+///
+/// Two measurements, because they point at different causes when the window
+/// starts to lag after running for a long time:
+/// - `cpu`: the time Celeste itself spent building and submitting a frame
+///   (eframe's own figure, which leaves out waiting for the display). If
+///   this climbs, Celeste is doing more work per frame than it used to.
+/// - `moving_gaps`: the wall-clock time between frames while the mouse is
+///   moving, which is when a frame is drawn as fast as the system allows.
+///   If this climbs while `cpu` stays low, frames are being held up after
+///   Celeste hands them over -- the graphics driver or GPU, not Celeste.
+struct FrameStats {
+    started: std::time::Instant,
+    cpu: std::collections::VecDeque<f32>,
+    moving_gaps: std::collections::VecDeque<f32>,
+    last_frame: Option<std::time::Instant>,
+}
+
+impl FrameStats {
+    /// About ten seconds of movement at 60 frames a second.
+    const KEEP: usize = 600;
+
+    fn new() -> Self {
+        FrameStats {
+            started: std::time::Instant::now(),
+            cpu: std::collections::VecDeque::with_capacity(Self::KEEP),
+            moving_gaps: std::collections::VecDeque::with_capacity(Self::KEEP),
+            last_frame: None,
+        }
+    }
+
+    fn push(list: &mut std::collections::VecDeque<f32>, seconds: f32) {
+        if list.len() == Self::KEEP {
+            list.pop_front();
+        }
+        list.push_back(seconds);
+    }
+
+    fn record(&mut self, ctx: &egui::Context, cpu_seconds: Option<f32>) {
+        if let Some(seconds) = cpu_seconds {
+            Self::push(&mut self.cpu, seconds);
+        }
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_frame {
+            if ctx.input(|input| input.pointer.is_moving()) {
+                Self::push(&mut self.moving_gaps, (now - last).as_secs_f32());
+            }
+        }
+        self.last_frame = Some(now);
+    }
+
+    /// "avg X ms, slowest Y ms (N frames)", or a note when there is nothing
+    /// recorded yet.
+    fn summary(list: &std::collections::VecDeque<f32>) -> String {
+        if list.is_empty() {
+            return "nothing recorded yet".to_string();
+        }
+        let average = list.iter().sum::<f32>() / list.len() as f32;
+        let slowest = list.iter().copied().fold(0.0_f32, f32::max);
+        format!(
+            "average {:.1} ms, slowest {:.1} ms (last {} frames)",
+            average * 1000.0,
+            slowest * 1000.0,
+            list.len()
+        )
+    }
+}
+
+/// This process's resident memory in bytes, the figure Task Manager and
+/// `top` show. `None` if the system would not say.
+fn current_process_memory() -> Option<u64> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid = sysinfo::get_current_pid().ok()?;
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_memory(),
+    );
+    system.process(pid).map(|process| process.memory())
+}
+
+/// What the window is drawing with, captured once when the renderer starts
+/// so Help → Diagnostics can show it. The same details go to the log at
+/// startup, but nobody filing a report should have to dig them out of it.
+fn describe_graphics(cc: &eframe::CreationContext<'_>, preference: &str) -> String {
+    let mut text = format!(
+        "  Renderer setting: {preference} ({})\n",
+        crate::platform::native_renderer_label(preference)
+    );
+    if let Some(render_state) = &cc.wgpu_render_state {
+        let adapter = render_state.adapter.get_info();
+        text.push_str(&format!(
+            "  In use: wgpu, {:?} backend\n  Adapter: {} ({:?})\n  Driver: {} {}\n",
+            adapter.backend,
+            adapter.name,
+            adapter.device_type,
+            adapter.driver,
+            adapter.driver_info,
+        ));
+    } else if let Some(gl) = &cc.gl {
+        use eframe::glow::HasContext as _;
+        // SAFETY: plain string queries on the OpenGL context eframe has just
+        // created and made current on this thread for exactly this call.
+        let (vendor, renderer, version) = unsafe {
+            (
+                gl.get_parameter_string(eframe::glow::VENDOR),
+                gl.get_parameter_string(eframe::glow::RENDERER),
+                gl.get_parameter_string(eframe::glow::VERSION),
+            )
+        };
+        text.push_str(&format!(
+            "  In use: OpenGL (Glow)\n  Adapter: {renderer} ({vendor})\n  Driver: OpenGL {version}\n"
+        ));
+    } else {
+        text.push_str("  In use: unknown (the renderer did not report itself)\n");
+    }
+    text
+}
+
 pub struct CelesteApp {
     state: UiState,
     settings: Option<Arc<Settings>>,
@@ -2083,6 +2203,18 @@ pub struct CelesteApp {
     font_fallbacks_installed: bool,
     font_fallback_paths: Vec<PathBuf>,
     font_fallback_attempted_chars: std::collections::HashSet<char>,
+    /// The roster revision the font scan last looked at. The scan walks
+    /// every character of every row, so it only runs again once the roster
+    /// has actually changed.
+    font_fallback_scanned_revision: Option<u64>,
+    /// Frame timings for Help → Diagnostics.
+    frame_stats: FrameStats,
+    /// Renderer, backend and adapter, filled in once the window exists.
+    graphics_info: Option<String>,
+    /// This process's memory use and when it was read. Reading it walks the
+    /// process table, so the Diagnostics window refreshes it at most once a
+    /// second rather than on every frame it is open.
+    process_memory: Option<(std::time::Instant, Option<u64>)>,
     managed_client_edit: Option<celeste_vrchat::managed_clients::ManagedClientSlot>,
     managed_client_error: Option<String>,
     /// One throttled process-table snapshot shared by every enabled coverage
@@ -2352,6 +2484,10 @@ impl CelesteApp {
             font_fallbacks_installed: false,
             font_fallback_paths: Vec::new(),
             font_fallback_attempted_chars: std::collections::HashSet::new(),
+            font_fallback_scanned_revision: None,
+            frame_stats: FrameStats::new(),
+            graphics_info: None,
+            process_memory: None,
             managed_client_edit: None,
             managed_client_error: None,
             managed_profile_pids: std::collections::HashMap::new(),
@@ -2437,6 +2573,15 @@ impl CelesteApp {
         // needs them. The ordinary fallback is under 2 MiB; a CJK font can
         // be around 20 MiB, which matters for an app expected to sit open
         // beside VRChat for days.
+        //
+        // This used to copy and walk the whole roster on every frame. A
+        // roster that has not changed cannot need a font it did not need
+        // last time, so the walk only happens after a change.
+        let revision = self.state.roster_revision();
+        if self.font_fallback_scanned_revision == Some(revision) {
+            return;
+        }
+        self.font_fallback_scanned_revision = Some(revision);
         let players = self.state.ordered_players();
         let mut characters = std::collections::BTreeSet::new();
         for player in &players {
@@ -3683,54 +3828,61 @@ impl CelesteApp {
                                 });
                             }
                         })
-                        .body(|mut body| {
-                            for player in &players {
-                                body.row(27.0, |mut row| {
-                                    let departed = player.left.is_some();
-                                    for column in &column_order {
-                                        row.col(|ui| {
-                                            // One line per row: anything too long is
-                                            // clipped with an ellipsis and readable
-                                            // in full on hover, instead of wrapping
-                                            // and pushing the row's height out.
-                                            ui.style_mut().wrap_mode =
-                                                Some(egui::TextWrapMode::Truncate);
-                                            // Java repaints the whole row from the
-                                            // advisory (`ScarletUI.java:762-813`):
-                                            // amber background for flagged pronouns,
-                                            // and the advisory's own colour — or
-                                            // amber — as the foreground. Both were
-                                            // being computed in core and then never
-                                            // read, so a watched user looked exactly
-                                            // like everyone else.
-                                            if let Some(background) = row_background(player) {
-                                                let rect = ui.available_rect_before_wrap();
-                                                ui.painter().rect_filled(rect, 0.0, background);
-                                            }
-                                            if let Some(foreground) = row_foreground(player) {
-                                                ui.visuals_mut().override_text_color =
-                                                    Some(foreground);
-                                            }
-                                            if departed {
-                                                // Someone who has left stays listed
-                                                // (their history is the point) but
-                                                // reads as past tense: sorted below
-                                                // everyone present, and faded by the
-                                                // amount `ui_left_player_dim_percent`
-                                                // asks for.
-                                                ui.set_opacity(dim_opacity);
-                                            }
-                                            self.render_cell(
-                                                ui,
-                                                player,
-                                                *column,
-                                                &display_state,
-                                                !tutorial_demo,
-                                            );
-                                        });
-                                    }
-                                });
-                            }
+                        .body(|body| {
+                            // Only the rows in view are laid out. Departed
+                            // players stay listed for the whole instance, so a
+                            // long session in one busy instance can hold
+                            // thousands of rows; building every one of them
+                            // on every frame made the whole window slower the
+                            // longer Celeste stayed in that instance.
+                            body.rows(27.0, players.len(), |mut row| {
+                                let Some(player) = players.get(row.index()) else {
+                                    return;
+                                };
+                                let departed = player.left.is_some();
+                                for column in &column_order {
+                                    row.col(|ui| {
+                                        // One line per row: anything too long is
+                                        // clipped with an ellipsis and readable
+                                        // in full on hover, instead of wrapping
+                                        // and pushing the row's height out.
+                                        ui.style_mut().wrap_mode =
+                                            Some(egui::TextWrapMode::Truncate);
+                                        // Java repaints the whole row from the
+                                        // advisory (`ScarletUI.java:762-813`):
+                                        // amber background for flagged pronouns,
+                                        // and the advisory's own colour — or
+                                        // amber — as the foreground. Both were
+                                        // being computed in core and then never
+                                        // read, so a watched user looked exactly
+                                        // like everyone else.
+                                        if let Some(background) = row_background(player) {
+                                            let rect = ui.available_rect_before_wrap();
+                                            ui.painter().rect_filled(rect, 0.0, background);
+                                        }
+                                        if let Some(foreground) = row_foreground(player) {
+                                            ui.visuals_mut().override_text_color =
+                                                Some(foreground);
+                                        }
+                                        if departed {
+                                            // Someone who has left stays listed
+                                            // (their history is the point) but
+                                            // reads as past tense: sorted below
+                                            // everyone present, and faded by the
+                                            // amount `ui_left_player_dim_percent`
+                                            // asks for.
+                                            ui.set_opacity(dim_opacity);
+                                        }
+                                        self.render_cell(
+                                            ui,
+                                            player,
+                                            *column,
+                                            &display_state,
+                                            !tutorial_demo,
+                                        );
+                                    });
+                                }
+                            });
                         });
                 });
         });
@@ -6483,6 +6635,59 @@ impl CelesteApp {
         report
     }
 
+    /// The renderer in use and how the window is keeping up, for the end of
+    /// the Diagnostics report. The figures that grow with time are listed
+    /// so that a report taken from a window that has gone slow can be put
+    /// beside one from a fresh window and the difference read off directly.
+    fn graphics_and_performance_report(&mut self, ctx: &egui::Context) -> String {
+        let mut report = String::from("\nGraphics\n");
+        report.push_str(
+            self.graphics_info
+                .as_deref()
+                .unwrap_or("  Not reported (the window was created without renderer details)\n"),
+        );
+
+        let uptime = self.frame_stats.started.elapsed().as_secs();
+        let (present, left, total) = self.state.status_counts();
+        let console_lines = self.state.with_cli_log(|lines| lines.len());
+        let atlas_fill = ctx.fonts(|fonts| fonts.font_atlas_fill_ratio());
+        let cached_layouts = ctx.fonts(|fonts| fonts.num_galleys_in_cache());
+        let (textures, font_texture) = {
+            let manager = ctx.tex_manager();
+            let manager = manager.read();
+            let font_texture = manager
+                .meta(egui::TextureId::default())
+                .map(|meta| format!("{} x {}", meta.size[0], meta.size[1]))
+                .unwrap_or_else(|| "unknown".to_string());
+            (manager.num_allocated(), font_texture)
+        };
+        let layers = ctx.memory(|memory| memory.layer_ids().len());
+
+        let refresh = self
+            .process_memory
+            .is_none_or(|(read_at, _)| read_at.elapsed() >= std::time::Duration::from_secs(1));
+        if refresh {
+            self.process_memory = Some((std::time::Instant::now(), current_process_memory()));
+        }
+        let memory = self
+            .process_memory
+            .and_then(|(_, bytes)| bytes)
+            .map(|bytes| format!("{:.0} MiB", bytes as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_else(|| "unknown".to_string());
+
+        report.push_str(&format!(
+            "\nPerformance\n  Running for: {}d {:02}h {:02}m\n  Frame work (Celeste): {}\n  Time between frames while the mouse moves: {}\n  Instance table rows: {total} ({present} present, {left} left)\n  Console lines: {console_lines} of {}\n  Font texture: {font_texture}, {:.0}% full\n  Cached text layouts: {cached_layouts}\n  Textures: {textures}\n  Window layers held: {layers}\n  Memory (this process): {memory}\n",
+            uptime / 86_400,
+            (uptime % 86_400) / 3_600,
+            (uptime % 3_600) / 60,
+            FrameStats::summary(&self.frame_stats.cpu),
+            FrameStats::summary(&self.frame_stats.moving_gaps),
+            crate::state::CLI_LOG_LIMIT,
+            atlas_fill * 100.0,
+        ));
+        report
+    }
+
     fn diagnostics_report(&self) -> String {
         let vrchat = self
             .vrchat_slot
@@ -8285,7 +8490,8 @@ impl CelesteApp {
         }
 
         if self.diagnostics_open {
-            let report = self.diagnostics_report();
+            let mut report = self.diagnostics_report();
+            report.push_str(&self.graphics_and_performance_report(ctx));
             let mut open = true;
             egui::Window::new("Diagnostics")
                 .default_width(680.0)
@@ -9419,7 +9625,8 @@ impl CelesteApp {
 }
 
 impl eframe::App for CelesteApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.frame_stats.record(ctx, frame.info().cpu_usage);
         self.ensure_background_name_resolution(ctx);
         self.poll_name_resolution(ctx);
         self.clear_attention(ctx);
@@ -10489,6 +10696,7 @@ pub fn run(
         wgpu_options: crate::platform::native_wgpu_options(renderer_preference),
         ..Default::default()
     };
+    let renderer_preference = renderer_preference.to_string();
     eframe::run_native(
         celeste_core::identity::APP_NAME,
         options,
@@ -10504,7 +10712,9 @@ pub fn run(
                     "Celeste graphics adapter selected"
                 );
             }
-            Ok(Box::new(CelesteApp::new(context)))
+            let mut app = CelesteApp::new(context);
+            app.graphics_info = Some(describe_graphics(cc, &renderer_preference));
+            Ok(Box::new(app))
         }),
     )
 }
