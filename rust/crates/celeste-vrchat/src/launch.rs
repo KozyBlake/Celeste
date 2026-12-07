@@ -71,7 +71,16 @@ pub fn profile_pids_for(profiles: &[u32]) -> HashMap<u32, Vec<u32>> {
         return matches;
     }
 
-    let mut system = System::new();
+    // sysinfo can fail to open the process table (a locked-down system, an
+    // unsupported platform). Then no client can be seen, which is what
+    // this reports.
+    let mut system = match System::new() {
+        Ok(system) => system,
+        Err(error) => {
+            tracing::warn!(%error, "Could not read the process table to find VRChat clients");
+            return matches;
+        }
+    };
     system.refresh_processes(ProcessesToUpdate::All, true);
     let mut all = Vec::new();
     for (pid, process) in system.processes() {
@@ -118,7 +127,11 @@ pub fn stop_profile(profile: u32) -> io::Result<()> {
     if pids.is_empty() {
         return Ok(());
     }
-    let mut system = System::new();
+    let mut system = System::new().map_err(|error| {
+        io::Error::other(format!(
+            "could not read the process table to stop VRChat profile {profile}: {error}"
+        ))
+    })?;
     system.refresh_processes(ProcessesToUpdate::All, true);
     for pid in pids {
         let Some(process) = system.process(sysinfo::Pid::from_u32(pid)) else { continue };

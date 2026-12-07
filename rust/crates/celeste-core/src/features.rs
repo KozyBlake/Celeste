@@ -93,12 +93,6 @@ pub fn animated_emoji_enabled() -> bool {
     load_flag("animated_emoji.enabled", true)
 }
 
-/// Whether DAVE (Discord Audio & Video Encryption) is wired into the voice
-/// stack. Default `true`.
-pub fn dave_enabled() -> bool {
-    load_flag("dave.enabled", true)
-}
-
 /// Whether moderation-case evidence and attachment tracking are active.
 /// Default `true`.
 pub fn evidence_enabled() -> bool {
@@ -135,7 +129,6 @@ pub fn is_enabled(key: &str) -> bool {
         "calendar.enabled" => calendar_enabled(),
         "aux_webhooks.enabled" => aux_webhooks_enabled(),
         "animated_emoji.enabled" => animated_emoji_enabled(),
-        "dave.enabled" => dave_enabled(),
         "evidence.enabled" => evidence_enabled(),
         "avatar_search.enabled" => avatar_search_enabled(),
         "pronouns.enabled" => pronouns_enabled(),
@@ -165,7 +158,6 @@ mod tests {
         assert!(calendar_enabled());
         assert!(aux_webhooks_enabled());
         assert!(animated_emoji_enabled());
-        assert!(dave_enabled());
         assert!(evidence_enabled());
         assert!(avatar_search_enabled());
         assert!(pronouns_enabled());
@@ -175,7 +167,7 @@ mod tests {
 
     #[test]
     fn is_enabled_dispatches_by_key() {
-        assert_eq!(is_enabled("dave.enabled"), dave_enabled());
+        assert_eq!(is_enabled("evidence.enabled"), evidence_enabled());
         assert!(!is_enabled("not.a.real.key"));
     }
 }

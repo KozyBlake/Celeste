@@ -2,6 +2,7 @@
 name = "celeste-vrchat"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Rust port of net.sybyline.scarlet's VRChat API client (replaces vrchatapi-java)"

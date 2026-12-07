@@ -40,6 +40,14 @@ you tested and would like to be named here, say so.
 - [VRC Kmart](https://vrchat.com/home/group/grp_8c7c423b-cfab-40f5-a53a-a8431655826b)
   reported that Celeste would not start on a virtual machine with no
   usable GPU, which uncovered the missing software-rendering fallback.
+- [NekoWhisperer](https://github.com/NekoWhisperer) ran Celeste on
+  Windows for days at a time and tracked down why a long-running window
+  grew to gigabytes of memory and started to lag. They compared fresh
+  and long-running windows in Help → Diagnostics, tried DirectX 12
+  against OpenGL, in Windows Sandbox and in WSL, and took the VMMap
+  snapshots that showed the growth was graphics upload memory. That work
+  led to the egui 0.38 update, and to the graphics and performance
+  sections in Diagnostics.
 
 ## Artwork
 

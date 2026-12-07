@@ -1295,7 +1295,8 @@ impl SetupWizard {
         }
     }
 
-    pub fn render(&mut self, ctx: &egui::Context) -> SetupOutcome {
+    pub fn render(&mut self, root: &mut egui::Ui) -> SetupOutcome {
+        let ctx = &root.ctx().clone();
         if self.restart_for_import {
             return SetupOutcome::RestartForImport;
         }
@@ -1368,7 +1369,7 @@ impl SetupWizard {
         let mut action = Action::None;
         let finish_stage = matches!(&self.stage, Stage::Finish);
         let discord_stage = matches!(self.stage, Stage::Discord { .. });
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(root, |ui| {
             // A stage can outgrow its window on a smaller screen or at a
             // larger UI scale, and clipping the bottom of setup is worse
             // than a scrollbar nobody uses.
@@ -2540,16 +2541,22 @@ mod tests {
         wizard.apply_action(Action::SetupProfileContinue(SetupProfile::LocalLogger));
 
         let ctx = egui::Context::default();
-        ctx.begin_pass(egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(720.0, 720.0),
-            )),
-            ..Default::default()
-        });
-        let _ = wizard.render(&ctx);
-        let used = ctx.used_rect();
-        let _ = ctx.end_pass();
+        let mut used = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = wizard.render(ui);
+                used = ui.ctx().globally_used_rect();
+            },
+        );
+        // No renderer here to upload the font atlas to.
+        output.textures_delta.clear();
 
         assert!(
             used.bottom() <= 720.0,

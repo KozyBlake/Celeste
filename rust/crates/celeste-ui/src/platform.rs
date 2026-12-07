@@ -327,10 +327,13 @@ pub fn native_wgpu_options(preference: &str) -> eframe::egui_wgpu::WgpuConfigura
             required_features: eframe::wgpu::Features::default(),
             required_limits: adapter.limits(),
             memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
         });
     }
 
-    options.desired_maximum_frame_latency = Some(1);
+    // Vsync with a single queued frame: what Celeste asked for before eframe
+    // moved these into a surface configuration of their own.
+    options.surface = eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY;
     options
 }
 
@@ -757,11 +760,15 @@ mod tests {
     fn the_adapter_policy_accepts_a_software_adapter() {
         use eframe::wgpu;
 
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: requested_backends("auto").unwrap_or(wgpu::Backends::all()),
-            ..Default::default()
-        });
-        let adapters = instance.enumerate_adapters(wgpu::Backends::all());
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = requested_backends("auto").unwrap_or(wgpu::Backends::all());
+        let instance = wgpu::Instance::new(descriptor);
+        // Enumeration became asynchronous in wgpu; on native it completes
+        // immediately, so a current-thread runtime is enough to wait for it.
+        let adapters = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime always builds")
+            .block_on(instance.enumerate_adapters(wgpu::Backends::all()));
         // A hardware-dependent test should say what hardware it ran against,
         // or a pass on a machine with nothing installed looks like a pass on
         // a machine that was properly exercised.

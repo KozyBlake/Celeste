@@ -6,14 +6,16 @@ members = [
     "crates/celeste-gif",
     "crates/celeste-discord",
     "crates/celeste-vrchat",
-    "crates/celeste-dave",
     "crates/celeste-ui",
     "crates/celeste-events",
 ]
 
 [workspace.package]
-version = "0.42.0"
+version = "0.43.0"
 edition = "2021"
+# eframe/egui 0.38 need it; an older toolchain gets this message instead of
+# a wall of compile errors from inside egui.
+rust-version = "1.95"
 license = "LicenseRef-PolyForm-Shield-1.0.0"
 repository = "https://github.com/KozyBlake/Celeste"
 
@@ -54,7 +56,7 @@ base64 = "0.22"
 regex = "1"
 csv = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2", "bzip2", "lzma", "xz", "zstd"] }
 sevenz-rust = { version = "0.6.1", default-features = false, features = ["bzip2", "zstd"] }
 tar = { version = "0.4", default-features = false }
@@ -66,6 +68,5 @@ celeste-core = { path = "crates/celeste-core" }
 celeste-gif = { path = "crates/celeste-gif" }
 celeste-discord = { path = "crates/celeste-discord" }
 celeste-vrchat = { path = "crates/celeste-vrchat" }
-celeste-dave = { path = "crates/celeste-dave" }
 celeste-ui = { path = "crates/celeste-ui" }
 celeste-events = { path = "crates/celeste-events" }

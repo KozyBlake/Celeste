@@ -67,7 +67,10 @@ impl StartupSplash {
 }
 
 impl eframe::App for StartupSplash {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    /// Following the parent's progress and closing when it is done. eframe
+    /// keeps calling this while the window is minimised, when `ui` does not
+    /// run, so a minimised splash still closes on time.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         match read_status(&self.status_file) {
             Some(status) if status.starts_with(DONE_STATUS) => {
                 self.done = true;
@@ -114,6 +117,11 @@ impl eframe::App for StartupSplash {
             return;
         }
 
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
         if self.texture.is_none() {
             if let Ok(image) = image::load_from_memory(BUNDLED_ICON) {
                 let rgba = image.to_rgba8();
@@ -126,11 +134,11 @@ impl eframe::App for StartupSplash {
             }
         }
 
-        let mut style = (*ctx.style()).clone();
+        let mut style = (*ctx.global_style()).clone();
         style.visuals.panel_fill = crate::theme::INK;
         style.visuals.window_fill = crate::theme::INK;
         style.visuals.override_text_color = Some(crate::theme::TEXT);
-        ctx.set_style(style);
+        ctx.set_global_style(style);
 
         egui::CentralPanel::default()
             .frame(
@@ -138,7 +146,7 @@ impl eframe::App for StartupSplash {
                     .fill(crate::theme::INK)
                     .inner_margin(egui::Margin::same(28)),
             )
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 ui.vertical_centered(|ui| {
                     if let Some(texture) = &self.texture {
                         ui.image((texture.id(), egui::vec2(112.0, 112.0)));
@@ -181,8 +189,6 @@ impl eframe::App for StartupSplash {
                     });
                 });
             });
-
-        ctx.request_repaint_after(Duration::from_millis(50));
     }
 }
 

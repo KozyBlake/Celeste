@@ -2,6 +2,7 @@
 name = "celeste-ui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Rust port of net.sybyline.scarlet.ui (Swing/FlatLaf -> egui/eframe)"
@@ -17,9 +18,34 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-eframe = { version = "0.31", features = ["wgpu"] }
-egui = "0.31"
-egui_extras = "0.31"
+# Default features are off and listed by hand so a version bump cannot
+# quietly change what Celeste ships: `glow` is the Linux renderer and the
+# Windows OpenGL option, `wgpu` the Windows renderer cascade, and
+# `system_fonts` stays off because Celeste loads its own font fallbacks.
+#
+# 0.34.3 is the floor on Windows: earlier egui-wgpu leaked upload memory
+# while minimised (egui #7434, fixed in 0.34.0) and could stay stuck
+# skipping frames after the surface reported Outdated (egui #8171, fixed in
+# 0.34.3), which showed up as a window that lagged and grew by gigabytes
+# after running for a day or two.
+#
+# The `wgpu` feature brings in wgpu with its default backends, which include
+# DirectX 12 on Windows, so the renderer cascade in `platform.rs` can fall
+# through DX12 -> Vulkan -> GL on one binary. wgpu 24 or newer is also what
+# keeps the "Microsoft Basic Render Driver" (WARP) adapter visible on
+# machines with no usable GPU driver; this eframe uses wgpu 30.
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "wayland",
+    "wgpu",
+    "x11",
+] }
+egui = "0.38"
+egui_extras = "0.38"
 image.workspace = true
 open = "5"
 # The launch update check (`crate::update_check`) asks GitHub for the
@@ -31,25 +57,21 @@ sysinfo.workspace = true
 # Native file/message dialogs: the data-folder question has to be asked
 # before the egui event loop exists, and the import buttons need a real
 # file picker.
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+# `wayland` lets a dialog attach to Celeste's window under Wayland; rfd
+# made it a separate feature in 0.16. The old `tokio` feature no longer
+# exists: the portal backend waits on its own since 0.17.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
 
-# eframe depends on wgpu with its default features disabled, enabling only
-# `metal` and `webgpu`. On Windows that would leave DirectX 12 compiled out,
-# so `Backends::DX12` would resolve to an empty backend set at runtime.
-# Enable it explicitly. Vulkan and GLES need no feature flag: wgpu always
-# builds those two on Windows, Linux and Android, so the renderer cascade in
-# `platform.rs` can fall through DX12 -> Vulkan -> GL on one binary.
-#
-# wgpu 24 is a hard floor, not a routine bump. Up to and including wgpu 23,
-# `wgpu_hal::auxil::dxgi::factory::should_keep_adapter` discarded the
-# "Microsoft Basic Render Driver" DXGI adapter -- the WARP software
-# rasterizer that is the ONLY D3D12 adapter present on a machine with no
-# usable GPU driver (a Proxmox/QEMU guest on the VirtIO GPU DOD display-only
-# driver, for instance). wgpu 24 inverted that filter to keep the software
-# adapter and drop the duplicate alias instead. On wgpu 22 those machines
-# enumerate zero adapters and Celeste cannot open a window at all.
-[target.'cfg(windows)'.dependencies]
-wgpu = { version = "24", features = ["dx12"], default-features = false }
+# Never used directly. eframe's own defaults turn on winit's defaults, and
+# with those off (above) two of them have to be asked for here: drawn
+# window decorations on Wayland compositors that do not provide their own
+# (GNOME), and loading libwayland at run time so the same binary and the
+# AppImage still start on a machine without it.
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30", default-features = false, features = [
+    "wayland-csd-adwaita",
+    "wayland-dlopen",
+] }
 
 [dev-dependencies]
 tempfile = "3"

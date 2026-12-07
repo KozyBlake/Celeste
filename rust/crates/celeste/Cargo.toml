@@ -2,6 +2,7 @@
 name = "celeste"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Celeste VRChat moderation logger"
@@ -19,7 +20,6 @@ celeste-gif.workspace = true
 celeste-discord.workspace = true
 songbird.workspace = true
 celeste-vrchat.workspace = true
-celeste-dave.workspace = true
 celeste-ui.workspace = true
 celeste-events.workspace = true
 tokio.workspace = true

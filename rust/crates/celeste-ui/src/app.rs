@@ -1952,7 +1952,7 @@ impl FrameStats {
 fn current_process_memory() -> Option<u64> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
     let pid = sysinfo::get_current_pid().ok()?;
-    let mut system = System::new();
+    let mut system = System::new().ok()?;
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
@@ -2499,7 +2499,7 @@ impl CelesteApp {
         if self.visual_style_installed {
             return;
         }
-        let mut style = (*ctx.style()).clone();
+        let mut style = (*ctx.global_style()).clone();
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 7.0);
         style.spacing.window_margin = egui::Margin::same(crate::theme::PANEL_PAD);
@@ -2556,7 +2556,7 @@ impl CelesteApp {
         // smudged.
         style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, text_emphasis);
 
-        ctx.set_style(style);
+        ctx.set_global_style(style);
         self.visual_style_installed = true;
     }
 
@@ -2599,7 +2599,7 @@ impl CelesteApp {
         }
         characters.retain(|character| {
             !self.font_fallback_attempted_chars.contains(character)
-                && !ctx.fonts(|fonts| {
+                && !ctx.fonts_mut(|fonts| {
                     fonts.has_glyph(
                         &egui::FontId::proportional(crate::theme::TEXT_BODY),
                         *character,
@@ -2809,11 +2809,11 @@ impl CelesteApp {
                 if ui.button("From URL...").clicked() {
                     self.import_groups_url_open = true;
                     self.import_groups_url.clear();
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button("From file...").clicked() {
                     self.import_groups_from_file();
-                    ui.close_menu();
+                    ui.close();
                 }
             });
 
@@ -2827,11 +2827,11 @@ impl CelesteApp {
                         self.state
                             .append_cli_output(format!("Could not open data folder: {err}"));
                     }
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button("Sync Discord").clicked() {
                     self.sync_discord_commands();
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 for (label, kind) in [
@@ -2845,7 +2845,7 @@ impl CelesteApp {
                         self.watch_list_input.clear();
                         self.watch_list_search.clear();
                         self.watch_list_notice = None;
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 if ui.button("Automatic ban groups...").clicked() {
@@ -2853,12 +2853,12 @@ impl CelesteApp {
                     self.auto_ban_groups_open = true;
                     self.auto_ban_group_search.clear();
                     self.auto_ban_group_notice = None;
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 if ui.button("Clear current instance").clicked() {
                     self.clear_instance_confirm = true;
-                    ui.close_menu();
+                    ui.close();
                 }
             });
             ui.separator();
@@ -2919,7 +2919,7 @@ impl CelesteApp {
                     self.start_tutorial(ui.ctx(), resume_at.unwrap_or(0));
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-                    ui.close_menu();
+                    ui.close();
                 }
                 if resume_at.is_some() && ui.button("Start tour over").clicked() {
                     if let Some(settings) = &self.settings {
@@ -2928,7 +2928,7 @@ impl CelesteApp {
                     self.start_tutorial(ui.ctx(), 0);
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button("Tour chapters…").clicked() {
                     self.stop_tutorial_narration();
@@ -2936,19 +2936,19 @@ impl CelesteApp {
                     self.tutorial_menu = true;
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button("Setup and permissions").clicked() {
                     self.setup_guide_open = true;
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button("Diagnostics").clicked() {
                     self.diagnostics_open = true;
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui.button("Credits / About Celeste").clicked() {
                     self.credits_open = true;
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 for (label, url) in [
@@ -2967,7 +2967,7 @@ impl CelesteApp {
                 ] {
                     if ui.button(label).clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
             });
@@ -3062,12 +3062,19 @@ impl CelesteApp {
         }
     }
 
-    fn exit_confirm_window(&mut self, ctx: &egui::Context) {
+    /// Turns a close request into the quit prompt. Called from `logic`, not
+    /// while drawing: closing Celeste from the taskbar while it is minimised
+    /// is the case the chime and spoken prompt exist for, and eframe runs
+    /// only `logic` for a minimised window.
+    fn intercept_close_request(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.exit_confirmed {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.exit_prompt_open = true;
             self.request_attention(ctx, "Celeste is asking whether to quit.");
         }
+    }
+
+    fn exit_confirm_window(&mut self, ctx: &egui::Context) {
         if !self.exit_prompt_open {
             return;
         }
@@ -3675,7 +3682,7 @@ impl CelesteApp {
                                     // grey boxes around otherwise ordinary headings.
                                     let response = ui
                                         .dnd_drag_source(
-                                            egui::Id::new("instance_column_header").with(index),
+                                            egui::Id::unique("instance_column_header").with(index),
                                             index,
                                             |ui| {
                                                 // Fill the cell so the whole
@@ -3716,7 +3723,7 @@ impl CelesteApp {
                                     response.context_menu(|ui| {
                                         if ui.button("Default order").clicked() {
                                             reset_sort = true;
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         ui.separator();
                                         ui.strong("Columns");
@@ -3729,7 +3736,7 @@ impl CelesteApp {
                                         }
                                     });
                                     let resize_id =
-                                        egui::Id::new("instance_column_resize").with(*column);
+                                        egui::Id::unique("instance_column_resize").with(*column);
                                     let edge = ui.max_rect().right();
                                     let resize_rect = egui::Rect::from_min_max(
                                         egui::pos2(edge - 4.0, ui.max_rect().top()),
@@ -3796,7 +3803,7 @@ impl CelesteApp {
                                     if let Some(dragged_from) = dragging {
                                         let drop = ui.interact(
                                             cell,
-                                            egui::Id::new("instance_column_drop").with(index),
+                                            egui::Id::unique("instance_column_drop").with(index),
                                             egui::Sense::hover(),
                                         );
                                         if let Some(pointer) = ui.ctx().pointer_interact_pos() {
@@ -5582,15 +5589,15 @@ impl CelesteApp {
             })
             .collect();
 
-        let settings_sidebar = egui::SidePanel::left("settings_categories")
+        let settings_sidebar = egui::Panel::left("settings_categories")
             .resizable(false)
-            .exact_width(176.0)
+            .exact_size(176.0)
             .frame(
                 egui::Frame::NONE
                     .fill(crate::theme::PANEL)
                     .inner_margin(egui::Margin::same(crate::theme::PANEL_PAD)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.label(egui::RichText::new("SETTINGS").strong().small().weak());
                 ui.add_space(5.0);
                 for category in SettingCategory::ALL {
@@ -5646,7 +5653,7 @@ impl CelesteApp {
                     .fill(crate::theme::INK)
                     .inner_margin(egui::Margin::same(crate::theme::PANEL_PAD)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 let category = self.settings_category;
 
                 ui.horizontal(|ui| {
@@ -6440,7 +6447,7 @@ impl CelesteApp {
         }
     }
 
-    fn legacy_import_result_page(&mut self, ctx: &egui::Context) {
+    fn legacy_import_result_page(&mut self, root: &mut egui::Ui) {
         if let Some((success, message)) = self.legacy_import_result.clone() {
             let title = if success {
                 "Scarlet import completed"
@@ -6454,7 +6461,7 @@ impl CelesteApp {
                         .fill(crate::theme::INK)
                         .inner_margin(egui::Margin::same(32)),
                 )
-                .show(ctx, |ui| {
+                .show(root, |ui| {
                     ui.add_space(36.0);
                     let width = ui.available_width().min(720.0);
                     let side = ((ui.available_width() - width) / 2.0).max(0.0);
@@ -6657,7 +6664,7 @@ impl CelesteApp {
             let manager = manager.read();
             let font_texture = manager
                 .meta(egui::TextureId::default())
-                .map(|meta| format!("{} x {}", meta.size[0], meta.size[1]))
+                .map(|meta| format!("{} x {}", meta.resolution[0], meta.resolution[1]))
                 .unwrap_or_else(|| "unknown".to_string());
             (manager.num_allocated(), font_texture)
         };
@@ -7073,7 +7080,7 @@ impl CelesteApp {
         }
 
         let _ = TOP;
-        Self::tutorial_anchor_for(ctx.screen_rect(), target)
+        Self::tutorial_anchor_for(ctx.content_rect(), target)
     }
 
     fn tutorial_forced_anchor(target: TutorialTarget) -> Option<egui::Align2> {
@@ -7245,7 +7252,7 @@ impl CelesteApp {
             .any(|chapter| !self.tutorial_chapter_applies(*chapter));
 
         egui::Window::new("Guided tour — chapters")
-            .id(egui::Id::new("celeste-guided-tour-menu"))
+            .id(egui::Id::unique("celeste-guided-tour-menu"))
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
@@ -7381,12 +7388,12 @@ impl CelesteApp {
         };
 
         if let Some(target) = target {
-            let screen = ctx.screen_rect();
+            let screen = ctx.content_rect();
             let target = target.expand(6.0).intersect(screen.shrink(2.0));
             let shade = egui::Color32::from_black_alpha(205);
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Middle,
-                egui::Id::new("celeste-guided-tour-spotlight"),
+                egui::Id::unique("celeste-guided-tour-spotlight"),
             ));
             for rect in [
                 egui::Rect::from_min_max(screen.min, egui::pos2(screen.max.x, target.min.y)),
@@ -7431,7 +7438,7 @@ impl CelesteApp {
             let mut exit = false;
             let panel = crate::theme::PANEL;
             egui::Window::new("Tutorial example playing")
-                .id(egui::Id::new("celeste-guided-tour-example-strip"))
+                .id(egui::Id::unique("celeste-guided-tour-example-strip"))
                 .order(egui::Order::Foreground)
                 .title_bar(false)
                 .collapsible(false)
@@ -7504,7 +7511,7 @@ impl CelesteApp {
             chapter_steps.len(),
             if chapter.essential() { "" } else { "  ·  advanced" }
         ))
-            .id(egui::Id::new("celeste-guided-tour"))
+            .id(egui::Id::unique("celeste-guided-tour"))
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
@@ -7602,7 +7609,7 @@ impl CelesteApp {
                         ui.label("Voice:");
                         Self::render_tts_voice_picker(
                             ui,
-                            egui::Id::new("guided-tour-voice"),
+                            egui::Id::unique("guided-tour-voice"),
                             &mut selected_voice,
                             &voices,
                             &hidden_tts_voices,
@@ -9027,7 +9034,7 @@ impl CelesteApp {
                         .unwrap_or_default();
                     if Self::render_tts_voice_picker(
                         ui,
-                        egui::Id::new(descriptor.id()),
+                        egui::Id::unique(descriptor.id()),
                         &mut current,
                         &values,
                         &hidden,
@@ -9126,7 +9133,7 @@ impl CelesteApp {
                     // a box that can hold more than one line.
                     None => {
                         let id = descriptor.id().to_string();
-                        let widget_id = egui::Id::new(("setting-list", &id));
+                        let widget_id = egui::Id::unique(("setting-list", &id));
                         let stored = descriptor.get_as_string();
                         let focused = ui.memory(|memory| memory.has_focus(widget_id));
                         let buf = self
@@ -9170,7 +9177,7 @@ impl CelesteApp {
                 //    was silently discarded. That is the "settings don't
                 //    save sometimes" case.
                 let id = descriptor.id().to_string();
-                let widget_id = egui::Id::new(("setting-edit", &id));
+                let widget_id = egui::Id::unique(("setting-edit", &id));
                 let stored = descriptor.get_as_string();
                 let focused = ui.memory(|memory| memory.has_focus(widget_id));
                 let buf = self
@@ -9308,7 +9315,7 @@ impl CelesteApp {
         // A search is a one-pick action. Clearing it makes the next opening
         // start from the full, curated list instead of a stale narrow slice.
         search.clear();
-        ui.memory_mut(|memory| memory.close_popup());
+        egui::Popup::close_all(ui.ctx());
         changed
     }
 
@@ -9347,7 +9354,7 @@ impl CelesteApp {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.tts_hidden_voice_search)
-                            .id(egui::Id::new("tts-hidden-voice-search"))
+                            .id(egui::Id::unique("tts-hidden-voice-search"))
                             .desired_width(260.0)
                             .hint_text("Find an engine or voice…"),
                     );
@@ -9625,11 +9632,17 @@ impl CelesteApp {
 }
 
 impl eframe::App for CelesteApp {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.frame_stats.record(ctx, frame.info().cpu_usage);
+    /// Everything that has to keep happening while the window is hidden.
+    ///
+    /// eframe calls this before every `ui`, and on its own while the window
+    /// is minimised, when it does not run `ui` at all. A restart asked for
+    /// from Discord, a two-factor prompt or a new release must not wait for
+    /// someone to restore the window, so they are handled here rather than
+    /// while drawing. Nothing in here may draw.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.intercept_close_request(ctx);
         self.ensure_background_name_resolution(ctx);
         self.poll_name_resolution(ctx);
-        self.clear_attention(ctx);
         // `send_viewport_cmd` requests a repaint of the viewport before it
         // even looks at the command, so sending the title unconditionally
         // here asked for a new frame on every frame. Celeste never reached
@@ -9641,10 +9654,6 @@ impl eframe::App for CelesteApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title_sent = Some(title);
         }
-        self.sync_ui_scale(ctx);
-        self.ensure_font_fallbacks(ctx);
-        self.install_visual_style(ctx);
-        self.persist_window_bounds(ctx);
 
         // Restarts requested by setup, Settings, CLI, or Discord close the
         // renderer first. The binary is relaunched by main only after
@@ -9655,64 +9664,8 @@ impl eframe::App for CelesteApp {
                 self.shutdown();
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
         }
 
-        // A migration result is a blocking handoff: show it before either
-        // the remaining first-run wizard or the normal application. That
-        // guarantees the user sees the credential reminder and verifies the
-        // result instead of having it buried behind another setup page.
-        if self.legacy_import_result.is_some() {
-            self.legacy_import_result_page(ctx);
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
-            return;
-        }
-
-        if self.setup_settings_review {
-            let mut back = false;
-            egui::TopBottomPanel::top("setup_settings_header")
-                .frame(
-                    egui::Frame::NONE
-                        .fill(crate::theme::PANEL)
-                        .inner_margin(egui::Margin::symmetric(14, 10)),
-                )
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("Back to setup").clicked() {
-                            back = true;
-                        }
-                        ui.separator();
-                        ui.heading("Review settings");
-                    });
-                    ui.label(
-                        egui::RichText::new(
-                            "Changes save immediately. Celeste will not start its integrations until you return and choose Start Celeste.",
-                        )
-                        .small()
-                        .weak(),
-                    );
-                });
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(crate::theme::INK))
-                .show(ctx, |ui| self.settings_tab(ui));
-            if back {
-                self.flush_pending_setting_edits();
-                self.setup_settings_review = false;
-                if let Some(wizard) = self.wizard.as_mut() {
-                    wizard.resize_for_current_stage_next_frame();
-                }
-            }
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
-            return;
-        }
-
-        // The setup wizard, while running, replaces the entire window
-        // (toolbar/tabs/table included) the same way a blocking Swing
-        // dialog sequence would have — nothing else is shown until it's
-        // done. `.map()` here (rather than an `if let` held across the
-        // match) keeps the borrow of `self.wizard` scoped to just this
-        // call, so the match arms below are free to touch other `self`
-        // fields (staff_mode, runtime_handle, wizard itself).
         // A background login that stopped at the two-factor step opens the
         // code prompt, even though setup itself finished long ago.
         if self.wizard.is_none() {
@@ -9740,9 +9693,99 @@ impl eframe::App for CelesteApp {
             }
         }
 
+        if let Some(rx) = &self.update_check_rx {
+            match rx.try_recv() {
+                Ok(release) => {
+                    self.update_available = Some(release);
+                    self.update_check_rx = None;
+                }
+                // The task ended without finding anything newer.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.update_check_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // The heartbeat: another pass soon, so live updates from background
+        // tasks (mutating `UiState` from other threads) show up promptly
+        // instead of waiting for the next input event. While the window is
+        // hidden this wakes only `logic`, which draws nothing.
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    }
+
+    fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
+        self.frame_stats.record(ctx, frame.info().cpu_usage);
+        self.clear_attention(ctx);
+        self.sync_ui_scale(ctx);
+        self.ensure_font_fallbacks(ctx);
+        self.install_visual_style(ctx);
+        self.persist_window_bounds(ctx);
+
+        // `logic` has already started the shutdown for a queued restart;
+        // nothing should be drawn on the frame the window is closing on.
+        if self.process_controller.restart_queued() {
+            return;
+        }
+
+        // A migration result is a blocking handoff: show it before either
+        // the remaining first-run wizard or the normal application. That
+        // guarantees the user sees the credential reminder and verifies the
+        // result instead of having it buried behind another setup page.
+        if self.legacy_import_result.is_some() {
+            self.legacy_import_result_page(root);
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            return;
+        }
+
+        if self.setup_settings_review {
+            let mut back = false;
+            egui::Panel::top("setup_settings_header")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(crate::theme::PANEL)
+                        .inner_margin(egui::Margin::symmetric(14, 10)),
+                )
+                .show(root, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Back to setup").clicked() {
+                            back = true;
+                        }
+                        ui.separator();
+                        ui.heading("Review settings");
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "Changes save immediately. Celeste will not start its integrations until you return and choose Start Celeste.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                });
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(crate::theme::INK))
+                .show(root, |ui| self.settings_tab(ui));
+            if back {
+                self.flush_pending_setting_edits();
+                self.setup_settings_review = false;
+                if let Some(wizard) = self.wizard.as_mut() {
+                    wizard.resize_for_current_stage_next_frame();
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            return;
+        }
+
+        // The setup wizard, while running, replaces the entire window
+        // (toolbar/tabs/table included) the same way a blocking Swing
+        // dialog sequence would have — nothing else is shown until it's
+        // done. `.map()` here (rather than an `if let` held across the
+        // match) keeps the borrow of `self.wizard` scoped to just this
+        // call, so the match arms below are free to touch other `self`
+        // fields (staff_mode, runtime_handle, wizard itself).
+
         let (outcome, wizard_vrchat_client) = match &mut self.wizard {
             Some(wizard) => {
-                let outcome = wizard.render(ctx);
+                let outcome = wizard.render(root);
                 let vrchat_client =
                     if matches!(outcome, crate::setup::SetupOutcome::JustFinished { .. }) {
                         wizard.vrchat_client()
@@ -9982,39 +10025,27 @@ impl eframe::App for CelesteApp {
         }
         self.tutorial_layout = TutorialLayout::default();
 
-        egui::TopBottomPanel::top("toolbar")
+        egui::Panel::top("toolbar")
             .frame(
                 egui::Frame::NONE
                     .fill(crate::theme::PANEL)
                     .inner_margin(egui::Margin::symmetric(14, 10)),
             )
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 self.toolbar(ui);
             });
-
-        if let Some(rx) = &self.update_check_rx {
-            match rx.try_recv() {
-                Ok(release) => {
-                    self.update_available = Some(release);
-                    self.update_check_rx = None;
-                }
-                // The task ended without finding anything newer.
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.update_check_rx = None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
 
         let status_state = self.tutorial_state();
         // Computed out here: the panel's closure cannot borrow `self`.
         let audit_stall = self.audit_polling_stalled_for();
         let update_available = self.update_available.clone();
-        let status_bar = egui::TopBottomPanel::bottom("status_bar")
+        let status_bar = egui::Panel::bottom("status_bar")
             .frame(
                 egui::Frame::NONE
                     .fill(crate::theme::PANEL)
                     .inner_margin(egui::Margin::symmetric(12, 6)),
             )
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 let (present, left, total) = status_state.status_counts();
                 // Java's `updateStatusBar`, through the same message catalogue
                 // so the wording (and its translations) stay in one place.
@@ -10121,7 +10152,7 @@ impl eframe::App for CelesteApp {
                     .fill(crate::theme::INK)
                     .inner_margin(egui::Margin::same(crate::theme::PANEL_PAD)),
             )
-            .show(ctx, |ui| match self.tab {
+            .show(root, |ui| match self.tab {
                 Tab::Instance => self.instance_tab(ui),
                 Tab::Clients => self.managed_clients_tab(ui),
                 Tab::Settings => self.settings_tab(ui),
@@ -10133,11 +10164,6 @@ impl eframe::App for CelesteApp {
         // describing. Changing steps selects the corresponding tab for the
         // next frame without performing any action in that tab.
         self.tutorial_window(ctx);
-
-        // Immediate-mode redraw: request another frame so live updates from
-        // background polling tasks (mutating `UiState` from other threads)
-        // show up promptly instead of waiting for the next input event.
-        ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
 }
 
@@ -10588,12 +10614,12 @@ fn format_stall(stuck: std::time::Duration) -> String {
 }
 
 fn settings_search_id() -> egui::Id {
-    egui::Id::new("settings-search")
+    egui::Id::unique("settings-search")
 }
 
 /// A stable id for the roster search field, and the target Ctrl+F focuses.
 fn player_search_id() -> egui::Id {
-    egui::Id::new("player-search")
+    egui::Id::unique("player-search")
 }
 
 /// Narrows `players` to the rows matching the roster search box, and
@@ -11920,6 +11946,7 @@ mod tests {
                 "The Synapse",
                 "VRC Kmart",
                 "Fran560",
+                "NekoWhisperer",
                 "CeleryDinoSauR",
             ]
         );
@@ -11956,7 +11983,7 @@ mod tests {
         let ctx = egui::Context::default();
         apply_font_fallbacks(&ctx, &paths);
         ctx.begin_pass(egui::RawInput::default());
-        ctx.fonts(|fonts| {
+        ctx.fonts_mut(|fonts| {
             let font = egui::FontId::proportional(crate::theme::TEXT_BODY);
             assert!(fonts.has_glyph(&font, '→'));
             if paths.iter().any(|path| {
@@ -11967,6 +11994,7 @@ mod tests {
                 assert!(fonts.has_glyph(&font, '界'));
             }
         });
-        let _ = ctx.end_pass();
+        // No renderer here to upload the font atlas to.
+        ctx.end_pass().textures_delta.clear();
     }
 }

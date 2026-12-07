@@ -970,6 +970,7 @@ fn spawn_audio_file(path: &Path, volume: i32) -> std::io::Result<Child> {
             .ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "PowerShell is unavailable")
             })?;
+        let path = attenuated_copy(path, volume);
         let mut command = Command::new(player);
         command
             .args([
@@ -978,7 +979,7 @@ fn spawn_audio_file(path: &Path, volume: i32) -> std::io::Result<Child> {
                 "-Command",
                 WINDOWS_PLAY_SCRIPT,
             ])
-            .env("CELESTE_SFX_WAV", path);
+            .env("CELESTE_SFX_WAV", &path);
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
@@ -994,6 +995,79 @@ fn spawn_audio_file(path: &Path, volume: i32) -> std::io::Result<Child> {
         std::io::ErrorKind::Unsupported,
         "WAV alert playback is unsupported on this operating system",
     ))
+}
+
+/// The wave file to play at `volume` percent on Windows.
+///
+/// `System.Media.SoundPlayer` has no volume control, so the alert sounds
+/// played at full volume whatever the slider said, while the speech after
+/// them followed it. Below 100%, this writes a copy with every sample
+/// scaled down and returns that instead. At 100%, or for a file it cannot
+/// scale, the original is played as before.
+#[cfg(target_os = "windows")]
+fn attenuated_copy(path: &Path, volume: i32) -> PathBuf {
+    if volume >= 100 {
+        return path.to_path_buf();
+    }
+    let scaled = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| scale_pcm16_wav(&bytes, volume));
+    let Some(scaled) = scaled else {
+        tracing::debug!(path = %path.display(), "Could not scale this alert; playing it at full volume");
+        return path.to_path_buf();
+    };
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "alert.wav".to_string());
+    // One file per sound, rewritten for each play: alerts play one at a
+    // time on the TTS queue, so a copy is never being read as it is written.
+    let copy = path.with_file_name(format!("volume-adjusted-{name}"));
+    match std::fs::write(&copy, scaled) {
+        Ok(()) => copy,
+        Err(error) => {
+            tracing::debug!(%error, "Could not write the quieter alert; playing it at full volume");
+            path.to_path_buf()
+        }
+    }
+}
+
+/// A copy of a 16-bit PCM wave file with every sample scaled to `percent`
+/// (0-100). `None` for anything else, which the caller plays unchanged.
+/// Celeste's bundled alerts are all 16-bit PCM.
+#[cfg(any(target_os = "windows", test))]
+fn scale_pcm16_wav(bytes: &[u8], percent: i32) -> Option<Vec<u8>> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let percent = percent.clamp(0, 100);
+    let mut scaled = bytes.to_vec();
+    let mut pcm16 = false;
+    let mut offset = 12;
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().ok()?) as usize;
+        let body = offset + 8;
+        let end = body.checked_add(size)?.min(bytes.len());
+        if id == b"fmt " && end - body >= 16 {
+            let format = u16::from_le_bytes([bytes[body], bytes[body + 1]]);
+            let bits = u16::from_le_bytes([bytes[body + 14], bytes[body + 15]]);
+            pcm16 = format == 1 && bits == 16;
+        } else if id == b"data" {
+            if !pcm16 {
+                return None;
+            }
+            for sample in scaled[body..end].chunks_exact_mut(2) {
+                let value = i32::from(i16::from_le_bytes([sample[0], sample[1]]));
+                let value = (value * percent / 100) as i16;
+                sample.copy_from_slice(&value.to_le_bytes());
+            }
+            return Some(scaled);
+        }
+        // Chunks are padded to an even length.
+        offset = body + size + (size & 1);
+    }
+    None
 }
 
 fn find_on_path(executable: &str) -> Option<PathBuf> {
@@ -1134,6 +1208,51 @@ mod tests {
                 line.trim()
             );
         }
+    }
+
+    /// Samples of the `data` chunk of a 16-bit PCM wave file.
+    fn pcm16_samples(bytes: &[u8]) -> Vec<i16> {
+        let mut offset = 12;
+        loop {
+            let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+            if &bytes[offset..offset + 4] == b"data" {
+                return bytes[offset + 8..offset + 8 + size]
+                    .chunks_exact(2)
+                    .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                    .collect();
+            }
+            offset += 8 + size + (size & 1);
+        }
+    }
+
+    /// Windows plays alerts with a player that has no volume control, so
+    /// a quieter copy is what makes the volume slider apply to them.
+    #[test]
+    fn alerts_are_scaled_to_the_volume_and_otherwise_left_alone() {
+        for alert in [ATTENTION_ALERT, NUISANCE_ALERT, MIXED_CHARACTER_ALERT] {
+            let original = pcm16_samples(alert);
+            let half = scale_pcm16_wav(alert, 50).expect("bundled alerts are 16-bit PCM");
+            assert_eq!(half.len(), alert.len(), "only samples change, never the layout");
+            let halved = pcm16_samples(&half);
+            assert_eq!(halved.len(), original.len());
+            for (scaled, sample) in halved.iter().zip(&original) {
+                assert_eq!(i32::from(*scaled), i32::from(*sample) * 50 / 100);
+            }
+            assert_eq!(scale_pcm16_wav(alert, 100).as_deref(), Some(alert));
+            assert!(pcm16_samples(&scale_pcm16_wav(alert, 0).unwrap())
+                .iter()
+                .all(|sample| *sample == 0));
+        }
+    }
+
+    #[test]
+    fn a_wave_file_that_is_not_16_bit_pcm_is_not_touched() {
+        let mut eight_bit = ATTENTION_ALERT.to_vec();
+        // fmt's bits-per-sample: RIFF header (12) + chunk header (8) + 14.
+        assert_eq!(&eight_bit[12..16], b"fmt ");
+        eight_bit[34] = 8;
+        assert!(scale_pcm16_wav(&eight_bit, 50).is_none());
+        assert!(scale_pcm16_wav(b"not a wave file", 50).is_none());
     }
 
     #[cfg(target_os = "windows")]

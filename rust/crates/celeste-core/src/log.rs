@@ -45,7 +45,6 @@ const DEFAULT_LOG_FILTER: &str = concat!(
     "info",
     ",celeste=debug",
     ",celeste_core=debug",
-    ",celeste_dave=debug",
     ",celeste_discord=debug",
     ",celeste_events=debug",
     ",celeste_gif=debug",

@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| Rust | stable, 2021 edition (install via [rustup](https://rustup.rs)) |
+| Rust | 1.95 or newer, 2021 edition (install via [rustup](https://rustup.rs); `rustup update` if older) |
 | C toolchain | a working `cc` and `pkg-config` |
 | OpenSSL | development headers (`openssl` on Arch, `libssl-dev` on Debian/Ubuntu) |
 | Network | required — dependencies come from crates.io |
@@ -38,7 +38,7 @@ the job OOM-killed. Run it per package instead:
 ```sh
 cargo test --release -p celeste-core -p celeste-ui -- --test-threads=2
 cargo test --release -p celeste-discord -p celeste-vrchat -p celeste-events \
-                     -p celeste-gif -p celeste-dave -p celeste -- --test-threads=2
+                     -p celeste-gif -p celeste -- --test-threads=2
 ```
 
 ### Checks worth knowing about
@@ -69,7 +69,6 @@ rust/
     celeste-ui/        egui desktop application
     celeste-events/    VRChat log tailer and event pipeline
     celeste-gif/       GIF encode/decode for animated emoji
-    celeste-dave/      Discord end-to-end voice encryption
     celeste/           the binary
 ```
 
