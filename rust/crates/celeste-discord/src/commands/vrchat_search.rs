@@ -238,8 +238,11 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
 }
 
 fn avatar_line(avatar: &VrcxAvatar) -> String {
-    let name = avatar.name.as_deref().unwrap_or(&avatar.id);
-    let author = avatar.author_name.as_deref().unwrap_or("unknown author");
+    use crate::events::audit_emitter::escape_markdown as md;
+    // Every word here but the ids comes from a third-party provider or a
+    // name someone chose, so all of it is escaped.
+    let name = md(avatar.name.as_deref().unwrap_or(&avatar.id));
+    let author = md(avatar.author_name.as_deref().unwrap_or("unknown author"));
     let author_link = avatar.author_id.as_ref().map_or_else(
         || author.to_string(),
         |id| format!("[{author}](<https://vrchat.com/home/user/{id}>)"),
@@ -250,13 +253,13 @@ fn avatar_line(avatar: &VrcxAvatar) -> String {
         .map(|performance| {
             let mut ratings = Vec::new();
             if let Some(pc) = &performance.pc_rating {
-                ratings.push(format!("PC {pc}"));
+                ratings.push(format!("PC {}", md(pc)));
             }
             if let Some(android) = &performance.android_rating {
-                ratings.push(format!("Quest {android}"));
+                ratings.push(format!("Quest {}", md(android)));
             }
             if let Some(ios) = &performance.ios_rating {
-                ratings.push(format!("iOS {ios}"));
+                ratings.push(format!("iOS {}", md(ios)));
             }
             if ratings.is_empty() {
                 String::new()
@@ -274,15 +277,15 @@ fn avatar_line(avatar: &VrcxAvatar) -> String {
 fn world_line(world: &World) -> String {
     format!(
         "[{}](<https://vrchat.com/home/world/{}>) `{}` — by {}",
-        world.name,
+        crate::events::audit_emitter::escape_markdown(&world.name),
         world.id,
         world.id,
-        world.author_name.as_deref().unwrap_or("unknown")
+        crate::events::audit_emitter::escape_markdown(world.author_name.as_deref().unwrap_or("unknown"))
     )
 }
 
 fn user_line(user: &UserSearchResult) -> String {
-    let name = user.display_name.as_deref().unwrap_or(&user.id);
+    let name = crate::events::audit_emitter::escape_markdown(user.display_name.as_deref().unwrap_or(&user.id));
     format!(
         "[{name}](<https://vrchat.com/home/user/{}>) `{}`",
         user.id, user.id
@@ -296,7 +299,10 @@ fn group_line(group: &Group) -> String {
     };
     format!(
         "[{}](<https://vrchat.com/home/group/{}>){code} `{}` — {} members",
-        group.name, group.id, group.id, group.member_count
+        crate::events::audit_emitter::escape_markdown(&group.name),
+        group.id,
+        group.id,
+        group.member_count
     )
 }
 

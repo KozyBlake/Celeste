@@ -17,7 +17,7 @@ pub fn register() -> CreateCommand {
 
 pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
     let Some(list) = ({ ctx.data.read().await.get::<crate::data::SecretStaffListKey>().cloned() }) else {
-        super::defer(ctx, command).await?;
+        super::defer_private(ctx, command).await?;
         return super::reply_ephemeral(ctx, command, "The secret staff list is not available.").await;
     };
     super::staff_list::run_generic(ctx, command, list, "secret staff").await

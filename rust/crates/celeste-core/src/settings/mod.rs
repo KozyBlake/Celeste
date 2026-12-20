@@ -39,7 +39,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 use crate::secure_store::EncryptedPrefs;
-use enums::{EnforcementAgeState, EnforcementListState, NotifySeverity};
+use enums::{EnforcementAgeState, EnforcementListState};
 use file_valued::{FileValued, SettingCategory, SettingsRegistry};
 use registry::{RegistryStore, RegistryStringValued};
 use store::SettingsStore;
@@ -59,6 +59,9 @@ pub fn resolve_global_password(data_dir: &Path) -> String {
         return pw;
     }
     let key_path = data_dir.join("global-prefs.key");
+    // A key written by an older version may be readable by every account
+    // on the machine.
+    crate::secure_store::restrict_to_owner(&key_path);
     if let Ok(existing) = std::fs::read_to_string(&key_path) {
         let trimmed = existing.trim();
         if !trimmed.is_empty() {
@@ -71,7 +74,7 @@ pub fn resolve_global_password(data_dir: &Path) -> String {
     rand::rngs::OsRng.fill_bytes(&mut secret);
     let encoded = base64::engine::general_purpose::STANDARD.encode(secret);
     let _ = std::fs::create_dir_all(data_dir);
-    if std::fs::write(&key_path, &encoded).is_err() {
+    if crate::secure_store::write_private(&key_path, encoded.as_bytes()).is_err() {
         tracing::error!("Failed to persist local fallback encryption password at {}", key_path.display());
     }
     encoded
@@ -137,6 +140,7 @@ pub struct Settings {
     pub not_verified_link_message: Arc<FileValued<String>>,
     pub auto_invite_group_id: Arc<FileValued<String>>,
     pub auto_close_bot_instance_minutes: Arc<FileValued<i32>>,
+    pub auto_ban_asks_moderator: Arc<FileValued<bool>>,
     pub audit_polling_interval: Arc<FileValued<i32>>,
     pub audit_catchup_max_days: Arc<FileValued<i32>>,
     pub instance_follow_fast_poll_seconds: Arc<FileValued<i32>>,
@@ -220,22 +224,6 @@ pub struct Settings {
     // --- ScarletEventListener.java: Moderation ---
     pub attempt_avatar_image_match: Arc<FileValued<bool>>,
 
-    // --- ScarletMobile.java: Integrations (mobile companion pairing) ---
-    pub mobile_enabled: Arc<FileValued<bool>>,
-    pub mobile_fcm_service_account: Arc<FileValued<String>>,
-    pub mobile_relay_endpoint: Arc<FileValued<String>>,
-
-    // --- ScarletMobile.java: Notifications (mobile push + desktop toast) ---
-    pub mobile_min_severity: Arc<FileValued<NotifySeverity>>,
-    pub mobile_notify_watched_users: Arc<FileValued<bool>>,
-    pub mobile_notify_watched_groups: Arc<FileValued<bool>>,
-    pub mobile_notify_watched_avatars: Arc<FileValued<bool>>,
-    pub mobile_notify_votes_to_kick: Arc<FileValued<bool>>,
-    pub mobile_notify_moderation: Arc<FileValued<bool>>,
-    pub mobile_notify_staff: Arc<FileValued<bool>>,
-    pub mobile_notify_new_players: Arc<FileValued<bool>>,
-    pub mobile_notify_mixed_character_names: Arc<FileValued<bool>>,
-    pub mobile_notify_suspicious_pronouns: Arc<FileValued<bool>>,
     pub notify_desktop_enabled: Arc<FileValued<bool>>,
     pub toast_notify_watched_users: Arc<FileValued<bool>>,
     pub toast_notify_watched_groups: Arc<FileValued<bool>>,
@@ -254,12 +242,50 @@ pub struct Settings {
 
 impl Settings {
     pub fn open(data_dir: &Path) -> Self {
+        // A folder whose key already moved to the keyring is opened the way
+        // Celeste opens it. Taking the key-file route there would make a new
+        // key, and a store opened with the wrong key sets every saved secret
+        // aside.
+        if crate::key_storage::key_is_in_keyring(data_dir) {
+            return Self::open_for_run(data_dir);
+        }
         let settings_path = data_dir.join("settings.json");
-        let settings_file_last_modified = std::fs::metadata(&settings_path).and_then(|m| m.modified()).ok();
         let store = Arc::new(SettingsStore::new(settings_path.clone()));
         let registry_store = Arc::new(RegistryStore::open(data_dir));
         let global_password = resolve_global_password(data_dir);
         let encrypted = Arc::new(EncryptedPrefs::open(data_dir, &global_password));
+        Self::with_encrypted(data_dir, settings_path, store, registry_store, encrypted)
+    }
+
+    /// [`Settings::open`] for Celeste itself: the key to the saved logins
+    /// comes from the system keyring when there is one (see
+    /// [`crate::key_storage`]). Tests and tools use [`Settings::open`],
+    /// which keeps to the key file, so nothing but a real run of Celeste
+    /// ever writes to the keyring. When the key is in a keyring that can't
+    /// be read, the saved logins are left locked and untouched; check
+    /// `encrypted.locked_reason()`.
+    pub fn open_for_run(data_dir: &Path) -> Self {
+        let settings_path = data_dir.join("settings.json");
+        let store = Arc::new(SettingsStore::new(settings_path.clone()));
+        let registry_store = Arc::new(RegistryStore::open(data_dir));
+        let encrypted = Arc::new(match crate::key_storage::resolve(data_dir) {
+            Ok(password) => EncryptedPrefs::open(data_dir, &password),
+            Err(reason) => {
+                tracing::error!("{reason}");
+                EncryptedPrefs::locked(data_dir, reason)
+            }
+        });
+        Self::with_encrypted(data_dir, settings_path, store, registry_store, encrypted)
+    }
+
+    fn with_encrypted(
+        data_dir: &Path,
+        settings_path: std::path::PathBuf,
+        store: Arc<SettingsStore>,
+        registry_store: Arc<RegistryStore>,
+        encrypted: Arc<EncryptedPrefs>,
+    ) -> Self {
+        let settings_file_last_modified = std::fs::metadata(&settings_path).and_then(|m| m.modified()).ok();
         let registry = SettingsRegistry::new(store.clone());
 
         Settings {
@@ -474,6 +500,12 @@ impl Settings {
                 0,
                 0,
                 1440,
+            ),
+            auto_ban_asks_moderator: registry.boolean(
+                "auto_ban_asks_moderator",
+                "Auto-ban: ask a moderator in Discord instead of banning",
+                SettingCategory::Integrations,
+                false,
             ),
             audit_polling_interval: registry.int_range(
                 "audit_polling_interval",
@@ -852,13 +884,13 @@ impl Settings {
             ),
             advisory_flag_brief_visit: registry.boolean(
                 "advisory_flag_brief_visit",
-                "Advisory: flag a Visitor who leaves within seconds",
+                "Advisory: flag a Visitor or Nuisance account that leaves within seconds",
                 SettingCategory::Notifications,
                 true,
             ),
             announce_brief_visit: registry.boolean(
                 "tts_announce_brief_visit",
-                "TTS: announce a Visitor who leaves within seconds",
+                "TTS: announce a Visitor or Nuisance account that leaves within seconds",
                 SettingCategory::Notifications,
                 true,
             ),
@@ -897,87 +929,6 @@ impl Settings {
                 false,
             ),
 
-            // --- ScarletMobile.java: Integrations (mobile companion pairing) ---
-            mobile_enabled: registry.boolean("mobile_enabled", "Mobile companion", SettingCategory::Integrations, false),
-            mobile_fcm_service_account: registry.string_pattern(
-                "mobile_fcm_service_account",
-                "Mobile FCM service account JSON",
-                SettingCategory::Integrations,
-                "",
-                None,
-                false,
-            ),
-            mobile_relay_endpoint: registry.string_pattern(
-                "mobile_relay_endpoint",
-                "Mobile relay endpoint (optional, https)",
-                SettingCategory::Integrations,
-                "https://peachpuff-swan-183728.hostingersite.com/scarlet/mobile/event",
-                Some(r"https://.+"),
-                false,
-            ),
-
-            // --- ScarletMobile.java: Notifications (mobile push + desktop toast) ---
-            mobile_min_severity: registry.enum_setting(
-                "mobile_min_severity",
-                "Mobile minimum severity",
-                SettingCategory::Notifications,
-                NotifySeverity::Watch,
-                &NotifySeverity::ALL,
-            ),
-            mobile_notify_watched_users: registry.boolean(
-                "mobile_notify_watched_users",
-                "Mobile: watched users",
-                SettingCategory::Notifications,
-                true,
-            ),
-            mobile_notify_watched_groups: registry.boolean(
-                "mobile_notify_watched_groups",
-                "Mobile: watched groups",
-                SettingCategory::Notifications,
-                true,
-            ),
-            mobile_notify_watched_avatars: registry.boolean(
-                "mobile_notify_watched_avatars",
-                "Mobile: watched avatars",
-                SettingCategory::Notifications,
-                true,
-            ),
-            mobile_notify_votes_to_kick: registry.boolean(
-                "mobile_notify_votes_to_kick",
-                "Mobile: votes-to-kick",
-                SettingCategory::Notifications,
-                true,
-            ),
-            mobile_notify_moderation: registry.boolean(
-                "mobile_notify_moderation",
-                "Mobile: moderation",
-                SettingCategory::Notifications,
-                true,
-            ),
-            mobile_notify_staff: registry.boolean(
-                "mobile_notify_staff",
-                "Mobile: staff joins/leaves",
-                SettingCategory::Notifications,
-                false,
-            ),
-            mobile_notify_new_players: registry.boolean(
-                "mobile_notify_new_players",
-                "Mobile: new players",
-                SettingCategory::Notifications,
-                false,
-            ),
-            mobile_notify_mixed_character_names: registry.boolean(
-                "mobile_notify_mixed_character_names",
-                "Mobile: mixed-character names",
-                SettingCategory::Notifications,
-                false,
-            ),
-            mobile_notify_suspicious_pronouns: registry.boolean(
-                "mobile_notify_suspicious_pronouns",
-                "Mobile: suspicious pronouns",
-                SettingCategory::Notifications,
-                true,
-            ),
             notify_desktop_enabled: registry.boolean(
                 "notify_desktop_enabled",
                 "Desktop notifications",

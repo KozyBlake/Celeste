@@ -12,13 +12,22 @@
 //! Backed by [`crate::file_backups::write`] for the same crash-safe
 //! temp-file-then-rename save Java gets from `FileBackups.writer`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub struct StaffList {
     file: PathBuf,
     ids: Mutex<HashSet<String>>,
+    /// The display name each listed account was last seen with, kept in a
+    /// file of its own beside the list (`staff_list.names.json`) so the list
+    /// itself keeps the plain format Java reads. Used to spot someone
+    /// joining with a name made to look like a staff member's.
+    names: Mutex<HashMap<String, String>>,
+}
+
+fn names_path(file: &Path) -> PathBuf {
+    file.with_extension("names.json")
 }
 
 impl StaffList {
@@ -37,7 +46,11 @@ impl StaffList {
             },
             Err(_) => HashSet::new(),
         };
-        let list = StaffList { file, ids: Mutex::new(ids) };
+        let names: HashMap<String, String> = std::fs::read_to_string(names_path(&file))
+            .ok()
+            .and_then(|contents| serde_json::from_str(&contents).ok())
+            .unwrap_or_default();
+        let list = StaffList { file, ids: Mutex::new(ids), names: Mutex::new(names) };
         if !list.file.is_file() {
             list.save();
         }
@@ -80,6 +93,43 @@ impl StaffList {
         added
     }
 
+    /// Remembers the name a listed account was seen with. Accounts not on
+    /// the list are ignored, and nothing is written unless the name changed.
+    pub fn record_name(&self, user_id: &str, display_name: &str) {
+        if display_name.is_empty() || !self.is_id(user_id) {
+            return;
+        }
+        let snapshot = {
+            let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+            if names.get(user_id).map(String::as_str) == Some(display_name) {
+                return;
+            }
+            names.insert(user_id.to_string(), display_name.to_string());
+            names.clone()
+        };
+        let path = names_path(&self.file);
+        match serde_json::to_string_pretty(&snapshot) {
+            Ok(json) => {
+                if let Err(err) = crate::file_backups::write(&path, &json) {
+                    tracing::error!("Could not save staff names {}: {}", path.display(), err);
+                }
+            }
+            Err(err) => tracing::error!("Could not serialize staff names: {}", err),
+        }
+    }
+
+    /// The last-seen name of each account still on the list.
+    pub fn known_names(&self) -> Vec<(String, String)> {
+        let ids = self.ids.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(id, _)| ids.contains(*id))
+            .map(|(id, name)| (id.clone(), name.clone()))
+            .collect()
+    }
+
     /// Returns `false` (and does not save) if `user_id` was not present.
     pub fn remove_id(&self, user_id: &str) -> bool {
         let removed = self.ids.lock().unwrap_or_else(|e| e.into_inner()).remove(user_id);
@@ -93,6 +143,23 @@ impl StaffList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_staff_names_beside_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = StaffList::open(dir.path(), "staff_list.json");
+        list.add_id("usr_staff");
+        list.record_name("usr_staff", "Church");
+        list.record_name("usr_someone", "Stranger");
+        assert_eq!(list.known_names(), vec![("usr_staff".to_string(), "Church".to_string())]);
+        // The list file keeps Java's plain format.
+        let raw = std::fs::read_to_string(dir.path().join("staff_list.json")).unwrap();
+        assert!(serde_json::from_str::<Vec<String>>(&raw).is_ok());
+        let reopened = StaffList::open(dir.path(), "staff_list.json");
+        assert_eq!(reopened.known_names().len(), 1);
+        reopened.remove_id("usr_staff");
+        assert!(reopened.known_names().is_empty());
+    }
 
     #[test]
     fn starts_empty_and_creates_the_file_when_missing() {

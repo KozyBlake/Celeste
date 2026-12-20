@@ -103,57 +103,6 @@ impl FromStringValue for EnforcementListState {
     }
 }
 
-/// Port of `ScarletMobile.Severity` (the minimum severity that triggers a
-/// mobile push notification).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum NotifySeverity {
-    #[serde(rename = "INFO")]
-    Info,
-    #[serde(rename = "WATCH")]
-    Watch,
-    #[serde(rename = "WARNING")]
-    Warning,
-    #[serde(rename = "CRITICAL")]
-    Critical,
-}
-
-impl NotifySeverity {
-    pub const ALL: [NotifySeverity; 4] =
-        [NotifySeverity::Info, NotifySeverity::Watch, NotifySeverity::Warning, NotifySeverity::Critical];
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            NotifySeverity::Info => "Info",
-            NotifySeverity::Watch => "Watch",
-            NotifySeverity::Warning => "Warning",
-            NotifySeverity::Critical => "Critical",
-        }
-    }
-}
-
-impl ToStringValue for NotifySeverity {
-    fn to_string_value(&self) -> String {
-        match self {
-            NotifySeverity::Info => "INFO",
-            NotifySeverity::Watch => "WATCH",
-            NotifySeverity::Warning => "WARNING",
-            NotifySeverity::Critical => "CRITICAL",
-        }
-        .to_string()
-    }
-}
-impl FromStringValue for NotifySeverity {
-    fn from_string_value(s: &str) -> Option<Self> {
-        match s {
-            "INFO" => Some(NotifySeverity::Info),
-            "WATCH" => Some(NotifySeverity::Watch),
-            "WARNING" => Some(NotifySeverity::Warning),
-            "CRITICAL" => Some(NotifySeverity::Critical),
-            _ => None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,16 +125,6 @@ mod tests {
             let s = state.to_string_value();
             assert_eq!(EnforcementListState::from_string_value(&s), Some(state));
             let json = serde_json::to_string(&state).unwrap();
-            assert_eq!(json, format!("\"{s}\""));
-        }
-    }
-
-    #[test]
-    fn notify_severity_round_trips_through_java_name_strings() {
-        for severity in NotifySeverity::ALL {
-            let s = severity.to_string_value();
-            assert_eq!(NotifySeverity::from_string_value(&s), Some(severity));
-            let json = serde_json::to_string(&severity).unwrap();
             assert_eq!(json, format!("\"{s}\""));
         }
     }

@@ -37,6 +37,34 @@ pub fn register() -> CreateCommand {
         )
 }
 
+/// Settings that can only be changed on the computer running Celeste.
+///
+/// Anyone with Manage Server can change Celeste's settings from Discord.
+/// These ones would let a Discord account reach past Discord: an address
+/// Celeste sends data to (the translation server gets your watched-user
+/// notes; an avatar search provider gets every avatar name Celeste sees),
+/// a stored API key (shown when edited), or the switch that keeps a fake
+/// join from causing a ban.
+const LOCAL_ONLY: &[&str] = &[
+    "advisory_translate_endpoint",
+    "advisory_translate_api_key",
+    "custom_avatar_search_providers",
+    "custom_avatar_search_providers_enabled",
+    "auto_ban_asks_moderator",
+];
+
+/// Whether `id` may not be changed from Discord.
+pub(crate) fn local_only(id: &str) -> bool {
+    LOCAL_ONLY.contains(&id)
+}
+
+/// The refusal for a local-only setting.
+pub(crate) fn local_only_refusal(name: &str) -> String {
+    format!(
+        "{name} can only be changed in Celeste itself, on the computer running it: it decides where Celeste sends data, holds a key, or keeps a fake join from causing a ban."
+    )
+}
+
 pub async fn autocomplete(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
     let focused = command
         .data
@@ -50,6 +78,7 @@ pub async fn autocomplete(ctx: &Context, command: &CommandInteraction) -> sereni
         candidates.sort_by(|left, right| left.name().cmp(right.name()));
         for setting in candidates
             .into_iter()
+            .filter(|setting| !local_only(setting.id()))
             .filter(|setting| {
                 focused.is_empty()
                     || setting.id().to_lowercase().contains(&focused)
@@ -136,6 +165,18 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
             )
             .await;
     };
+    if local_only(setting.id()) {
+        return command
+            .create_response(
+                &ctx.http,
+                CreateInteractionResponse::Message(
+                    CreateInteractionResponseMessage::new()
+                        .content(local_only_refusal(setting.name()))
+                        .ephemeral(true),
+                ),
+            )
+            .await;
+    }
     if matches!(
         setting.kind(),
         SettingKind::Basic | SettingKind::Void { .. }
@@ -324,6 +365,9 @@ pub async fn component(
         )
         .await;
     };
+    if local_only(setting.id()) {
+        return component_reply(ctx, interaction, local_only_refusal(setting.name())).await;
+    }
     let Some(values) = choice_values(setting.as_ref()) else {
         return component_reply(ctx, interaction, "That setting does not use a choice menu.").await;
     };
@@ -455,6 +499,15 @@ fn editor_fields(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_local_only_setting_is_a_real_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = celeste_core::settings::Settings::open(dir.path());
+        for id in super::LOCAL_ONLY {
+            assert!(settings.registry.get(id).is_some(), "{id} is not a registered setting");
+        }
+    }
+
     use super::*;
 
     #[test]

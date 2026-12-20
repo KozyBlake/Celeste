@@ -121,8 +121,24 @@ pub async fn autocomplete(ctx: &Context, command: &CommandInteraction) -> sereni
         .await
 }
 
+/// A webhook URL ends in its token, and anyone holding the token can post
+/// as that webhook, so a listing shows only the webhook's numeric id. That
+/// is enough to find it under Server Settings -> Integrations -> Webhooks.
+fn redacted_webhook(url: &str) -> String {
+    let mut parts = url.trim_end_matches('/').rsplit('/');
+    let _token = parts.next();
+    match parts.next() {
+        Some(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("webhook `{id}` (token hidden)")
+        }
+        _ => "webhook (address hidden)".to_string(),
+    }
+}
+
 pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
-    super::defer(ctx, command).await?;
+    // Private throughout: `add` takes a webhook URL as input, and every
+    // reply concerns the server's webhook configuration.
+    super::defer_private(ctx, command).await?;
     let options = command.data.options();
     let Some(subcommand) = options.first() else {
         return super::reply_ephemeral(ctx, command, "A subcommand is required.").await;
@@ -151,9 +167,9 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
             }
             let lines = entries
                 .into_iter()
-                .map(|(id, url)| format!("- **{id}** — `{url}`"))
+                .map(|(id, url)| format!("- **{id}** — {}", redacted_webhook(&url)))
                 .collect::<Vec<_>>();
-            super::send_pages(
+            super::send_pages_private(
                 ctx,
                 command,
                 super::paginate_entries(
@@ -339,5 +355,20 @@ mod tests {
             .find(|option| option["name"] == "remove")
             .unwrap();
         assert_eq!(remove["options"][0]["autocomplete"], true);
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::redacted_webhook;
+
+    #[test]
+    fn a_listed_webhook_never_shows_its_token() {
+        let url = "https://discord.com/api/webhooks/123456789012345678/AbCdEf-secret_token";
+        let shown = redacted_webhook(url);
+        assert_eq!(shown, "webhook `123456789012345678` (token hidden)");
+        assert!(!shown.contains("secret"));
+        assert_eq!(redacted_webhook("not a webhook"), "webhook (address hidden)");
+        assert!(!redacted_webhook("https://example.com/hook/secret").contains("secret"));
     }
 }

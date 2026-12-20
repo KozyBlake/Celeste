@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.43.0"
+version = "0.43.1"
 edition = "2021"
 # eframe/egui 0.38 need it; an older toolchain gets this message instead of
 # a wall of compile errors from inside egui.

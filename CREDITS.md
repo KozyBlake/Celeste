@@ -48,6 +48,10 @@ you tested and would like to be named here, say so.
   snapshots that showed the growth was graphics upload memory. That work
   led to the egui 0.38 update, and to the graphics and performance
   sections in Diagnostics.
+- [The Witch Of Envy](https://github.com/thewitchofenvysatella)
+  suggested that the mixed-letter name alert say which alphabet a name
+  mixes in, which led to the alert reading out the name and its
+  alphabet instead of a fixed warning.
 
 ## Artwork
 

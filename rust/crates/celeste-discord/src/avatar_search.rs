@@ -1,11 +1,11 @@
 //! Multi-provider VRCX-compatible avatar search.
 //!
 //! This is the Rust counterpart of Java's `AvatarSearch`: providers are
-//! queried with the VRCX `?n=&search=` contract, successful results are cached
-//! for the life of the process, and failing providers are temporarily backed
-//! off so one dead service cannot make every Discord command slow.
+//! queried with the VRCX `?n=&search=` contract, recent successful results
+//! are cached, and failing providers are temporarily backed off so one dead
+//! service cannot make every Discord command slow.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,14 @@ use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 
 pub const SEARCH_N: u32 = 5_000;
+/// How many searches' results are kept. Each can hold thousands of
+/// avatars, and every distinct avatar name seen in a lobby is a new search,
+/// so an unbounded cache grew for as long as Celeste stayed open.
+const CACHE_ENTRIES: usize = 64;
+/// The most a provider's reply may be. Five thousand results come to a few
+/// megabytes; a reply far past that is broken or hostile, and reading it
+/// whole into memory is what it would be counting on.
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 pub const BUILTIN_PROVIDERS: [&str; 5] = [
     "https://api.avtrdb.com/v2/avatar/search/vrcx",
     "https://vrcavatarsearch.nekosunevr.co.uk/vrcx_search",
@@ -89,10 +97,42 @@ struct FailureState {
     blocked_until: Instant,
 }
 
+type CacheKey = (String, u32, String);
+
 #[derive(Default)]
 struct SearchState {
-    cache: HashMap<(String, u32, String), Arc<Vec<VrcxAvatar>>>,
+    cache: HashMap<CacheKey, Arc<Vec<VrcxAvatar>>>,
+    /// Cache keys oldest first, for dropping the oldest when full.
+    cache_order: VecDeque<CacheKey>,
     failures: HashMap<String, FailureState>,
+}
+
+impl SearchState {
+    fn remember(&mut self, key: CacheKey, results: Arc<Vec<VrcxAvatar>>) {
+        if self.cache.insert(key.clone(), results).is_none() {
+            self.cache_order.push_back(key);
+        }
+        while self.cache_order.len() > CACHE_ENTRIES {
+            if let Some(oldest) = self.cache_order.pop_front() {
+                self.cache.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// The back-off after another failure. The streak carries on from the last
+/// one: a provider that fails again on its first try after a back-off is
+/// still failing, so it waits longer each time, up to two hours.
+fn next_failure(previous: Option<&FailureState>, base: Duration, now: Instant) -> FailureState {
+    let streak = previous.map_or(0, |failure| failure.streak).saturating_add(1);
+    let shift = streak.saturating_sub(1).min(6);
+    let backoff = base
+        .saturating_mul(1u32 << shift)
+        .min(Duration::from_secs(2 * 60 * 60));
+    FailureState {
+        streak,
+        blocked_until: now + backoff,
+    }
 }
 
 pub struct AvatarSearch {
@@ -126,6 +166,7 @@ impl AvatarSearch {
     pub async fn clear_provider_state(&self) {
         let mut state = self.state.lock().await;
         state.cache.clear();
+        state.cache_order.clear();
         state.failures.clear();
     }
 
@@ -163,12 +204,22 @@ impl AvatarSearch {
         n: u32,
         search: &str,
     ) -> Option<Arc<Vec<VrcxAvatar>>> {
-        if !provider.starts_with("http://") && !provider.starts_with("https://") {
+        if !celeste_core::misc_utils::is_encrypted_or_local_url(provider) {
+            // Said once per provider, not on every lookup.
+            static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+            if !warned.iter().any(|seen| seen == provider) {
+                warned.push(provider.to_string());
+                tracing::warn!(
+                    provider,
+                    "Skipping this avatar search provider: it is not an https:// address, and a plain http answer can be altered on the way"
+                );
+            }
             return Some(Arc::new(Vec::new()));
         }
         let key = (provider.to_string(), n, search.to_string());
         {
-            let mut state = self.state.lock().await;
+            let state = self.state.lock().await;
             if let Some(cached) = state.cache.get(&key) {
                 return Some(Arc::clone(cached));
             }
@@ -177,7 +228,9 @@ impl AvatarSearch {
                     return None;
                 }
             }
-            state.failures.remove(provider);
+            // The failure record stays until a search succeeds. Removing it
+            // here, before the retry, reset the streak every time, so a dead
+            // provider never waited longer than its first back-off.
         }
 
         let result = self.fetch(provider, n, search).await;
@@ -188,27 +241,15 @@ impl AvatarSearch {
                     tracing::info!(provider, "Avatar search provider recovered");
                 }
                 let results = Arc::new(results);
-                state.cache.insert(key, Arc::clone(&results));
+                state.remember(key, Arc::clone(&results));
                 Some(results)
             }
             Err(error) => {
-                let base = error.base_backoff();
-                let previous = state
-                    .failures
-                    .get(provider)
-                    .map_or(0, |failure| failure.streak);
-                let streak = previous.saturating_add(1);
-                let shift = streak.saturating_sub(1).min(6);
-                let backoff = base
-                    .saturating_mul(1u32 << shift)
-                    .min(Duration::from_secs(2 * 60 * 60));
-                state.failures.insert(
-                    provider.to_string(),
-                    FailureState {
-                        streak,
-                        blocked_until: Instant::now() + backoff,
-                    },
-                );
+                let now = Instant::now();
+                let failure = next_failure(state.failures.get(provider), error.base_backoff(), now);
+                let streak = failure.streak;
+                let backoff = failure.blocked_until.saturating_duration_since(now);
+                state.failures.insert(provider.to_string(), failure);
                 if streak == 1 || streak == 3 {
                     tracing::warn!(provider, streak, backoff_seconds = backoff.as_secs(), error = %error, "Avatar search provider unavailable");
                 } else {
@@ -236,10 +277,23 @@ impl AvatarSearch {
         if !status.is_success() {
             return Err(SearchError::Http(status.as_u16()));
         }
-        let json = response
-            .json::<Value>()
-            .await
-            .map_err(SearchError::Malformed)?;
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(SearchError::Shape("reply too large"));
+        }
+        // Read in pieces with a ceiling, since a declared length can be
+        // missing or false.
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(SearchError::Network)? {
+            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(SearchError::Shape("reply too large"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let json = serde_json::from_slice::<Value>(&body).map_err(SearchError::Malformed)?;
         parse_vrcx_results(&json).map_err(SearchError::Shape)
     }
 }
@@ -263,7 +317,7 @@ enum SearchError {
     #[error("HTTP {0}")]
     Http(u16),
     #[error("malformed JSON: {0}")]
-    Malformed(reqwest::Error),
+    Malformed(serde_json::Error),
     #[error("{0}")]
     Shape(&'static str),
 }
@@ -297,12 +351,19 @@ pub fn parse_vrcx_results(json: &Value) -> Result<Vec<VrcxAvatar>, &'static str>
         .collect())
 }
 
+/// Whether a provider's id is shaped like a VRChat id. Providers are third
+/// parties, and their ids go into links and API requests; anything else
+/// could close a link early and open one of its own.
+fn plain_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 fn parse_avatar(entry: &Map<String, Value>) -> Option<VrcxAvatar> {
-    let id = find_string(entry, &["id", "avatarid", "vrcid"])?;
+    let id = find_string(entry, &["id", "avatarid", "vrcid"]).filter(|id| plain_id(id))?;
     let nested_author = find_value(entry, &["author", "user"]).and_then(Value::as_object);
-    let author_id = find_string(entry, &["userid", "authorid"]).or_else(|| {
-        nested_author.and_then(|a| find_string(a, &["id", "vrcid", "userid", "authorid"]))
-    });
+    let author_id = find_string(entry, &["userid", "authorid"])
+        .or_else(|| nested_author.and_then(|a| find_string(a, &["id", "vrcid", "userid", "authorid"])))
+        .filter(|id| plain_id(id));
     let author_name = find_string(
         entry,
         &[
@@ -511,6 +572,65 @@ impl celeste_events::AvatarSearch for ListenerAvatarSearch {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_provider_that_keeps_failing_waits_longer_each_time() {
+        let now = Instant::now();
+        let base = Duration::from_secs(45);
+        let first = next_failure(None, base, now);
+        assert_eq!(first.streak, 1);
+        assert_eq!(first.blocked_until - now, base);
+        let second = next_failure(Some(&first), base, now);
+        assert_eq!(second.streak, 2);
+        assert_eq!(second.blocked_until - now, base * 2);
+        let mut failure = second;
+        for _ in 0..20 {
+            failure = next_failure(Some(&failure), base, now);
+        }
+        // Doubling stops at 64 times the base, and nothing waits past two hours.
+        assert_eq!(failure.blocked_until - now, base * 64);
+        let long = next_failure(Some(&failure), Duration::from_secs(30 * 60), now);
+        assert_eq!(long.blocked_until - now, Duration::from_secs(2 * 60 * 60));
+    }
+
+    #[tokio::test]
+    async fn a_failure_record_survives_the_retry_after_its_back_off() {
+        let search = AvatarSearch::default();
+        // Expired back-off; the provider address goes nowhere, so the
+        // retry fails at once.
+        search.state.lock().await.failures.insert(
+            "http://127.0.0.1:9".into(),
+            FailureState { streak: 3, blocked_until: Instant::now() },
+        );
+        assert!(search.search_cached("http://127.0.0.1:9", 1, "x").await.is_none());
+        let streak = search.state.lock().await.failures["http://127.0.0.1:9"].streak;
+        assert_eq!(streak, 4, "the retry must extend the streak, not restart it");
+    }
+
+    #[test]
+    fn the_result_cache_keeps_only_recent_searches() {
+        let mut state = SearchState::default();
+        for i in 0..(CACHE_ENTRIES + 10) {
+            state.remember(("p".into(), 1, format!("name {i}")), Arc::new(Vec::new()));
+        }
+        assert_eq!(state.cache.len(), CACHE_ENTRIES);
+        assert_eq!(state.cache_order.len(), CACHE_ENTRIES);
+        assert!(!state.cache.contains_key(&("p".into(), 1, "name 0".into())));
+        assert!(state.cache.contains_key(&("p".into(), 1, format!("name {}", CACHE_ENTRIES + 9))));
+    }
+
+    #[test]
+    fn a_provider_cannot_smuggle_a_link_in_an_id() {
+        let results = parse_vrcx_results(&json!([
+            {"id": "avtr_good", "name": "Fine", "authorId": "usr_ok"},
+            {"id": "avtr_x>) [click](https://evil", "name": "Bad"},
+            {"id": "avtr_also_good", "name": "Author dropped", "authorId": "usr_x/../.."}
+        ]))
+        .unwrap();
+        let ids: Vec<&str> = results.iter().map(|avatar| avatar.id.as_str()).collect();
+        assert_eq!(ids, vec!["avtr_good", "avtr_also_good"]);
+        assert_eq!(results[1].author_id, None);
+    }
 
     #[test]
     fn parses_bare_and_wrapped_provider_shapes() {

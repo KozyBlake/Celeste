@@ -119,6 +119,24 @@ pub(crate) async fn defer(ctx: &Context, command: &CommandInteraction) -> sereni
         .await
 }
 
+/// [`defer`], but private: the "thinking..." placeholder and every
+/// follow-up are visible only to whoever ran the command.
+///
+/// Discord turns the first follow-up after a defer into an edit of the
+/// deferred response, which keeps the defer's visibility. A follow-up
+/// marked ephemeral after a *public* defer can therefore land in the
+/// channel for everyone. Commands whose output is sensitive -- a secret,
+/// or a moderation confirmation naming its target and reason -- must
+/// defer with this instead.
+pub(crate) async fn defer_private(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
+    command
+        .create_response(
+            &ctx.http,
+            CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new().ephemeral(true)),
+        )
+        .await
+}
+
 /// Sends each already-[`paginate_on_lines`]-split page as its own
 /// follow-up message, in order. Must be called after [`defer`].
 pub(crate) async fn send_pages(
@@ -137,8 +155,43 @@ pub(crate) async fn send_pages(
     Ok(())
 }
 
+/// [`send_pages`] for a command that deferred with [`defer_private`]:
+/// every page, not only the first, is marked ephemeral.
+pub(crate) async fn send_pages_private(
+    ctx: &Context,
+    command: &CommandInteraction,
+    pages: Vec<String>,
+) -> serenity::Result<()> {
+    for page in pages {
+        command
+            .create_followup(
+                &ctx.http,
+                CreateInteractionResponseFollowup::new().content(page).ephemeral(true),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 /// A short, ephemeral (only-you-can-see-it) error/status reply. Must be
 /// called after [`defer`].
+/// The largest attachment Celeste will read for an import. Watched lists
+/// are a few megabytes at most; boosted servers allow attachments far
+/// bigger, and an import reads the whole file into memory.
+pub(crate) const MAX_IMPORT_BYTES: u32 = 16 * 1024 * 1024;
+
+/// Why an attachment is too big to import, if it is.
+pub(crate) fn import_too_big(attachment: &serenity::model::channel::Attachment) -> Option<String> {
+    (attachment.size > MAX_IMPORT_BYTES).then(|| {
+        format!(
+            "`{}` is {} MB; imports are limited to {} MB.",
+            attachment.filename,
+            attachment.size / (1024 * 1024),
+            MAX_IMPORT_BYTES / (1024 * 1024)
+        )
+    })
+}
+
 pub(crate) async fn reply_ephemeral(
     ctx: &Context,
     command: &CommandInteraction,

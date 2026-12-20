@@ -631,6 +631,7 @@ async fn role_change(
             .await;
         }
     };
+    let display_name_md = crate::events::audit_emitter::escape_markdown(&display_name);
     let role_name = role_names(&context.client, &context.group_id)
         .await
         .remove(role_id)
@@ -652,7 +653,7 @@ async fn role_change(
                 ctx,
                 command,
                 &format!(
-                    "VRChat user [{display_name}]({user_link}) already has the role [{role_name}]({role_link})"
+                    "VRChat user [{display_name_md}]({user_link}) already has the role [{role_name}]({role_link})"
                 ),
             )
             .await;
@@ -662,7 +663,7 @@ async fn role_change(
                 ctx,
                 command,
                 &format!(
-                    "VRChat user [{display_name}]({user_link}) already lacks the role [{role_name}]({role_link})"
+                    "VRChat user [{display_name_md}]({user_link}) already lacks the role [{role_name}]({role_link})"
                 ),
             )
             .await;
@@ -690,7 +691,7 @@ async fn role_change(
                     &ctx.http,
                     CreateInteractionResponseFollowup::new()
                         .content(format!(
-                            "{verb} the role [{role_name}]({role_link}) {prep} [{display_name}]({user_link})"
+                            "{verb} the role [{role_name}]({role_link}) {prep} [{display_name_md}]({user_link})"
                         ))
                         .ephemeral(true),
                 )
@@ -1265,6 +1266,7 @@ async fn transfer_check(
             .await;
         }
     };
+    let display_name_md = crate::events::audit_emitter::escape_markdown(&display_name);
 
     let transferable = match context
         .client
@@ -1291,7 +1293,7 @@ async fn transfer_check(
     };
 
     let message = format!(
-        "### Group Transfer Check: {display_name}\n\
+        "### Group Transfer Check: {display_name_md}\n\
         Group not monetized: {}\n\
         Target has VRC+: {}\n\
         Target has verified email: {}\n\
@@ -1355,6 +1357,7 @@ async fn transfer_start(
             .await;
         }
     };
+    let display_name_md = crate::events::audit_emitter::escape_markdown(&display_name);
 
     match context
         .client
@@ -1365,7 +1368,7 @@ async fn transfer_start(
             super::reply_ephemeral(
                 ctx,
                 command,
-                &format!("Submitted the group transfer request for {display_name}."),
+                &format!("Submitted the group transfer request for {display_name_md}."),
             )
             .await
         }

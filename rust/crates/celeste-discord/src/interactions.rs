@@ -413,6 +413,10 @@ async fn handle_import_watched_groups(
     };
     let mut results = Vec::new();
     for attachment in &message.attachments {
+        if let Some(refusal) = crate::commands::import_too_big(attachment) {
+            results.push(refusal);
+            continue;
+        }
         match attachment.download().await {
             Ok(bytes) => results.push(crate::commands::watched_group::import_attachment(
                 &watched,
@@ -1557,7 +1561,11 @@ async fn perform_timed_ban(
             return (message, true);
         }
     }
-    if let Err(error) = pending.set_timed_ban(target_id, crate::pending_moderation::TimedBan { expires_at, actor_user_id: actor_id }) {
+    if let Err(error) = pending.set_timed_ban(target_id, crate::pending_moderation::TimedBan {
+        expires_at,
+        actor_user_id: actor_id,
+        set_at: Some(chrono::Utc::now().timestamp_millis()),
+    }) {
         return (format!("The ban succeeded, but the automatic-unban timer could not be saved: {error}"), true);
     }
     let human = format_duration(duration);
@@ -1709,6 +1717,9 @@ async fn handle_setting_modal(
         )
         .await;
     };
+    if crate::commands::settings::local_only(setting.id()) {
+        return ephemeral_modal(ctx, interaction, crate::commands::settings::local_only_refusal(setting.name())).await;
+    }
     // Java passes the modal's newline-delimited string array directly to
     // `value.split("\\R")`; `FileValued<Vec<String>>` owns that parsing.
     let value = modal_text(interaction, "value");

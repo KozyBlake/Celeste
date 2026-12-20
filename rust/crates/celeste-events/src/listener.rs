@@ -147,6 +147,10 @@ pub struct CelesteEventListener {
     has_tailer_caught_up: bool,
     is_in_group_instance: bool,
     is_same_as_previous_instance: bool,
+    /// Set once this instance's log has reported more people present than
+    /// VRChat lets into one instance, which only fake lines can do. Cleared
+    /// on the next instance.
+    log_untrusted: bool,
 
     /// One-shot, so a full instance doesn't repeat the warning per player.
     warned_no_vrchat_session: bool,
@@ -269,6 +273,33 @@ struct GroupChecks {
 /// Group permissions that mean "this account has moderation authority
 /// here", and so must never be auto-banned by it. Deliberately narrow: an
 /// invite or announcement permission is not moderation authority.
+/// Whether VRChat agrees `location` is an instance of `group_id`. Only a
+/// definite "no" counts: VRChat reporting no such instance, or one that a
+/// different owner holds. When VRChat can't be asked (a network error, a
+/// rate limit), the log is trusted as before, so a VRChat outage doesn't
+/// switch your group's monitoring off.
+async fn group_instance_confirmed(client: &VrChatClient, location: &str, group_id: &str) -> bool {
+    let Some((world_id, instance_id)) = location.split_once(':') else { return false };
+    match client.get_instance(world_id, instance_id).await {
+        Ok(instance) => instance.owner_id.as_deref().is_none_or(|owner| owner == group_id),
+        Err(celeste_vrchat::client::VrChatError::Api { status, .. }) if status.as_u16() == 404 => false,
+        Err(error) => {
+            tracing::debug!(%error, location, "Could not confirm the group instance with VRChat; trusting the log");
+            true
+        }
+    }
+}
+
+/// Where auto-ban requests go when Celeste is set to ask a moderator.
+const AUTO_BAN_REQUEST_EVENT: &str = "groupex.instance.enforce";
+
+/// More people present at once than any VRChat instance holds. VRChat's
+/// hard cap is 80; the margin is for leaves that arrive a moment late.
+/// A log reporting more than this is being written to by something other
+/// than VRChat, almost certainly the world's own scripts, which can write
+/// lines that look exactly like VRChat's join lines.
+const MAX_PLAUSIBLE_PRESENT: usize = 100;
+
 const MODERATOR_PERMISSIONS: &[&str] = &[
     PERMISSION_GROUP_BANS_MANAGE,
     PERMISSION_GROUP_INSTANCE_MODERATE,
@@ -340,6 +371,7 @@ impl CelesteEventListener {
             user_id_to_joined: HashMap::new(),
             left_user_ids: HashSet::new(),
             prev_instance_user_ids: HashSet::new(),
+            log_untrusted: false,
             deferred_checks: Vec::new(),
             roster: InstanceRoster::new(),
             is_tailer_live: false,
@@ -579,6 +611,24 @@ impl CelesteEventListener {
             Some(group_id) => location.contains(&format!("~group({group_id})")),
             None => false,
         };
+        // The line saying so may be fake: a world's scripts can write lines
+        // that look exactly like VRChat's, and one naming your group would
+        // otherwise post that world's joins and leaves to your Discord as
+        // if they happened in your instance. VRChat's servers know whether
+        // the instance is really your group's. Only a live join is checked;
+        // catch-up replays history that has already happened.
+        if !preamble && self.is_in_group_instance {
+            if let (Some(group_id), Some(client)) = (self.group_id(), self.vrchat().await) {
+                if !group_instance_confirmed(&client, &location, &group_id).await {
+                    self.is_in_group_instance = false;
+                    let message = format!(
+                        "The VRChat log says you joined your group's instance {location}, but VRChat says no such instance of your group exists. The world may be writing fake lines; nothing from this instance will be posted to Discord or kept as your group's."
+                    );
+                    tracing::error!("{message}");
+                    self.deps.ui.append_cli_output(&message);
+                }
+            }
+        }
         self.is_same_as_previous_instance = self.client_location_prev.as_deref() == Some(location.as_str());
 
         // Always clear the table when joining any world — this covers both
@@ -595,6 +645,7 @@ impl CelesteEventListener {
         self.user_ids_join_order.clear();
         self.left_user_ids.clear();
         self.auto_ban_attempted.clear();
+        self.log_untrusted = false;
         self.rejoins.reset();
         self.join_facts.clear();
 
@@ -615,7 +666,19 @@ impl CelesteEventListener {
         self.prev_instance_user_ids = self.roster.present_user_ids().into_iter().collect();
         self.client_location_prev = self.client_location.take();
         self.is_in_group_instance = false;
-        self.roster.clear_pending();
+        // Everyone is gone once we have left, whether or not VRChat logged a
+        // leave for each of them; it often doesn't after a disconnect,
+        // crash or kick. Only queued updates used to be dropped, so those
+        // players stayed "present" into the next instance: counted there,
+        // treated as already in the room, and never released from memory.
+        // `prev_instance_user_ids` above keeps who they were.
+        self.roster.reset();
+        // Names are kept only for the people just left, so a name-to-account
+        // lookup still works for them but the table stops growing with
+        // every lobby visited this session.
+        let previous = &self.prev_instance_user_ids;
+        self.display_name_to_user_id
+            .retain(|_, user_id| previous.contains(user_id));
         self.deferred_checks.clear();
         self.auto_ban_attempted.clear();
         // The avatar state belongs to people who are no longer around. The
@@ -656,6 +719,22 @@ impl CelesteEventListener {
         // once already this session.
         let rejoined_instance = self.left_user_ids.contains(&user_id);
         self.display_name_to_user_id.insert(display_name.clone(), user_id.clone());
+
+        let present_after = self.roster.present_count() + usize::from(!self.roster.is_present(&user_id));
+        if present_after > MAX_PLAUSIBLE_PRESENT && !self.log_untrusted {
+            self.log_untrusted = true;
+            let message = format!(
+                "The VRChat log now shows {present_after} people in this instance, more than VRChat allows in one. Something other than VRChat is writing join lines, most likely the world's own scripts. Automatic bans are held back until you change instance; treat this instance's joins and leaves with suspicion."
+            );
+            tracing::error!("{message}");
+            self.deps.ui.append_cli_output(&message);
+            if !preamble {
+                self.deps.tts.speak_after_nuisance_alert(
+                    &marker("fake-log-lines"),
+                    "This world may be writing fake join lines. Automatic bans are paused for this instance.",
+                );
+            }
+        }
 
         if preamble {
             // Catch-up: add the row now (in log order, via the roster) and
@@ -1090,6 +1169,10 @@ impl CelesteEventListener {
 
         if discord_wanted {
             let location = self.client_location.clone().unwrap_or_default();
+            // Discord shows only as many matches as fit in one field, so the
+            // watched ones go first and are never the ones left out.
+            let mut potential_ids = potential_ids;
+            potential_ids.sort_by_key(|id| self.deps.watched_avatars.get_watched_entity(id).is_none());
             self.deps
                 .emitter
                 .emit_user_avatar(timestamp, &location, user_id, display_name, avatar_display_name, &potential_ids)
@@ -1216,16 +1299,50 @@ impl CelesteEventListener {
         // When set, the combined callout is preceded by the bundled
         // nuisance alarm tone.
         let mut nuisance_chime = false;
+        // When set, it is preceded by the mixed-letter alert tone instead,
+        // unless the nuisance tone is also due: only one plays, and the
+        // nuisance one is the more urgent.
+        let mut mixed_chime = false;
 
         if self.client_user_id.as_deref() != Some(user_id)
             && celeste_core::names::has_mixed_letter_scripts(display_name)
         {
             let wanted = self.deps.settings.advisory_show_mixed_character_names.get();
             if wanted {
-                add_advisory(&mut advisories, Some("Mixed-character name"));
+                add_advisory(&mut advisories, Some(&celeste_core::names::mixed_letter_advisory(display_name)));
             }
+            // Part of the one combined call-out rather than a call-out of
+            // its own, so the name is said once with everything else known
+            // about this account: "harm342 joined the lobby. Greek letters
+            // in name. Watched group: Raiders."
             if !preamble && wanted && self.deps.settings.announce_mixed_character_names.get() {
-                self.deps.tts.speak_mixed_character_name_alert(&marker("mix"));
+                tts_parts.push(celeste_core::names::mixed_letter_clause(display_name));
+                mixed_chime = true;
+            }
+        }
+
+        self.deps.staff_list.record_name(user_id, display_name);
+        if self.client_user_id.as_deref() != Some(user_id)
+            && !self.deps.staff_list.is_id(user_id)
+            && self.deps.settings.advisory_show_mixed_character_names.get()
+        {
+            let speak = !preamble && self.deps.settings.announce_mixed_character_names.get();
+            if let Some(likeness) = self.lookalike_of(user_id, display_name) {
+                add_advisory(&mut advisories, Some(&format!("Name looks like {likeness}")));
+                if speak {
+                    tts_parts.push(format!(
+                        "Name looks like {}.",
+                        celeste_core::names::sanitize_name_for_speech(&likeness)
+                    ));
+                    mixed_chime = true;
+                }
+            }
+            if celeste_core::names::has_hidden_characters(display_name) {
+                add_advisory(&mut advisories, Some("Hidden characters in name"));
+                if speak {
+                    tts_parts.push("Hidden characters in name.".to_string());
+                    mixed_chime = true;
+                }
             }
         }
 
@@ -1558,6 +1675,8 @@ impl CelesteEventListener {
             let marker = marker("join");
             if nuisance_chime {
                 self.deps.tts.speak_after_nuisance_alert(&marker, &line);
+            } else if mixed_chime {
+                self.deps.tts.speak_mixed_character_name_alert(&marker, &line);
             } else {
                 self.deps.tts.speak(&marker, &line);
             }
@@ -1676,6 +1795,30 @@ impl CelesteEventListener {
     /// One source is enough: an owner who keeps a real staff list should not
     /// also have to tag a group, and an owner who runs staff through a
     /// moderation group should not have to maintain a list.
+    /// Who this name is made to look like, as "staff member X" or "watched
+    /// user X", when a different account with a lookalike name is on the
+    /// staff list or the watched-users list.
+    fn lookalike_of(&self, user_id: &str, display_name: &str) -> Option<String> {
+        let skeleton = celeste_core::names::name_skeleton(display_name)?;
+        let matches = |name: &str| celeste_core::names::name_skeleton(name).as_deref() == Some(skeleton.as_str());
+        if let Some((_, name)) = self
+            .deps
+            .staff_list
+            .known_names()
+            .into_iter()
+            .find(|(id, name)| id != user_id && matches(name))
+        {
+            return Some(format!("staff member {name}"));
+        }
+        self.deps
+            .watched_users
+            .get_all()
+            .into_iter()
+            .filter(|entity| entity.id != user_id)
+            .find_map(|entity| entity.last_seen_name.filter(|name| matches(name)))
+            .map(|name| format!("watched user {name}"))
+    }
+
     fn auto_ban_configured(&self) -> bool {
         !self.deps.staff_list.get_ids().is_empty()
             || self.deps.watched_groups.has_staff_group()
@@ -1816,6 +1959,40 @@ impl CelesteEventListener {
             let message = format!("Automatic ban skipped for {display_name} ({user_id}): {reason}. Matched: {matched_labels}.");
             tracing::warn!("{message}");
             self.deps.ui.append_cli_output(&message);
+            return;
+        }
+        if self.log_untrusted {
+            let message = format!("Automatic ban held back for {display_name} ({user_id}): this instance's log has reported more joins than VRChat allows, so its joins can't be trusted. Matched: {matched_labels}.");
+            tracing::warn!("{message}");
+            self.deps.ui.append_cli_output(&message);
+            return;
+        }
+        // The join that brought us here was read from VRChat's log, which a
+        // world's scripts can write fake lines into. With this setting on,
+        // a person decides: the request carries a Ban button, and pressing
+        // it checks that moderator's own permission to ban.
+        if self.deps.settings.auto_ban_asks_moderator.get() {
+            let location = self.client_location.clone().unwrap_or_default();
+            if self.deps.emitter.is_emitting(AUTO_BAN_REQUEST_EVENT).await {
+                self.deps.emitter.emit_auto_ban_request(&location, user_id, display_name, &matched_labels).await;
+                let message = format!("{display_name} ({user_id}) is in an auto-ban group ({matched_labels}). Asked a moderator to ban them in Discord.");
+                tracing::warn!("{message}");
+                self.deps.ui.append_cli_output(&message);
+                let spoken_name = celeste_core::names::sanitize_name_for_speech(display_name);
+                self.deps.tts.speak(
+                    &marker("auto-ban"),
+                    &format!("{spoken_name} is in an auto-ban group. Ban requested in Discord."),
+                );
+            } else {
+                let message = format!("{display_name} ({user_id}) is in an auto-ban group ({matched_labels}), but Celeste is set to ask a moderator and has nowhere to ask: connect Discord and set an Instance Enforcement channel. Nobody was banned.");
+                tracing::warn!("{message}");
+                self.deps.ui.append_cli_output(&message);
+                let spoken_name = celeste_core::names::sanitize_name_for_speech(display_name);
+                self.deps.tts.speak_after_nuisance_alert(
+                    &marker("auto-ban"),
+                    &format!("{spoken_name} is in an auto-ban group. Nobody has been asked to ban them."),
+                );
+            }
             return;
         }
         let Some(client) = self.vrchat().await else {
@@ -2683,6 +2860,16 @@ mod tests {
         "wrld_aaaa:12345~group(grp_11111111-1111-1111-1111-111111111111)~groupAccessType(members)~region(us)";
     const PRIVATE_LOCATION: &str = "wrld_bbbb:54321~private(usr_owner)~region(us)";
 
+    /// VRChat confirming the test group's instance, which a live join of a
+    /// group location now asks about.
+    async fn mount_group_instance(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex("^/instances/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ownerId": GROUP_ID})))
+            .mount(server)
+            .await;
+    }
+
     struct Harness {
         listener: CelesteEventListener,
         ui: RecordingUi,
@@ -2841,6 +3028,7 @@ mod tests {
             bounded_env_usize("CELESTE_MASS_JOIN_PROBE_RESPONSE_MS", 0, 0..=250);
         let response_delay = std::time::Duration::from_millis(response_delay_ms as u64);
         let server = MockServer::start().await;
+        mount_group_instance(&server).await;
         let users: Vec<(String, String)> = (0..joins)
             .map(|index| (format!("usr_probe_{index:04}"), format!("Probe {index:02}")))
             .collect();
@@ -2989,6 +3177,114 @@ mod tests {
         h.listener.handle(entry(false, 200, LogEventKind::UserLeft)).await;
         assert!(h.ui.calls().instance.is_none(), "no instance is open after OnLeftRoom");
         assert!(h.ui.calls().players.is_empty(), "the table is cleared when the client leaves");
+    }
+
+    /// A live "Joining" line naming your group is only believed once
+    /// VRChat confirms the instance is your group's.
+    #[tokio::test]
+    async fn a_group_instance_vrchat_does_not_know_is_not_treated_as_yours() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({"error": {"message": "not found"}})))
+            .mount(&server)
+            .await;
+        let mut h = harness(true);
+        *h.listener.deps.vrchat.write().await = Some(Arc::new(VrChatClient::with_base_url(&server.uri()).unwrap()));
+        h.listener.handle(entry(false, 100, joined(GROUP_LOCATION))).await;
+        assert!(!h.listener.is_in_group_instance);
+        assert!(h.ui.calls().cli.iter().any(|line| line.contains("no such instance of your group")));
+    }
+
+    #[tokio::test]
+    async fn a_group_instance_vrchat_confirms_is_yours() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ownerId": GROUP_ID, "userCount": 3})))
+            .mount(&server)
+            .await;
+        let mut h = harness(true);
+        *h.listener.deps.vrchat.write().await = Some(Arc::new(VrChatClient::with_base_url(&server.uri()).unwrap()));
+        h.listener.handle(entry(false, 100, joined(GROUP_LOCATION))).await;
+        assert!(h.listener.is_in_group_instance);
+    }
+
+    /// A name made to look like a staff member's is called out, and so is
+    /// one carrying invisible characters; the staff member themselves is not.
+    #[tokio::test]
+    async fn a_lookalike_of_a_staff_member_is_called_out() {
+        let mut h = harness(true);
+        h.listener.deps.staff_list.add_id("usr_church");
+        h.listener.handle(entry(false, 100, joined(GROUP_LOCATION))).await;
+        h.listener.handle(entry(false, 101, player_joined("Church", "usr_church"))).await;
+        h.listener.handle(entry(false, 102, player_joined("Ｃｈｕｒｃｈ", "usr_fake"))).await;
+        h.listener.handle(entry(false, 103, player_joined("Bla\u{200B}ke", "usr_hidden"))).await;
+
+        assert!(h.ui.player("usr_church").unwrap().advisory.as_deref().is_none_or(|a| !a.contains("looks like")));
+        let fake = h.ui.player("usr_fake").unwrap().advisory.clone().unwrap_or_default();
+        assert!(fake.contains("Name looks like staff member Church"), "{fake}");
+        let hidden = h.ui.player("usr_hidden").unwrap().advisory.clone().unwrap_or_default();
+        assert!(hidden.contains("Hidden characters in name"), "{hidden}");
+        assert!(h.tts.spoken().iter().any(|line| line.contains("Name looks like staff member Church")));
+    }
+
+    /// With "ask a moderator" on, a matched join posts a Ban button to
+    /// Discord and bans nobody.
+    #[tokio::test]
+    async fn auto_ban_asks_a_moderator_when_set_to() {
+        let mut h = harness(true);
+        h.listener.deps.staff_list.add_id("usr_staff");
+        h.listener.deps.settings.auto_ban_asks_moderator.set(Some(true), "test");
+        h.listener.handle(entry(false, 100, joined(GROUP_LOCATION))).await;
+        let group = AutoBanGroup { id: "grp_raiders".into(), last_seen_name: Some("Raiders".into()) };
+        h.listener.enforce_auto_ban("Raider", "usr_raider", &[group], None).await;
+        assert_eq!(h.emitter.events(), vec!["auto_ban_request:usr_raider:Raiders".to_string()]);
+        assert!(h.tts.spoken().iter().any(|line| line.contains("Ban requested in Discord")));
+    }
+
+    /// A log that shows more people than an instance can hold is being
+    /// written by something other than VRChat; auto-ban stops trusting it.
+    #[tokio::test]
+    async fn an_impossible_crowd_stops_automatic_bans() {
+        let mut h = harness(true);
+        h.listener.deps.staff_list.add_id("usr_staff");
+        h.listener.handle(entry(false, 100, joined(GROUP_LOCATION))).await;
+        for i in 0..=MAX_PLAUSIBLE_PRESENT {
+            h.listener.roster.join(&format!("usr_fake{i}"), &format!("Fake{i}"), false, || {});
+        }
+        h.listener.handle(entry(false, 101, player_joined("OneTooMany", "usr_toomany"))).await;
+        assert!(h.listener.log_untrusted);
+        assert!(h.tts.spoken().iter().any(|line| line.contains("fake join lines")));
+
+        let group = AutoBanGroup { id: "grp_raiders".into(), last_seen_name: None };
+        h.listener.enforce_auto_ban("Raider", "usr_raider", &[group], None).await;
+        assert!(h.ui.calls().cli.iter().any(|line| line.contains("Automatic ban held back")));
+
+        // A new instance starts trusted again.
+        h.listener.handle(entry(false, 200, LogEventKind::UserLeft)).await;
+        h.listener.handle(entry(false, 201, joined(GROUP_LOCATION))).await;
+        assert!(!h.listener.log_untrusted);
+    }
+
+    /// VRChat often logs no leave for the other players when you
+    /// disconnect or are kicked. They must not carry over as present into
+    /// the next instance.
+    #[tokio::test]
+    async fn players_never_carry_over_into_the_next_instance() {
+        let mut h = harness(true);
+        h.listener.handle(entry(false, 100, joined(GROUP_LOCATION))).await;
+        h.listener.handle(entry(false, 101, player_joined("Church", "usr_church"))).await;
+        h.listener.handle(entry(false, 102, player_joined("Stranger", "usr_stranger"))).await;
+        // Straight out, with no OnPlayerLeft for either of them.
+        h.listener.handle(entry(false, 200, LogEventKind::UserLeft)).await;
+        h.listener.handle(entry(false, 201, joined(PRIVATE_LOCATION))).await;
+
+        assert_eq!(h.listener.roster.present_count(), 0);
+        assert!(h.listener.prev_instance_user_ids.contains("usr_church"), "the last instance is still remembered");
+        assert!(h.listener.display_name_to_user_id.contains_key("Church"));
+
+        // A second move forgets the first lobby's names.
+        h.listener.handle(entry(false, 300, LogEventKind::UserLeft)).await;
+        assert!(!h.listener.display_name_to_user_id.contains_key("Church"));
     }
 
     /// A location without the configured group id is not a group instance,
@@ -3163,6 +3459,7 @@ mod tests {
     async fn a_visitor_in_and_out_within_a_second_is_called_out_spoken_and_posted() {
         const SNAP: &str = "usr_55555555-5555-5555-5555-555555555555";
         let server = MockServer::start().await;
+        mount_group_instance(&server).await;
         mount_profile(&server, SNAP, serde_json::json!([]), 14).await;
         let mut h = harness(true);
         *h.listener.deps.vrchat.write().await =
@@ -3228,8 +3525,11 @@ mod tests {
         h.listener.handle(entry(false, 101, player_joined("Вlakе", "usr_spoof"))).await;
 
         let advisory = h.ui.player("usr_spoof").unwrap().advisory.unwrap();
-        assert_eq!(advisory, "Mixed-character name");
-        assert_eq!(h.tts.spoken(), vec!["[mixed-name alert]".to_string()]);
+        assert_eq!(advisory, "Mixed-character name (Cyrillic)");
+        assert_eq!(
+            h.tts.spoken(),
+            vec!["[mixed-name alert] Blake joined the lobby. Cyrillic letters in name.".to_string()]
+        );
     }
 
     /// The local user is exempt: Celeste must not flag its own account's
@@ -3494,6 +3794,7 @@ mod tests {
     #[tokio::test]
     async fn api_log_lines_emit_prints_and_only_emoji_inventory_items() {
         let server = MockServer::start().await;
+        mount_group_instance(&server).await;
         for (request_path, body) in [
             (
                 "/prints/prnt_1",
@@ -3643,6 +3944,7 @@ mod tests {
         const MATCHED_GROUP: &str = "grp_99999999-9999-9999-9999-999999999999";
         const BOT: &str = "usr_44444444-4444-4444-4444-444444444444";
         let server = MockServer::start().await;
+        mount_group_instance(&server).await;
         Mock::given(method("GET"))
             .and(path(format!("/users/{MEMBER}/groups")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{
@@ -3719,6 +4021,7 @@ mod tests {
         const MEMBER: &str = "usr_66666666-6666-6666-6666-666666666666";
         const MATCHED_GROUP: &str = "grp_99999999-9999-9999-9999-999999999999";
         let server = MockServer::start().await;
+        mount_group_instance(&server).await;
         Mock::given(method("GET"))
             .and(path(format!("/users/{MEMBER}/groups")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{
@@ -3761,6 +4064,7 @@ mod tests {
         const MATCHED_GROUP: &str = "grp_99999999-9999-9999-9999-999999999999";
         const BOT: &str = "usr_44444444-4444-4444-4444-444444444444";
         let server = MockServer::start().await;
+        mount_group_instance(&server).await;
         Mock::given(method("GET"))
             .and(path(format!("/users/{MOD}/groups")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{

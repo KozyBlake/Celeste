@@ -62,7 +62,9 @@ fn available_logs(logs_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 }
 
 pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
-    super::defer(ctx, command).await?;
+    // Private: a log holds every name, id and moderation action Celeste
+    // saw, and the file used to be posted for the whole channel.
+    super::defer_private(ctx, command).await?;
     let settings = { ctx.data.read().await.get::<SettingsKey>().cloned() };
     let Some(settings) = settings else {
         return super::reply_ephemeral(ctx, command, "Settings are not available.").await;
@@ -117,7 +119,8 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
             &ctx.http,
             CreateInteractionResponseFollowup::new()
                 .content(format!("`{filename}`"))
-                .add_file(CreateAttachment::bytes(contents, filename)),
+                .add_file(CreateAttachment::bytes(contents, filename))
+                .ephemeral(true),
         )
         .await
         .map(|_| ())

@@ -191,6 +191,26 @@ async fn reconcile_slot(
                 update(store, &slot.id, None, "Running in assigned coverage slot", "");
                 return Ok(());
             }
+            Some(current) if vrchat_confirms_location(client, &slot.expected_user_id, &location).await => {
+                // The log says the account is elsewhere, VRChat says it is
+                // where it should be. A world's scripts can write lines that
+                // look like VRChat's own, and believing them here meant
+                // stopping and relaunching the client over and over until
+                // restart protection gave up on the slot.
+                tracing::warn!(
+                    slot = slot.label,
+                    log_location = current,
+                    "VRChat confirms this managed client is in its assigned instance, though its log says otherwise; leaving it running"
+                );
+                update(
+                    store,
+                    &slot.id,
+                    None,
+                    "Running in assigned coverage slot",
+                    "VRChat confirms the assigned instance; the log disagreed, which can mean the world is writing fake lines",
+                );
+                return Ok(());
+            }
             Some(current) => {
                 update(
                     store,
@@ -271,8 +291,41 @@ fn update(
     }
 }
 
+/// Whether VRChat itself reports `user_id` in `assigned`. VRChat shows an
+/// account's location for the signed-in account and, usually, for its
+/// friends; anything else (private, offline, an error) is not a
+/// confirmation, and the log is then all there is to go on.
+async fn vrchat_confirms_location(
+    client: &celeste_vrchat::client::VrChatClient,
+    user_id: &str,
+    assigned: &str,
+) -> bool {
+    match client.get_user(user_id).await {
+        Ok(user) => user.location.as_deref().is_some_and(|location| same_instance(location, assigned)),
+        Err(error) => {
+            tracing::debug!(%error, user_id, "Could not ask VRChat where a managed client's account is");
+            false
+        }
+    }
+}
+
+/// Two locations name the same instance: the same world and instance name,
+/// whatever order the trailing `~` tags come in.
+fn same_instance(a: &str, b: &str) -> bool {
+    let core = |location: &str| location.split('~').next().unwrap_or(location).to_string();
+    a.starts_with("wrld_") && core(a) == core(b)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_same_instance_is_recognised_whatever_its_tags() {
+        assert!(super::same_instance("wrld_a:123~group(grp_x)~region(us)", "wrld_a:123~region(us)~group(grp_x)"));
+        assert!(!super::same_instance("wrld_a:124~group(grp_x)", "wrld_a:123~group(grp_x)"));
+        assert!(!super::same_instance("private", "wrld_a:123"));
+        assert!(!super::same_instance("traveling", "traveling"));
+    }
+
     use super::*;
 
     #[test]

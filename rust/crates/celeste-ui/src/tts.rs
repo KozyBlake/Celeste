@@ -150,7 +150,14 @@ impl Engine {
     /// player is available, and the caller then falls back to letting the
     /// engine play directly, as Java falls back to Java Sound.
     #[cfg(target_os = "linux")]
-    fn play_via_player(&self, text: &str, voice: &str, volume: i32) -> Option<std::io::Result<Child>> {
+    /// The temporary WAV comes back with the player so the worker can delete
+    /// it once the clip has finished, been skipped or been cut off.
+    fn play_via_player(
+        &self,
+        text: &str,
+        voice: &str,
+        volume: i32,
+    ) -> Option<std::io::Result<(Child, PathBuf)>> {
         let prefix = resolve_player_prefix()?;
         let wav = std::env::temp_dir().join(format!(
             "celeste-tts-{}-{}.wav",
@@ -164,6 +171,7 @@ impl Engine {
         // wants the name.
         let name = celeste_core::tts_voices::VoiceId::parse(voice).voice;
         let name = name.trim();
+        let text = &*celeste_core::tts_voices::safe_text_arg(text);
         // How each engine is asked to render to a file. spd-say is absent
         // on purpose: it hands text to speech-dispatcher, which does its
         // own playback and cannot write a wav for us.
@@ -226,18 +234,23 @@ impl Engine {
             .stderr(Stdio::null())
             .spawn();
         // The player reads the file as it goes, so cleanup waits for the
-        // clip to finish rather than racing it; the playback loop is serial
-        // so at most one of these is ever outstanding.
-        if spawned.is_err() {
-            let _ = std::fs::remove_file(&wav);
+        // clip to finish rather than racing it: the worker deletes it then.
+        // It used to be deleted only on failure, so every successful callout
+        // left its WAV behind in the temp folder.
+        match spawned {
+            Ok(child) => Some(Ok((child, wav))),
+            Err(error) => {
+                let _ = std::fs::remove_file(&wav);
+                Some(Err(error))
+            }
         }
-        Some(spawned)
     }
 
-    fn spawn(&self, text: &str, voice: &str, volume: i32) -> std::io::Result<Child> {
+    /// The child, plus any temporary file to delete once it has exited.
+    fn spawn(&self, text: &str, voice: &str, volume: i32) -> std::io::Result<(Child, Option<PathBuf>)> {
         #[cfg(target_os = "linux")]
         if let Some(result) = self.play_via_player(text, voice, volume) {
-            return result;
+            return result.map(|(child, wav)| (child, Some(wav)));
         }
         // Reached only when no external player exists, so each engine has
         // to attenuate itself. Flite and pico2wave have no volume control
@@ -249,6 +262,7 @@ impl Engine {
         // and direct Linux playback silently fall back to their defaults.
         let voice = celeste_core::tts_voices::VoiceId::parse(voice).voice;
         let voice = voice.trim();
+        let text = &*celeste_core::tts_voices::safe_text_arg(text);
         let mut command = match self {
             Self::Espeak(path) => {
                 let mut command = Command::new(path);
@@ -379,7 +393,7 @@ impl Engine {
                 stdin.write_all(text.as_bytes())?;
             }
         }
-        Ok(child)
+        Ok((child, None))
     }
 }
 
@@ -829,9 +843,14 @@ fn worker(receiver: mpsc::Receiver<Request>, engine: Option<Engine>, shared: Wor
                 if request_generation != generation.load(Ordering::SeqCst) {
                     continue;
                 }
-                spawn_audio_file(&path, volume_percent.load(Ordering::Relaxed))
+                spawn_audio_file(&path, volume_percent.load(Ordering::Relaxed)).map(|child| (child, None))
             }
             Request::Shutdown => unreachable!("shutdown handled before pending request guard"),
+        };
+        // Deleted when this request is done with, however it ends.
+        let (spawned, _temp_file) = match spawned {
+            Ok((child, temp)) => (Ok(child), temp.map(TempFile)),
+            Err(error) => (Err(error), None),
         };
         match spawned {
             Ok(mut child) => {
@@ -912,6 +931,15 @@ fn worker(receiver: mpsc::Receiver<Request>, engine: Option<Engine>, shared: Wor
             }
             std::thread::sleep(Duration::from_millis(40));
         }
+    }
+}
+
+/// A temporary file removed when dropped.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -1462,8 +1490,7 @@ impl celeste_events::TtsSink for TtsSinkAdapter {
         }
     }
 
-    fn speak_mixed_character_name_alert(&self, marker: &str) {
-        let text = "Mixed-letter name joined. Check nameplates.".to_string();
+    fn speak_mixed_character_name_alert(&self, marker: &str, text: &str) {
         let voice = self.settings.tts_voice_name.get();
         if self.settings.tts_use_default_audio_device.get() {
             self.apply_volume();
@@ -1472,10 +1499,10 @@ impl celeste_events::TtsSink for TtsSinkAdapter {
             }
         } else if let Some(discord) = &self.discord {
             discord.submit_audio(MIXED_CHARACTER_ALERT, "mixed-character-alert");
-            discord.submit(&text, &voice);
+            discord.submit(text, &voice);
             self.publish_route_status();
         } else {
-            self.speak_now(marker, &text);
+            self.speak_now(marker, text);
         }
     }
 }

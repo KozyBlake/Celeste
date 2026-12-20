@@ -60,11 +60,11 @@ or from Discord with `/settings edit`.
 | Setting | Id | Type | What it does |
 |---|---|---|---|
 | Advisory: flag a bot service advertised in a bio | `advisory_flag_bot_indicator` | boolean (default `true`) | Flags a player whose VRChat bio advertises an automation service, from the list in bot_bio_markers.json. Celeste never acts on this by itself: a bio is text its owner typed, so it can be a joke or a frame-up as easily as a confession. Reading a bio costs one extra API request per join, made only while this or the matching TTS setting is on. |
-| Advisory: flag a Visitor who leaves within seconds | `advisory_flag_brief_visit` | boolean (default `true`) | Flags a Visitor or Nuisance-rank account that leaves within a few seconds of joining - often less than one - the way accounts harvesting instances do. Says the rank, account age, group count and avatar Celeste already looked up at join, and posts to Discord under User Brief Visit, or to the User Leave channel when that has none. A new player whose game crashed on load looks the same from outside, so this states what happened and never acts on it. |
+| Advisory: flag a Visitor or Nuisance account that leaves within seconds | `advisory_flag_brief_visit` | boolean (default `true`) | Flags a Visitor or Nuisance-rank account that leaves within a few seconds of joining - often less than one - the way accounts harvesting instances do. Says the rank, account age, group count and avatar Celeste already looked up at join, and posts to Discord under User Brief Visit, or to the User Leave channel when that has none. A new player whose game crashed on load looks the same from outside, so this states what happened and never acts on it. |
 | Advisory: flag Nuisance trust rank | `advisory_flag_nuisance_rank` | boolean (default `true`) | Flags players VRChat has marked as a probable nuisance. |
 | Advisory: flag repeated join-and-leave cycling | `advisory_flag_rejoin_pattern` | boolean (default `true`) | Flags a player who joins and leaves repeatedly in a short time, the pattern harvesting bots show. Read from VRChat's own log, so it costs no API requests, and it still works when an account advertises nothing. Someone whose game keeps crashing on load looks the same from outside, so this reports what it counted and never acts on it. |
 | Advisory: flag Visitor trust rank | `advisory_flag_visitor_rank` | boolean (default `false`) | Flags players still on Visitor rank. |
-| Advisory: mixed-character names | `advisory_show_mixed_character_names` | boolean (default `true`) | Flags display names that mix scripts, a common way to impersonate another member. |
+| Advisory: mixed-character names | `advisory_show_mixed_character_names` | boolean (default `true`) | Flags display names that mix scripts, names made to look like a staff member's or a watched user's, and names with invisible characters in them: the common ways to impersonate another member. |
 | Advisory: new players | `advisory_show_new_players` | boolean (default `true`) | Flags accounts younger than the age set below. |
 | Advisory: suspicious pronouns | `advisory_show_suspicious_pronouns` | boolean (default `true`) | Flags pronoun fields matching your bad-pronoun list. |
 | Advisory: votes-to-kick | `advisory_show_votes_to_kick` | boolean (default `true`) | Flags players the instance has started a vote-kick against. |
@@ -72,17 +72,7 @@ or from Discord with `/settings edit`.
 | Advisory: watched groups | `advisory_show_watched_groups` | boolean (default `true`) | Flags players who represent a watched group when they join. |
 | Advisory: watched users | `advisory_show_watched_users` | boolean (default `true`) | Flags players on your watched-users list when they join. |
 | Announce when a verified member is auto-invited (staff log channel + the user's ticket) | `announce_verify_complete` | boolean (default `true`) | Posts a message when someone finishes linking their account. |
-| Brief visit: seconds | `brief_visit_seconds` | integer `1`–`120` (default `10`) | How quickly a Visitor has to leave for the brief-visit call-out. VRChat's log is timed to the whole second, so a visit shorter than a second counts as 0. |
-| Mobile minimum severity | `mobile_min_severity` | one of `INFO`, `WATCH`, `WARNING`, `CRITICAL` (default `WATCH`) | Lowest severity worth sending to a phone. |
-| Mobile: mixed-character names | `mobile_notify_mixed_character_names` | boolean (default `false`) | Pushes one for a mixed-script display name. |
-| Mobile: moderation | `mobile_notify_moderation` | boolean (default `true`) | Pushes one when a moderation action is logged. |
-| Mobile: new players | `mobile_notify_new_players` | boolean (default `false`) | Pushes one when a new account joins. |
-| Mobile: staff joins/leaves | `mobile_notify_staff` | boolean (default `false`) | Pushes one when a staff member joins. |
-| Mobile: suspicious pronouns | `mobile_notify_suspicious_pronouns` | boolean (default `true`) | Pushes one for a flagged pronoun field. |
-| Mobile: votes-to-kick | `mobile_notify_votes_to_kick` | boolean (default `true`) | Pushes one when a vote-kick starts. |
-| Mobile: watched avatars | `mobile_notify_watched_avatars` | boolean (default `true`) | Pushes one when someone wearing a watched avatar joins. |
-| Mobile: watched groups | `mobile_notify_watched_groups` | boolean (default `true`) | Pushes one when someone representing a watched group joins. |
-| Mobile: watched users | `mobile_notify_watched_users` | boolean (default `true`) | Pushes a notification when a watched user joins. |
+| Brief visit: seconds | `brief_visit_seconds` | integer `1`–`120` (default `10`) | How quickly a Visitor or Nuisance account has to leave for the brief-visit call-out. VRChat's log is timed to the whole second, so a visit shorter than a second counts as 0. |
 | Desktop notifications | `notify_desktop_enabled` | boolean (default `false`) | Allows desktop notifications at all. The toggles below choose which events raise one. |
 | Toast: mixed-character names | `toast_notify_mixed_character_names` | boolean (default `false`) | Raises one for a mixed-script display name. |
 | Toast: moderation | `toast_notify_moderation` | boolean (default `true`) | Raises one when a moderation action is logged. |
@@ -94,8 +84,8 @@ or from Discord with `/settings edit`.
 | Toast: watched groups | `toast_notify_watched_groups` | boolean (default `true`) | Raises one when someone representing a watched group joins. |
 | Toast: watched users | `toast_notify_watched_users` | boolean (default `true`) | Raises a desktop notification when a watched user joins. |
 | TTS: announce a bot indicator | `tts_announce_bot_indicator` | boolean (default `true`) | Speaks a warning, naming the matched string, when a joining player's bio advertises an automation service. |
-| TTS: announce a Visitor who leaves within seconds | `tts_announce_brief_visit` | boolean (default `true`) | Speaks the brief-visit call-out. |
-| TTS: Announce mixed-character names | `tts_announce_mixed_character_names` | boolean (default `true`) | Speaks a warning for display names that mix scripts. |
+| TTS: announce a Visitor or Nuisance account that leaves within seconds | `tts_announce_brief_visit` | boolean (default `true`) | Speaks the brief-visit call-out. |
+| TTS: Announce mixed-character names | `tts_announce_mixed_character_names` | boolean (default `true`) | Adds to the join call-out, after the mixed-letter alert tone, which alphabets a display name mixes, whose name it looks like, or that it hides invisible characters. |
 | TTS: Announce new players | `tts_announce_new_players` | boolean (default `true`) | Speaks a warning when an account younger than the age below joins. |
 | TTS: announce Nuisance rank (with alarm chime) | `tts_announce_nuisance_rank` | boolean (default `true`) | Speaks a warning when a probable-nuisance player joins. |
 | TTS: Announce players newer than (days) | `tts_announce_players_newer_than_days` | integer `1`–`365` (default `30`) | How new an account has to be, in days, to count as a new player. |
@@ -141,6 +131,7 @@ or from Discord with `/settings edit`.
 | Advisory translation endpoint (optional; blank uses the free built-in service) | `advisory_translate_endpoint` | text | LibreTranslate server used to translate advisory text. Leave empty to skip translation. |
 | After being offline, catch up on at most this many days of audit log (1-90) | `audit_catchup_max_days` | integer `1`–`90` (default `14`) | How much backlog to work through on startup, in days, after Celeste has been closed for a while. |
 | Audit polling interval seconds (10-300 inclusive) | `audit_polling_interval` | integer `10`–`300` (default `60`) | How often to poll VRChat for new group audit events, in seconds. |
+| Auto-ban: ask a moderator in Discord instead of banning | `auto_ban_asks_moderator` | boolean (default `false`) | Instead of banning a player from an auto-ban group itself, Celeste posts them to the Instance Enforcement channel with a Ban button for a moderator to press. Joins are read from VRChat's log, and a world's scripts can write lines into that log that look like real joins, so this keeps a fake join from ever causing a ban on its own. |
 | Auto-close the bot's own instance this many minutes after everyone else leaves (0 = off) | `auto_close_bot_instance_minutes` | integer `0`–`1440` (default `0`) | Closes Celeste's own instance after this many minutes with nobody else in it. Zero leaves it open. |
 | VRChat group ID to auto-invite verified members to | `auto_invite_group_id` | text matching `grp_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}` | Which group that invite is for. |
 | Auto-invite to VRChat group when the verified role is added | `auto_invite_group_on_verify` | boolean (default `true`) | Sends a VRChat group invite once someone links their account. |
@@ -148,9 +139,6 @@ or from Discord with `/settings edit`.
 | Use custom avatar search providers | `custom_avatar_search_providers_enabled` | boolean (default `false`) | Searches your chosen avatar databases instead of the built-in set. |
 | Instance follow: fast detect interval (seconds, 0=off) | `instance_follow_fast_poll_seconds` | integer `0`–`300` (default `30`) | How often to check for newly created group instances, in seconds. |
 | Message shown when a member can't be auto-verified and needs manual verification (blank to disable) | `link_vrchat_manual_verify_message` | text | Message shown to someone who has to verify manually. |
-| Mobile companion | `mobile_enabled` | boolean (default `false`) | Enables the mobile companion. |
-| Mobile FCM service account JSON | `mobile_fcm_service_account` | text | Service account used to send push notifications. |
-| Mobile relay endpoint (optional, https) | `mobile_relay_endpoint` | text matching `https://.+` | Relay server the companion connects through. |
 | VRChat Client: Launch on Instance Create | `vrchat_client_launch_on_instance_create` | boolean (default `false`) | Launches VRChat into a group instance as soon as one is created. |
 | VRChat Help Desk report email | `vrchat_report_email` | text matching `.+@.+` | Address VRChat replies to when you file a report. |
 | Append footer to template | `vrchat_report_template_footer` | boolean (default `true`) | Text appended to the bottom of every generated report. |
@@ -170,4 +158,4 @@ or from Discord with `/settings edit`.
 
 ---
 
-113 settings in 6 categories.
+101 settings in 6 categories.

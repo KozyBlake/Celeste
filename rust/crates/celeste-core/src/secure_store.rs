@@ -130,6 +130,10 @@ pub struct EncryptedPrefs {
     store: Mutex<HashMap<String, String>>,
     key_cache: Mutex<HashMap<String, [u8; 32]>>,
     local_password: Vec<u8>,
+    /// Set when the key could not be had (see [`crate::key_storage`]). The
+    /// store on disk was never opened, holds nothing here, and is never
+    /// written: saving anything would replace the real one.
+    locked: Option<String>,
 }
 
 impl EncryptedPrefs {
@@ -139,6 +143,9 @@ impl EncryptedPrefs {
     /// sourced: `CELESTE_GLOBAL_PW` (or legacy `SCARLET_GLOBAL_PW`), then a
     /// per-install random key file, matching the Java fallback chain).
     pub fn open(data_dir: &Path, global_password: &str) -> Self {
+        // Files written by earlier versions were readable by every account
+        // on the machine; close them up before anything else happens.
+        restrict_to_owner(&store_path(data_dir));
         let mut store = load_store(data_dir);
         let master_key = hash_key(&format!("local-password:{IDENTITY_SALT}"));
         let init_key = derive_key(global_password.as_bytes(), IDENTITY_SALT);
@@ -173,7 +180,32 @@ impl EncryptedPrefs {
             store: Mutex::new(store),
             key_cache: Mutex::new(HashMap::new()),
             local_password,
+            locked: None,
         }
+    }
+
+    /// A store that could not be unlocked. It reads as empty and refuses
+    /// every write, so the real store on disk is left exactly as it was.
+    pub fn locked(data_dir: &Path, reason: String) -> Self {
+        EncryptedPrefs {
+            data_dir: data_dir.to_path_buf(),
+            store: Mutex::new(HashMap::new()),
+            key_cache: Mutex::new(HashMap::new()),
+            local_password: Vec::new(),
+            locked: Some(reason),
+        }
+    }
+
+    /// Why the store could not be unlocked, if it couldn't.
+    pub fn locked_reason(&self) -> Option<&str> {
+        self.locked.as_deref()
+    }
+
+    fn refuse_while_locked(&self) -> bool {
+        if self.locked.is_some() {
+            tracing::error!("secure store: not saving, because the store is locked and saving would replace it");
+        }
+        self.locked.is_some()
     }
 
     fn get_or_derive(&self, salt: &str) -> [u8; 32] {
@@ -182,6 +214,9 @@ impl EncryptedPrefs {
     }
 
     pub fn put(&self, key: &str, value: Option<&str>) {
+        if self.refuse_while_locked() {
+            return;
+        }
         let Some(value) = value else {
             self.remove(key);
             return;
@@ -213,6 +248,9 @@ impl EncryptedPrefs {
     }
 
     pub fn remove(&self, key: &str) {
+        if self.refuse_while_locked() {
+            return;
+        }
         let bk = hash_key(key);
         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
         store.remove(&bk);
@@ -245,7 +283,7 @@ fn save_store(data_dir: &Path, store: &HashMap<String, String>) {
             // Backup-before-overwrite + atomic rename, same crash-safety
             // shape as FileBackups::writer for Celeste's other JSON files.
             let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
+            if write_private(&tmp, json.as_bytes()).is_ok() {
                 let _ = std::fs::rename(&tmp, &path);
             }
         }
@@ -256,7 +294,7 @@ fn save_store(data_dir: &Path, store: &HashMap<String, String>) {
 fn snapshot(data_dir: &Path, store: &HashMap<String, String>) {
     let path = data_dir.join(format!("secure-prefs.snapshot-{}.json", timestamp()));
     if let Ok(json) = serde_json::to_string_pretty(store) {
-        if std::fs::write(&path, json).is_ok() {
+        if write_private(&path, json.as_bytes()).is_ok() {
             tracing::warn!("secure store: wrote snapshot to {}", path.display());
         }
     }
@@ -264,14 +302,198 @@ fn snapshot(data_dir: &Path, store: &HashMap<String, String>) {
 
 fn quarantine(data_dir: &Path, name: &str, blob: &str) {
     let path = data_dir.join(format!("secure-prefs.quarantine-{}-{}.b64", timestamp(), safe_name(name)));
-    if std::fs::write(&path, blob).is_ok() {
+    if write_private(&path, blob.as_bytes()).is_ok() {
         tracing::warn!("secure store: quarantined unreadable record to {}", path.display());
+    }
+}
+
+/// Writes a file only this user account can read.
+///
+/// The encrypted store and the key that opens it sit side by side in the
+/// data folder, so anyone who can read both can decrypt the saved VRChat
+/// login and Discord token. Both used to be written with default
+/// permissions, which on Linux and macOS usually means readable by every
+/// account on the machine. On Windows a data folder inside the user profile
+/// is already private to that user; one elsewhere (`C:\Celeste`, say)
+/// inherits permissions that let other accounts read it, so there the
+/// files get an access list naming only the current account.
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        // `mode` only applies when the file is created; an existing file
+        // keeps whatever it had, so tighten that too.
+        restrict_to_owner(path);
+        std::io::Write::write_all(&mut file, contents)?;
+        file.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, contents)?;
+        restrict_to_owner(path);
+        Ok(())
+    }
+}
+
+/// Makes an existing file readable and writable by its owner only. Does
+/// nothing when the file is missing, and nothing on Windows.
+pub(crate) fn restrict_to_owner(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.permissions().mode() & 0o077 != 0 {
+                if let Err(error) =
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                {
+                    tracing::warn!(%error, path = %path.display(), "Could not make a private file owner-only");
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    if std::fs::metadata(path).is_ok() && !windows_acl::inside_user_profile(path) {
+        if let Err(error) = windows_acl::owner_only(path) {
+            tracing::warn!(%error, path = %path.display(), "Could not make a private file owner-only");
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = path;
+}
+
+#[cfg(windows)]
+mod windows_acl {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl, TokenUser, ACCESS_ALLOWED_ACE, ACL,
+        ACL_REVISION, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// Every right on a file (`FILE_ALL_ACCESS`).
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+
+    /// Whether `path` is inside the current user's profile folder, which
+    /// Windows already keeps private to that user.
+    pub(super) fn inside_user_profile(path: &Path) -> bool {
+        let Some(profile) = std::env::var_os("USERPROFILE") else { return false };
+        match (std::fs::canonicalize(profile), std::fs::canonicalize(path)) {
+            (Ok(profile), Ok(path)) => path.starts_with(profile),
+            _ => false,
+        }
+    }
+
+    /// Replaces the file's access list with one entry: full control for the
+    /// account Celeste runs as. Inherited entries are cut off, so the
+    /// folder's permissions no longer reach it.
+    pub(super) fn owner_only(path: &Path) -> std::io::Result<()> {
+        // SAFETY: plain Win32 calls. Every buffer is sized from what Windows
+        // reports and outlives the calls that read it, the token handle is
+        // closed on every path, and the SID pointer points into `token_user`,
+        // which lives until the end of the function.
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut needed = 0u32;
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            // u64 storage keeps the buffer aligned for TOKEN_USER.
+            let mut token_user = vec![0u64; (needed as usize).div_ceil(8).max(1)];
+            let read = GetTokenInformation(
+                token,
+                TokenUser,
+                token_user.as_mut_ptr().cast(),
+                (token_user.len() * 8) as u32,
+                &mut needed,
+            );
+            CloseHandle(token);
+            if read == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let sid = (*(token_user.as_ptr() as *const TOKEN_USER)).User.Sid;
+
+            let acl_size = std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+                - std::mem::size_of::<u32>()
+                + GetLengthSid(sid) as usize;
+            let mut acl_buffer = vec![0u64; acl_size.div_ceil(8)];
+            let acl = acl_buffer.as_mut_ptr() as *mut ACL;
+            if InitializeAcl(acl, (acl_buffer.len() * 8) as u32, ACL_REVISION) == 0
+                || AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, sid) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let status = SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                acl,
+                std::ptr::null(),
+            );
+            if status != 0 {
+                return Err(std::io::Error::from_raw_os_error(status as i32));
+            }
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_locked_store_never_touches_the_real_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = EncryptedPrefs::open(dir.path(), "the-right-key");
+        real.put("discord.token", Some("super-secret-token"));
+        let before = std::fs::read_to_string(store_path(dir.path())).unwrap();
+
+        let locked = EncryptedPrefs::locked(dir.path(), "keyring locked".into());
+        assert_eq!(locked.get("discord.token"), None);
+        locked.put("discord.token", Some("replacement"));
+        locked.remove("discord.token");
+        assert_eq!(std::fs::read_to_string(store_path(dir.path())).unwrap(), before);
+        assert_eq!(EncryptedPrefs::open(dir.path(), "the-right-key").get("discord.token").as_deref(), Some("super-secret-token"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_secrets_are_readable_only_by_their_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_path(dir.path());
+        // A store left behind by an older version, readable by everyone.
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let prefs = EncryptedPrefs::open(dir.path(), "test-global-password");
+        prefs.put("discord.token", Some("super-secret-token"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let key_dir = tempfile::tempdir().unwrap();
+        // An override in the environment means no key file is written.
+        if std::env::var_os("CELESTE_GLOBAL_PW").is_none() && std::env::var_os("SCARLET_GLOBAL_PW").is_none() {
+            let _ = crate::settings::resolve_global_password(key_dir.path());
+            let key = key_dir.path().join("global-prefs.key");
+            let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
 
     #[test]
     fn round_trips_a_secret() {

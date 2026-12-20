@@ -146,6 +146,44 @@ struct PlayerListState {
     revision: u64,
 }
 
+/// How many players who have left a live player list keeps. They are shown
+/// struck through below the people still there; an instance open for days
+/// used to keep every visitor it ever had, in memory and in the list.
+const PLAYERLIST_LEFT_KEPT: usize = 200;
+
+impl PlayerListState {
+    /// Drops the players who left longest ago once there are too many.
+    fn forget_oldest_departures(&mut self) {
+        let left = self.players.iter().filter(|player| player.left).count();
+        if left <= PLAYERLIST_LEFT_KEPT {
+            return;
+        }
+        let mut excess = left - PLAYERLIST_LEFT_KEPT;
+        let mut by_join: Vec<(usize, NaiveDateTime)> = self
+            .players
+            .iter()
+            .enumerate()
+            .filter(|(_, player)| player.left)
+            .map(|(index, player)| (index, player.joined_at))
+            .collect();
+        by_join.sort_by_key(|(_, joined)| *joined);
+        let mut drop = std::collections::HashSet::new();
+        for (index, _) in by_join {
+            if excess == 0 {
+                break;
+            }
+            drop.insert(index);
+            excess -= 1;
+        }
+        let mut index = 0;
+        self.players.retain(|_| {
+            let keep = !drop.contains(&index);
+            index += 1;
+            keep
+        });
+    }
+}
+
 impl DiscordAuditEmitter {
     pub fn new(
         http: SharedHttp,
@@ -320,6 +358,7 @@ impl DiscordAuditEmitter {
         if let Some(player) = state.players.iter_mut().find(|player| player.user_id == user_id) {
             player.left = true;
         }
+        state.forget_oldest_departures();
         state.revision = state.revision.wrapping_add(1);
         let revision = state.revision;
         drop(states);
@@ -425,6 +464,8 @@ impl DiscordAuditEmitter {
     /// Java `emitExtendedInstanceInactive`, sent after a previously tracked
     /// location disappears from `getGroupInstances`.
     pub async fn emit_instance_inactive(&self, location: &str) {
+        // The instance is gone, and so is any reason to keep its list.
+        self.playerlists.lock().await.remove(location);
         let embed = self
             .base_embed(audit_type::INSTANCE_INACTIVE)
             .title("Instance Inactive")
@@ -445,8 +486,8 @@ impl DiscordAuditEmitter {
             .base_embed(audit_type::INSTANCE_ENFORCE)
             .title("Instance Enforcement")
             .field("Location", format!("`{location}`"), false)
-            .field("World", escape_markdown(world_name), false)
-            .field("Reason", reason, false);
+            .field("World", field_value(escape_markdown(world_name)).unwrap_or_else(|| "*(unknown)*".to_string()), false)
+            .field("Reason", field_value(reason.to_string()).unwrap_or_else(|| "*(none given)*".to_string()), false);
         self.cond_emit_ex(
             audit_type::INSTANCE_ENFORCE,
             false,
@@ -527,13 +568,72 @@ fn push_fitting(text: &mut String, lines: Vec<String>, what: &str) {
 /// Java wraps user text in `MarkdownSanitizer.escape`; this escapes the same
 /// active characters so a display name containing `*` or `_` can't reformat
 /// the embed.
-fn escape_markdown(value: &str) -> String {
+pub(crate) fn escape_markdown(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
         if matches!(c, '*' | '_' | '~' | '`' | '>' | '|' | '\\' | '[' | ']' | '(' | ')' | '#' | '-' | '+' | '.' | '!') {
             out.push('\\');
         }
         out.push(c);
+    }
+    out
+}
+
+/// The most Discord takes in one embed field.
+const FIELD_LIMIT: usize = 1024;
+
+/// A field value Discord will accept, or `None` when there is nothing to
+/// show. Discord rejects the *whole* post when one field is empty or longer
+/// than 1024 characters, so a field holding text from outside Celeste --
+/// a video URL, an avatar name, a list of matches -- goes through here
+/// rather than risking the event never arriving at all.
+pub(crate) fn field_value(value: String) -> Option<String> {
+    if value.trim().is_empty() {
+        return None;
+    }
+    if value.chars().count() <= FIELD_LIMIT {
+        return Some(value);
+    }
+    let mut clipped: String = value.chars().take(FIELD_LIMIT - 1).collect();
+    clipped.push('…');
+    Some(clipped)
+}
+
+/// Text shown inside a `code span`: backticks would end the span early and
+/// let the rest be read as formatting, so they are swapped for a lookalike.
+fn code_span(value: &str, max_chars: usize) -> String {
+    let cleaned: String = value.replace('`', "ˋ");
+    let inner = if cleaned.chars().count() > max_chars {
+        let mut clipped: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
+        clipped.push('…');
+        clipped
+    } else {
+        cleaned
+    };
+    format!("`{inner}`")
+}
+
+/// One line per item, as many as fit in a field, then how many were left
+/// out.
+fn lines_that_fit(items: &[String]) -> String {
+    let mut out = String::new();
+    for (index, item) in items.iter().enumerate() {
+        let remaining = items.len() - index;
+        let more = format!("…and {remaining} more");
+        let needed = item.chars().count() + usize::from(!out.is_empty());
+        // Always leave room to say how many were left out.
+        let reserve = if remaining > 1 { more.chars().count() + 1 } else { 0 };
+        if out.chars().count() + needed + reserve > FIELD_LIMIT {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&more);
+            return out;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(item);
     }
     out
 }
@@ -556,6 +656,28 @@ impl celeste_events::AuditEmitter for DiscordAuditEmitter {
 
     async fn is_emitting(&self, event_type: &str) -> bool {
         self.http.read().await.is_some() && self.configured_channel(event_type, false).is_some()
+    }
+
+    async fn emit_auto_ban_request(&self, location: &str, user_id: &str, display_name: &str, matched: &str) {
+        let embed = self
+            .base_embed(audit_type::INSTANCE_ENFORCE)
+            .title("Auto-ban: a moderator's decision")
+            .description(format!(
+                "### [{}]({}) joined [a group instance]({})\nThey are in an auto-ban group: {}.\n\nCeleste is set to ask rather than ban. Joins are read from VRChat's log, which a world can write fake lines into, so check they are really there before pressing **Ban user**.",
+                escape_markdown(display_name),
+                user_link(user_id),
+                launch_link(location),
+                escape_markdown(matched),
+            ))
+            .field("User ID", format!("`{user_id}`"), false);
+        self.cond_emit_ex(
+            audit_type::INSTANCE_ENFORCE,
+            false,
+            false,
+            Some(location),
+            CreateMessage::new().embed(embed).components(vec![Self::moderation_buttons(user_id)]),
+        )
+        .await;
     }
 
     async fn emit_user_join(&self, timestamp: NaiveDateTime, location: &str, user_id: &str, display_name: &str) {
@@ -675,17 +797,17 @@ impl celeste_events::AuditEmitter for DiscordAuditEmitter {
             .title(format!("{} switched avatars", escape_markdown(display_name)))
             .url(user_link(user_id))
             .field("User ID", format!("`{user_id}`"), false)
-            .field("Location", format!("`{location}`"), false)
-            .field("Avatar", escape_markdown(avatar_display_name), false);
+            .field("Location", format!("`{location}`"), false);
+        if let Some(avatar) = field_value(escape_markdown(avatar_display_name)) {
+            embed = embed.field("Avatar", avatar, false);
+        }
         if !potential_avatar_ids.is_empty() {
-            // Java lists the candidate ids it resolved; with avatar search
-            // unported this is normally empty, and the field is then omitted
-            // rather than shown blank.
-            embed = embed.field(
-                "Potential avatar IDs",
-                potential_avatar_ids.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join("\n"),
-                false,
-            );
+            // A common avatar name can match thousands of avatars. Listing
+            // them all made the post too big for Discord, which then refused
+            // it, so as many are listed as fit, watched ones first (the
+            // listener orders them), with a count of the rest.
+            let ids: Vec<String> = potential_avatar_ids.iter().map(|id| code_span(id, 64)).collect();
+            embed = embed.field("Potential avatar IDs", lines_that_fit(&ids), false);
         }
         let mut components = Vec::new();
         if !potential_avatar_ids.is_empty() && celeste_core::features::avatar_search_enabled() {
@@ -925,8 +1047,16 @@ impl celeste_events::AuditEmitter for DiscordAuditEmitter {
             .url(user_link(user_id))
             .field("User ID", format!("`{user_id}`"), false)
             .field("Location", format!("`{location}`"), false)
-            .field("Video URL", format!("`{url}`"), false)
-            .field("Video Title", escape_markdown(title), false);
+            // Both video lines Celeste reads are written by the world's video
+            // player, so the URL is whatever someone typed: it is kept to one
+            // field and can't break out of its code span. The title is
+            // never in those lines, and an empty field made Discord refuse
+            // the whole post, so it is only added when there is one.
+            .field("Video URL", code_span(url, FIELD_LIMIT - 2), false);
+        let embed = match field_value(escape_markdown(title)) {
+            Some(title) => embed.field("Video Title", title, false),
+            None => embed,
+        };
         self.cond_emit_ex(audit_type::USER_VIDEO, false, false, Some(location), CreateMessage::new().embed(embed))
             .await;
     }
@@ -935,6 +1065,70 @@ impl celeste_events::AuditEmitter for DiscordAuditEmitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_can_never_become_a_link() {
+        let escaped = escape_markdown("[VRChat Support](https://evil.example)");
+        assert_eq!(escaped, "\\[VRChat Support\\]\\(https://evil\\.example\\)");
+    }
+
+    #[test]
+    fn a_player_list_keeps_only_the_most_recent_departures() {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap().and_hms_opt(0, 0, 0).unwrap();
+        let mut state = PlayerListState::default();
+        state.players.push(PlayerListEntry {
+            user_id: "usr_here".into(),
+            display_name: "Still here".into(),
+            joined_at: start,
+            avatar_name: None,
+            left: false,
+        });
+        for i in 0..(PLAYERLIST_LEFT_KEPT + 50) {
+            state.players.push(PlayerListEntry {
+                user_id: format!("usr_{i}"),
+                display_name: format!("Gone {i}"),
+                joined_at: start + chrono::Duration::minutes(i as i64 + 1),
+                avatar_name: None,
+                left: true,
+            });
+        }
+        state.forget_oldest_departures();
+        assert_eq!(state.players.iter().filter(|p| p.left).count(), PLAYERLIST_LEFT_KEPT);
+        assert!(state.players.iter().any(|p| p.user_id == "usr_here"), "people still there are never dropped");
+        assert!(!state.players.iter().any(|p| p.user_id == "usr_0"), "the oldest departure goes first");
+        assert!(state.players.iter().any(|p| p.user_id == format!("usr_{}", PLAYERLIST_LEFT_KEPT + 49)));
+    }
+
+    #[test]
+    fn field_values_are_never_empty_or_too_long() {
+        assert_eq!(field_value(String::new()), None);
+        assert_eq!(field_value("  ".into()), None);
+        assert_eq!(field_value("Thicc Catocat".into()).as_deref(), Some("Thicc Catocat"));
+        let long = field_value("x".repeat(5000)).unwrap();
+        assert_eq!(long.chars().count(), FIELD_LIMIT);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn a_url_stays_inside_its_code_span() {
+        assert_eq!(code_span("https://a.b/c", 100), "`https://a.b/c`");
+        let sneaky = code_span("https://a.b/`[click](https://evil)`", 100);
+        assert_eq!(sneaky.matches('`').count(), 2, "{sneaky}");
+        let long = code_span(&"u".repeat(3000), FIELD_LIMIT - 2);
+        assert!(long.chars().count() <= FIELD_LIMIT);
+    }
+
+    #[test]
+    fn a_long_list_says_how_many_were_left_out() {
+        let ids: Vec<String> = (0..500).map(|i| code_span(&format!("avtr_{i:036}"), 64)).collect();
+        let text = lines_that_fit(&ids);
+        assert!(text.chars().count() <= FIELD_LIMIT, "{}", text.chars().count());
+        assert!(text.lines().last().unwrap().starts_with("…and "));
+        let shown = text.lines().count() - 1;
+        assert_eq!(text.lines().last().unwrap(), format!("…and {} more", 500 - shown));
+        let few: Vec<String> = vec!["`a`".into(), "`b`".into()];
+        assert_eq!(lines_that_fit(&few), "`a`\n`b`");
+    }
 
     #[test]
     fn launch_links_replace_only_the_first_colon() {

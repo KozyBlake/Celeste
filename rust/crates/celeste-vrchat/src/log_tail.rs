@@ -303,6 +303,19 @@ pub struct LogEvent {
     pub timestamp: NaiveDateTime,
     pub kind: LogEventKind,
 }
+/// An id from a log line, if it looks like one. VRChat's ids are letters,
+/// digits, `_` and `-` (`usr_…`, `avtr_…`, and the short ids of old
+/// accounts). The log is not only VRChat's to write: a world's scripts can
+/// add lines that look exactly like its own, and an "id" carrying a `/` or
+/// `..` would otherwise travel on into Discord buttons and API requests.
+/// A line whose id isn't plain is not believed at all.
+fn plain_id(id: &str) -> Option<String> {
+    let plain = !id.is_empty()
+        && id.len() <= 64
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    plain.then(|| id.to_string())
+}
+
 
 /// Port of `ScarletVRChatLogs.entry`/`entry_dtf`: splits a raw log line into
 /// (timestamp, level, text). VRChat's log line shape is
@@ -354,7 +367,7 @@ pub fn parse_entry_text(text: &str) -> Option<LogEventKind> {
         let id_end = rest.rfind(')')?;
         return Some(LogEventKind::UserAuthenticated {
             display_name: rest[..name_end].to_string(),
-            user_id: rest.get(name_end + 2..id_end)?.to_string(),
+            user_id: plain_id(rest.get(name_end + 2..id_end)?)?,
         });
     }
 
@@ -379,7 +392,7 @@ pub fn parse_entry_text(text: &str) -> Option<LogEventKind> {
                 // `get`, here and below: a display name is whatever its
                 // owner typed, and one whose last `)` comes before its last
                 // ` (` must be a line this parser declines, not a panic.
-                user_id: rest.get(oparen + 2..cparen)?.to_string(),
+                user_id: plain_id(rest.get(oparen + 2..cparen)?)?,
             });
         }
         if let Some(rest) = after_behaviour.strip_prefix("OnPlayerLeft ") {
@@ -390,7 +403,7 @@ pub fn parse_entry_text(text: &str) -> Option<LogEventKind> {
                 // `get`, here and below: a display name is whatever its
                 // owner typed, and one whose last `)` comes before its last
                 // ` (` must be a line this parser declines, not a panic.
-                user_id: rest.get(oparen + 2..cparen)?.to_string(),
+                user_id: plain_id(rest.get(oparen + 2..cparen)?)?,
             });
         }
         if let Some(rest) = after_behaviour.strip_prefix("Switching ") {
@@ -472,10 +485,10 @@ pub fn parse_entry_text(text: &str) -> Option<LogEventKind> {
             let rest = &after[cidx + ") created sharing pedestal for ".len()..];
             let sidx = rest.rfind(' ')?;
             return Some(LogEventKind::PlayerSpawnPedestal {
-                user_id: after.get(..oidx)?.to_string(),
+                user_id: plain_id(after.get(..oidx)?)?,
                 display_name: after.get(oidx + 2..cidx)?.to_string(),
                 content_type: rest[..sidx].to_string(),
-                content_id: rest[sidx + 1..].to_string(),
+                content_id: plain_id(&rest[sidx + 1..])?,
             });
         }
         return None;
@@ -485,9 +498,9 @@ pub fn parse_entry_text(text: &str) -> Option<LogEventKind> {
         if let Some(cidx) = after.rfind(") spawned sticker ") {
             let oidx = after.find(" (")?;
             return Some(LogEventKind::PlayerSpawnSticker {
-                user_id: after.get(..oidx)?.to_string(),
+                user_id: plain_id(after.get(..oidx)?)?,
                 display_name: after.get(oidx + 2..cidx)?.to_string(),
-                sticker_id: after[cidx + ") spawned sticker ".len()..].to_string(),
+                sticker_id: plain_id(&after[cidx + ") spawned sticker ".len()..])?,
             });
         }
         return None;
@@ -496,8 +509,8 @@ pub fn parse_entry_text(text: &str) -> Option<LogEventKind> {
     if let Some(after) = text.strip_prefix("[VRCProps] Prop ") {
         if let Some(cidx) = after.rfind(" spawned by ") {
             return Some(LogEventKind::PlayerSpawnProp {
-                prop_id: after[..cidx].to_string(),
-                user_id: after[cidx + " spawned by ".len()..].to_string(),
+                prop_id: plain_id(&after[..cidx])?,
+                user_id: plain_id(&after[cidx + " spawned by ".len()..])?,
             });
         }
         return None;
@@ -668,8 +681,13 @@ pub async fn tail_forever(app_data_dir: PathBuf, sender: mpsc::UnboundedSender<T
         let mut grew_while_live = false;
 
         loop {
+            // Whether this pass read the file successfully. Catch-up ends at
+            // the first *successful* read that reaches the end of the file;
+            // a failed read reached nothing.
+            let read_ok;
             match read_new_lines(&current_path, &mut position, might_contain_event) {
                 Ok((grew, lines)) => {
+                    read_ok = true;
                     if grew {
                         last_growth = std::time::Instant::now();
                         if !preamble {
@@ -738,13 +756,17 @@ pub async fn tail_forever(app_data_dir: PathBuf, sender: mpsc::UnboundedSender<T
                     }
                 }
                 Err(err) => {
+                    read_ok = false;
                     tracing::error!("Exception whilst tailing {}: {}", file_name_of(&current_path), err);
                 }
             }
 
             // Reaching the end of what was already on disk is the catch-up
-            // point: from here on, anything read is live.
-            if preamble {
+            // point: from here on, anything read is live. Declaring it after
+            // a *failed* read let a log that became readable later replay its
+            // old joins as live events -- announced, and eligible for the
+            // live-only automatic ban.
+            if preamble && read_ok {
                 preamble = false;
                 tracing::info!("Caught up with {}; now following it live", file_name_of(&current_path));
                 if sender.send(TailerEvent::CatchUp { file: Some(current_path.clone()) }).is_err() {
@@ -837,6 +859,51 @@ fn file_name_of(path: &Path) -> std::borrow::Cow<'_, str> {
 /// means a log of hundreds of megabytes, nearly all of it Unity chatter;
 /// reading it whole and then turning every line into its own string held
 /// several times the file's size in memory for a few dozen useful lines.
+/// The longest line kept. Every line Celeste reads is short; a world's
+/// scripts can write lines of any length, and one huge line was read whole
+/// into memory.
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// Reads one line, but never keeps more than [`MAX_LINE_BYTES`] of it.
+/// Returns the bytes consumed and whether the line ended (`\n` seen); an
+/// over-long line comes back empty but still consumed, so it is skipped.
+fn read_capped_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<(usize, bool)> {
+    let mut consumed = 0;
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if too_long {
+                line.clear();
+            }
+            return Ok((consumed, false));
+        }
+        let (taken, ended) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(at) => (at + 1, true),
+            None => (available.len(), false),
+        };
+        if !too_long {
+            if line.len() + taken > MAX_LINE_BYTES {
+                // Too long to be anything Celeste reads: stop keeping it,
+                // but carry on to its end.
+                too_long = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(&available[..taken]);
+            }
+        }
+        reader.consume(taken);
+        consumed += taken;
+        if ended {
+            if too_long {
+                line.clear();
+                line.push(b'\n');
+            }
+            return Ok((consumed, true));
+        }
+    }
+}
+
 fn read_new_lines(
     path: &Path,
     position: &mut u64,
@@ -853,19 +920,23 @@ fn read_new_lines(
         return Ok((false, Vec::new()));
     }
 
-    file.seek(SeekFrom::Start(*position))?;
+    // Work on a copy and commit it only once the whole batch has been read.
+    // Advancing `position` line by line meant an error part-way through
+    // returned nothing but kept the advance, so those lines were never read.
+    let mut next_position = *position;
+    file.seek(SeekFrom::Start(next_position))?;
     let mut reader = std::io::BufReader::with_capacity(1 << 16, file);
     let mut lines = Vec::new();
     let mut line = Vec::new();
     let mut grew = false;
     loop {
         line.clear();
-        let read = reader.read_until(b'\n', &mut line)?;
-        if read == 0 || line.last() != Some(&b'\n') {
+        let (read, ended) = read_capped_line(&mut reader, &mut line)?;
+        if read == 0 || !ended {
             // End of file, or a line VRChat has not finished writing.
             break;
         }
-        *position += read as u64;
+        next_position += read as u64;
         grew = true;
         let mut end = line.len() - 1;
         if end > 0 && line[end - 1] == b'\r' {
@@ -876,6 +947,7 @@ fn read_new_lines(
             lines.push(text.into_owned());
         }
     }
+    *position = next_position;
     Ok((grew, lines))
 }
 
@@ -1003,6 +1075,14 @@ mod tests {
     fn a_display_name_with_stray_brackets_is_declined_rather_than_crashing() {
         // No `(usr_...)` suffix, and the name's last `)` precedes its ` (`.
         assert_eq!(parse_entry_text("[Behaviour] OnPlayerJoined a) (b"), None);
+        // A world can write log lines; an id that is really a path is refused.
+        assert_eq!(parse_entry_text("[Behaviour] OnPlayerJoined Fake (usr_a/../../groups/grp_x)"), None);
+        assert_eq!(parse_entry_text("[Behaviour] OnPlayerLeft Fake (usr_a?x=1)"), None);
+        assert_eq!(parse_entry_text("[VRCProps] Prop prop_x spawned by usr_a/.."), None);
+        assert_eq!(
+            parse_entry_text("[Behaviour] OnPlayerJoined Old Account (8JoV9XEdpo)"),
+            Some(LogEventKind::PlayerJoined { display_name: "Old Account".into(), user_id: "8JoV9XEdpo".into() })
+        );
         assert_eq!(parse_entry_text("[Behaviour] OnPlayerLeft a) (b"), None);
         assert_eq!(parse_entry_text("User Authenticated: a) (b"), None);
         assert_eq!(parse_entry_text("[StickersManager] User x) spawned sticker a (b"), None);
@@ -1252,6 +1332,49 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
     }
 
+    /// A log Celeste cannot read at first, then can, must still replay its
+    /// old lines as history. Catch-up used to be declared after the failed
+    /// read, so the old join below came through as a live event.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_first_read_does_not_end_catch_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("output_log_2026-01-01_00-00-00.txt");
+        std::fs::write(
+            &log_path,
+            "2026.01.01 00:00:01 Debug      -  [Behaviour] OnPlayerJoined Preexisting (usr_9)\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&log_path).is_ok() {
+            return; // running as root: permissions cannot make it unreadable
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(tail_forever(dir.path().to_path_buf(), tx));
+        let init = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(init, TailerEvent::Init { file: log_path.clone() });
+        // Let at least one read fail before the file becomes readable.
+        tokio::time::sleep(POLL_INTERVAL * 2).await;
+        std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut saw_catch_up_first = false;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap() {
+                TailerEvent::CatchUp { .. } => saw_catch_up_first = true,
+                TailerEvent::Entry(entry) => {
+                    assert!(!saw_catch_up_first, "catch-up was declared before the history was read");
+                    assert!(entry.preamble, "a line that was already on disk is history, not live");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drop(rx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
+
     /// Java's tailer thread reports `catchUp(null)` and stops with the
     /// "does not seem to be installed" warning when VRChat's app-data
     /// directory doesn't exist at all. Consumers rely on that single
@@ -1297,6 +1420,21 @@ mod tests {
         assert_eq!(resolve(APP_DATA_TEMP_RELATIVE), root);
         assert_eq!(resolve("AppData/LocalLow/VRChat/VRChat/crash"), root.join("crash"));
         std::env::remove_var("SCARLET_VRC_APPDATA_DIR");
+    }
+
+    #[test]
+    fn an_enormous_line_is_skipped_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output_log.txt");
+        let mut contents = String::from("first\n");
+        contents.push_str(&"x".repeat(MAX_LINE_BYTES * 2));
+        contents.push_str("\nlast\n");
+        std::fs::write(&path, &contents).unwrap();
+        let mut position = 0;
+        let (grew, lines) = read_new_lines(&path, &mut position, |line| !line.is_empty()).unwrap();
+        assert!(grew);
+        assert_eq!(lines, vec!["first".to_string(), "last".to_string()]);
+        assert_eq!(position, contents.len() as u64);
     }
 
     #[test]

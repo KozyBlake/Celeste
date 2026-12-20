@@ -38,6 +38,18 @@ fn encode_query(value: &str) -> String {
     out
 }
 
+/// Whether `location` is shaped like a VRChat instance location
+/// (`wrld_…:12345~group(grp_…)~region(us)`) and nothing more. It is pasted
+/// into a `vrchat://` link, where a `&` or `?` would add launch options of
+/// its own, so anything outside the characters a location uses is refused.
+pub fn is_launchable_location(location: &str) -> bool {
+    crate::managed_clients::split_location(location).is_some()
+        && location.len() <= 512
+        && location
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '~' | '(' | ')' | '.'))
+}
+
 pub fn build_launch_uri(location: &str, secure_name: Option<&str>) -> String {
     // Keep Java's established ref value; VRChat may use it as an external
     // launch allow-list/telemetry identifier rather than visible branding.
@@ -146,11 +158,38 @@ pub fn stop_profile(profile: u32) -> io::Result<()> {
 /// A cold VRChat start goes through Steam and EAC, so this is generous.
 const LAUNCH_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 const LAUNCH_CONFIRM_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+/// Steam and VRChat are the user's programs, not Celeste's: they get the
+/// file creation mask the user had, not the owner-only one Celeste sets for
+/// itself ([`celeste_core::file_privacy`]). Matters when Celeste is what
+/// starts Steam, which then runs everything else.
+fn give_back_the_users_umask(command: &mut Command) {
+    #[cfg(unix)]
+    if let Some(mask) = celeste_core::file_privacy::original_umask() {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: umask is async-signal-safe and touches nothing but the
+        // child's own creation mask.
+        unsafe {
+            command.pre_exec(move || {
+                libc::umask(mask as libc::mode_t);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
 
 /// Cold-launches desktop-mode VRChat into `location`. This intentionally
 /// mirrors Java's quit-and-relaunch behavior: VRChat exposes no prompt-free
 /// way for an external tool to move an already-running client in place.
 pub fn launch_desktop(profile: u32, location: &str, secure_name: Option<&str>) -> std::io::Result<()> {
+    if !is_launchable_location(location) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to launch VRChat into `{location}`: it is not shaped like an instance location"),
+        ));
+    }
     if profile_is_running(profile) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -171,7 +210,9 @@ pub fn launch_desktop(profile: u32, location: &str, secure_name: Option<&str>) -
     // Steam's direct applaunch form preserves every debug/deep-link arg on
     // Linux and is also usable when Steam is available in PATH on Windows.
     for executable in steam_candidates() {
-        let Ok(mut child) = Command::new(&executable)
+        let mut command = Command::new(&executable);
+        give_back_the_users_umask(&mut command);
+        let Ok(mut child) = command
             .arg("-applaunch")
             .arg(crate::log_tail::VRCHAT_APP_ID)
             .args(&args)
@@ -252,6 +293,17 @@ fn steam_candidates() -> Vec<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_instance_shaped_locations_are_launched() {
+        assert!(super::is_launchable_location(
+            "wrld_0ebc959b-d11e-44fc-aff0-b17d8e71d37d:09580~group(grp_11111111-1111-1111-1111-111111111111)~groupAccessType(members)~region(us)"
+        ));
+        assert!(!super::is_launchable_location("wrld_x:1&attach=1"));
+        assert!(!super::is_launchable_location("wrld_x:1?x"));
+        assert!(!super::is_launchable_location("wrld_x:1 --other"));
+        assert!(!super::is_launchable_location("not-a-location"));
+    }
+
     use super::*;
 
     #[test]

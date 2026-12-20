@@ -16,13 +16,19 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub async fn download_public(mut url: reqwest::Url, limit: usize) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(celeste_core::identity::user_agent())
-        .build()
-        .map_err(|err| err.to_string())?;
     for _ in 0..=5 {
-        validate_public_url(&url).await?;
+        // The request goes to the address that was checked, never to a
+        // second lookup of the name. Checking one lookup and connecting by
+        // another let a hostile DNS server answer "public" for the check
+        // and an address on the local network for the download.
+        let addresses = public_addresses(&url).await?;
+        let host = url.host_str().unwrap_or_default().to_string();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(celeste_core::identity::user_agent())
+            .resolve_to_addrs(&host, &addresses)
+            .build()
+            .map_err(|err| err.to_string())?;
         let mut response = client
             .get(url.clone())
             .header(reqwest::header::ACCEPT, "image/gif,text/html;q=0.5")
@@ -60,6 +66,11 @@ pub async fn download_public(mut url: reqwest::Url, limit: usize) -> Result<Vec<
 }
 
 pub async fn validate_public_url(url: &reqwest::Url) -> Result<(), String> {
+    public_addresses(url).await.map(|_| ())
+}
+
+/// The addresses `url` resolves to, all of them public, or why not.
+async fn public_addresses(url: &reqwest::Url) -> Result<Vec<std::net::SocketAddr>, String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err("only HTTP(S) URLs are accepted".into());
     }
@@ -72,15 +83,14 @@ pub async fn validate_public_url(url: &reqwest::Url) -> Result<(), String> {
     let port = url
         .port_or_known_default()
         .ok_or_else(|| "URL has no usable port".to_string())?;
-    let addresses: Vec<IpAddr> = tokio::net::lookup_host((host, port))
+    let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|err| format!("could not resolve host: {err}"))?
-        .map(|address| address.ip())
         .collect();
-    if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(*address)) {
+    if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
         return Err("URL resolves to a non-public address".into());
     }
-    Ok(())
+    Ok(addresses)
 }
 
 pub fn is_public_ip(address: IpAddr) -> bool {
@@ -122,6 +132,11 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
 /// import), with the same guarantees as [`download_public`].
 pub async fn download_public_text(url: &str, limit: usize) -> Result<String, String> {
     let parsed = reqwest::Url::parse(url).map_err(|err| format!("not a valid URL: {err}"))?;
+    // What this fetches is data Celeste acts on (a watched-groups list),
+    // and anything on the network path can rewrite a plain http answer.
+    if parsed.scheme() != "https" {
+        return Err("only https:// addresses are accepted: a plain http download can be altered on the way".into());
+    }
     let bytes = download_public(parsed, limit).await?;
     String::from_utf8(bytes).map_err(|_| "response was not valid UTF-8 text".to_string())
 }

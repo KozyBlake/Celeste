@@ -57,6 +57,15 @@ pub trait AuditEmitter: Send + Sync {
     /// poller to wake.
     fn audit_entry_expected(&self) {}
 
+    /// Asks a moderator to ban someone an auto-ban group matched, with a
+    /// Ban button, instead of Celeste banning them itself. Only sent when
+    /// the "ask a moderator" setting is on.
+    ///
+    /// Default is a no-op; the listener checks `is_emitting` for the
+    /// enforcement channel first and says locally when nothing will be
+    /// posted.
+    async fn emit_auto_ban_request(&self, _location: &str, _user_id: &str, _display_name: &str, _matched: &str) {}
+
     async fn emit_user_join(&self, timestamp: NaiveDateTime, location: &str, user_id: &str, display_name: &str);
     async fn emit_user_leave(&self, timestamp: NaiveDateTime, location: &str, user_id: &str, display_name: &str);
     /// A low-rank account that left within seconds of joining. `summary`
@@ -188,9 +197,9 @@ pub trait TtsSink: Send + Sync {
     /// Play the bundled nuisance-rank alarm tone, then speak `text`
     /// (`submitNuisanceJoinAlert`).
     fn speak_after_nuisance_alert(&self, marker: &str, text: &str);
-    /// Play the bundled mixed-character-name alert, then speak the
-    /// catalogue's standard warning (`submitMixedCharacterNameJoinAlert`).
-    fn speak_mixed_character_name_alert(&self, marker: &str);
+    /// Play the bundled mixed-character-name alert, then speak `text`: the
+    /// combined join call-out for an account whose name mixes alphabets.
+    fn speak_mixed_character_name_alert(&self, marker: &str, text: &str);
 }
 
 /// Used when TTS is unavailable (headless, no speech engine installed).
@@ -200,7 +209,7 @@ pub struct NoopTts;
 impl TtsSink for NoopTts {
     fn speak(&self, _marker: &str, _text: &str) {}
     fn speak_after_nuisance_alert(&self, _marker: &str, _text: &str) {}
-    fn speak_mixed_character_name_alert(&self, _marker: &str) {}
+    fn speak_mixed_character_name_alert(&self, _marker: &str, _text: &str) {}
 }
 
 

@@ -43,7 +43,7 @@ pub fn register() -> CreateCommand {
 
 pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
     let Some(list) = ({ ctx.data.read().await.get::<crate::data::StaffListKey>().cloned() }) else {
-        super::defer(ctx, command).await?;
+        super::defer_private(ctx, command).await?;
         return super::reply_ephemeral(ctx, command, "The staff list is not available.").await;
     };
     run_generic(ctx, command, list, "staff").await
@@ -103,7 +103,10 @@ pub(crate) async fn run_generic(
     list: Arc<StaffList>,
     info_name: &str,
 ) -> serenity::Result<()> {
-    super::defer(ctx, command).await?;
+    // Private, like every reply here: the listing names your staff (and,
+    // for the secret staff list, who may read whose moderation history),
+    // and it used to be posted for the whole channel to see.
+    super::defer_private(ctx, command).await?;
 
     let options = command.data.options();
     let Some(subcommand) = options.first() else {
@@ -179,7 +182,7 @@ async fn run_list(ctx: &Context, command: &CommandInteraction, sub_options: &[Re
     }
 
     let heading = format!("### {info_name} list", info_name = capitalize(info_name));
-    super::send_pages(
+    super::send_pages_private(
         ctx,
         command,
         super::paginate_entries(&lines, super::entries_per_page(sub_options), "\n", Some(&heading)),
@@ -221,30 +224,31 @@ async fn run_add(
             return super::reply_ephemeral(ctx, command, &format!("No VRChat user found with id {user_id} ({err})")).await;
         }
     };
+    let display_name_md = crate::events::audit_emitter::escape_markdown(&display_name);
 
     let mut lines = Vec::new();
 
     if let Some(discord_user) = discord_user {
         if let Some(celeste_data) = { ctx.data.read().await.get::<crate::data::CelesteDataKey>().cloned() } {
             celeste_data.link_id_to_snowflake(user_id, &discord_user.id.to_string());
-            lines.push(format!("Associating {} with VRChat user [{display_name}](<https://vrchat.com/home/user/{user_id}>)", discord_user.mention()));
+            lines.push(format!("Associating {} with VRChat user [{display_name_md}](<https://vrchat.com/home/user/{user_id}>)", discord_user.mention()));
         }
     }
 
     if !list.add_id(user_id) {
-        lines.push(format!("VRChat user [{display_name}](<https://vrchat.com/home/user/{user_id}>) is already on the {info_name} list"));
+        lines.push(format!("VRChat user [{display_name_md}](<https://vrchat.com/home/user/{user_id}>) is already on the {info_name} list"));
     } else {
-        lines.push(format!("Adding VRChat user [{display_name}](<https://vrchat.com/home/user/{user_id}>) to the {info_name} list"));
+        lines.push(format!("Adding VRChat user [{display_name_md}](<https://vrchat.com/home/user/{user_id}>) to the {info_name} list"));
     }
 
     if let Some(role_id) = role_id {
         let member = context.client.get_group_member(&context.group_id, user_id).await.ok().flatten();
         let already_has_role = member_already_has_role(member.as_ref().map(|m| m.role_ids.as_slice()), role_id);
         if already_has_role {
-            lines.push(format!("VRChat user [{display_name}](<https://vrchat.com/home/user/{user_id}>) already has the role `{role_id}`"));
+            lines.push(format!("VRChat user [{display_name_md}](<https://vrchat.com/home/user/{user_id}>) already has the role `{role_id}`"));
         } else {
             match context.client.add_group_member_role(&context.group_id, user_id, role_id).await {
-                Ok(_) => lines.push(format!("Adding the role `{role_id}` to [{display_name}](<https://vrchat.com/home/user/{user_id}>)")),
+                Ok(_) => lines.push(format!("Adding the role `{role_id}` to [{display_name_md}](<https://vrchat.com/home/user/{user_id}>)")),
                 Err(err) => lines.push(format!("Failed to add the role `{role_id}`: {err}")),
             }
         }
@@ -295,11 +299,12 @@ async fn run_delete(
         },
         None => user_id.to_string(),
     };
+    let display_name_md = crate::events::audit_emitter::escape_markdown(&display_name);
 
     if !list.remove_id(user_id) {
-        lines.push(format!("VRChat user [{display_name}](<https://vrchat.com/home/user/{user_id}>) is not on the {info_name} list"));
+        lines.push(format!("VRChat user [{display_name_md}](<https://vrchat.com/home/user/{user_id}>) is not on the {info_name} list"));
     } else {
-        lines.push(format!("Removing VRChat user [{display_name}](<https://vrchat.com/home/user/{user_id}>) from the {info_name} list"));
+        lines.push(format!("Removing VRChat user [{display_name_md}](<https://vrchat.com/home/user/{user_id}>) from the {info_name} list"));
     }
 
     if let Some(role_id) = role_id {
@@ -316,10 +321,10 @@ async fn run_delete(
         let member = context.client.get_group_member(&context.group_id, user_id).await.ok().flatten();
         let already_lacks_role = member_already_lacks_role(member.as_ref().map(|m| m.role_ids.as_slice()), role_id);
         if already_lacks_role {
-            lines.push(format!("VRChat user [{display_name}](<https://vrchat.com/home/user/{user_id}>) already lacks the role `{role_id}`"));
+            lines.push(format!("VRChat user [{display_name_md}](<https://vrchat.com/home/user/{user_id}>) already lacks the role `{role_id}`"));
         } else {
             match context.client.remove_group_member_role(&context.group_id, user_id, role_id).await {
-                Ok(_) => lines.push(format!("Removing the role `{role_id}` from [{display_name}](<https://vrchat.com/home/user/{user_id}>)")),
+                Ok(_) => lines.push(format!("Removing the role `{role_id}` from [{display_name_md}](<https://vrchat.com/home/user/{user_id}>)")),
                 Err(err) => lines.push(format!("Failed to remove the role `{role_id}`: {err}")),
             }
         }

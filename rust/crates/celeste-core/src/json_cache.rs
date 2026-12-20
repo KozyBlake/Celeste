@@ -58,7 +58,22 @@ const DEFAULT_MAX_ENTRIES: usize = 1024;
 /// a file somewhere other than the directory it is meant to live in, so it
 /// is treated as an id nothing is stored under.
 pub(crate) fn is_plain_file_name(id: &str) -> bool {
-    !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\'])
+    // Besides the path separators: `:` opens a hidden alternate stream on
+    // Windows, control characters have no business in a file name, and
+    // Windows reserves device names such as CON and NUL whatever their
+    // extension, so `CON.json` is not a file there at all.
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let stem = id.split('.').next().unwrap_or(id);
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id.len() <= 128
+        && !id.contains(['/', '\\', ':'])
+        && !id.chars().any(char::is_control)
+        && !RESERVED.iter().any(|name| stem.eq_ignore_ascii_case(name))
 }
 
 #[derive(Clone)]
@@ -357,6 +372,15 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_plain_file_names_are_used_for_records() {
+        assert!(is_plain_file_name("usr_849ac025-7f46-4645-b23a-ac52fd13dfac"));
+        assert!(is_plain_file_name("8JoV9XEdpo"));
+        for bad in ["", ".", "..", "a/b", "a\\b", "usr_x:stream", "CON", "nul", "COM1.json", "a\nb"] {
+            assert!(!is_plain_file_name(bad), "{bad:?}");
+        }
+    }
+
     /// Guards the deliberate deviation documented in `get_entry_impl`: an
     /// in-memory entry that is older than `min_epoch` must not satisfy the
     /// read, so `ALWAYS_FETCH` really does always miss.

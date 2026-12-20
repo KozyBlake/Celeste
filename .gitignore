@@ -102,3 +102,23 @@ home/
 
 # Hand-shipped test builds
 celeste-testing*
+
+# Built Celeste programs. Builds go on the Releases page, not in the repo:
+# a binary here is downloaded by every clone, forever.
+/celeste
+/celeste-0.*
+/celeste-managed
+/celeste-nativetls
+
+# More runtime data. The staff-names file sits beside staff_list.json;
+# set-aside unreadable records, snapshots and quarantined secrets can hold
+# real moderation data or encrypted logins, so none of them is committed.
+staff_list.names.json
+discord_perms.json
+pending_moderation_actions.json
+*.unreadable-*
+secure-prefs.snapshot-*.json
+secure-prefs.quarantine-*.b64
+# Says the key to the saved logins is in the system keyring (no secret in it).
+global-prefs.keyring
+secret_staff_list.names.json

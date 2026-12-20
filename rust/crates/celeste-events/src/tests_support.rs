@@ -109,6 +109,9 @@ impl crate::AuditEmitter for RecordingEmitter {
     async fn is_emitting(&self, _event_type: &str) -> bool {
         true
     }
+    async fn emit_auto_ban_request(&self, _l: &str, u: &str, _d: &str, m: &str) {
+        self.record(format!("auto_ban_request:{u}:{m}"));
+    }
     async fn emit_user_join(&self, _t: NaiveDateTime, _l: &str, u: &str, _d: &str) {
         self.record(format!("user_join:{u}"));
     }
@@ -175,7 +178,7 @@ impl crate::TtsSink for RecordingTts {
     fn speak_after_nuisance_alert(&self, _marker: &str, text: &str) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).push(format!("[nuisance chime] {text}"));
     }
-    fn speak_mixed_character_name_alert(&self, _marker: &str) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push("[mixed-name alert]".to_string());
+    fn speak_mixed_character_name_alert(&self, _marker: &str, text: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(format!("[mixed-name alert] {text}"));
     }
 }

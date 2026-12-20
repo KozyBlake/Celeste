@@ -209,6 +209,15 @@ impl AutoCloseTracker {
             self.idle_since = None;
             return false;
         }
+        // A roster that does not even contain Celeste's own account is not a
+        // roster of this instance -- typically the table was cleared with
+        // Tools -> Clear current instance while everyone was still there.
+        // Counting that as "nobody here" once hard-closed an occupied
+        // instance. Wait for a trustworthy roster instead.
+        if !active_player_ids.iter().any(|id| id == self_user_id) {
+            self.idle_since = None;
+            return false;
+        }
         let Some(idle_since) = self.idle_since else {
             self.idle_since = Some(now);
             return false;
@@ -250,7 +259,8 @@ async fn maybe_auto_close_bot_instance(
         return;
     }
     // Java performs one final roster check immediately before acting.
-    if ui.active_player_ids().iter().any(|id| id != &self_user_id) {
+    let final_roster = ui.active_player_ids();
+    if final_roster.iter().any(|id| id != &self_user_id) || !final_roster.iter().any(|id| id == &self_user_id) {
         tracker.idle_since = None;
         return;
     }
@@ -260,6 +270,29 @@ async fn maybe_auto_close_bot_instance(
         return;
     };
     let world_name = instance.world_name.as_deref().unwrap_or(world_id);
+    // The roster above comes from the VRChat log, and a world's scripts can
+    // write lines into that log that look exactly like VRChat's own, leaves
+    // included. VRChat's servers know who is really there, so their count
+    // has the last word: closing kicks everyone, and must never rest on the
+    // log alone. No answer means no close.
+    match client.get_instance(world_id, instance_id).await {
+        Ok(details) if server_count_allows_close(details.user_count) => {}
+        Ok(details) => {
+            tracing::warn!(
+                location = instance.location,
+                world_name,
+                server_count = ?details.user_count,
+                "Auto-close held back: VRChat reports other players in the instance, though the log shows only Celeste. The world may be writing fake leave lines."
+            );
+            tracker.idle_since = None;
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(%error, location = instance.location, "Auto-close held back: could not confirm the player count with VRChat");
+            tracker.idle_since = None;
+            return;
+        }
+    }
     match client.close_instance(world_id, instance_id, Some(true), None).await {
         Ok(_) => {
             let reason = format!("Auto-closed: idle ({minutes} min, bot only)");
@@ -271,6 +304,12 @@ async fn maybe_auto_close_bot_instance(
         }
     }
     tracker.reset();
+}
+
+/// Whether VRChat's own player count lets an instance be closed: only the
+/// bot itself may be in it. An unknown count is not permission.
+fn server_count_allows_close(user_count: Option<i64>) -> bool {
+    matches!(user_count, Some(count) if count <= 1)
 }
 
 fn concrete_location_parts(location: &str) -> Option<(&str, &str)> {
@@ -361,6 +400,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_vrchats_own_count_of_one_allows_closing() {
+        assert!(server_count_allows_close(Some(1)));
+        assert!(server_count_allows_close(Some(0)));
+        assert!(!server_count_allows_close(Some(2)), "someone else is really there");
+        assert!(!server_count_allows_close(None), "an unknown count is not permission");
+    }
+
+    #[test]
     fn world_policy_takes_precedence_over_age_policy_like_java() {
         let list = vec!["wrld_allowed".to_string()];
         assert_eq!(
@@ -417,9 +464,10 @@ mod tests {
     fn changing_location_restarts_the_idle_timer() {
         let mut tracker = AutoCloseTracker::default();
         let start = Utc::now();
-        assert!(!tracker.observe("wrld_1:one", "usr_self", &[], 1, start));
-        assert!(!tracker.observe("wrld_1:two", "usr_self", &[], 1, start + Duration::minutes(2)));
-        assert!(tracker.observe("wrld_1:two", "usr_self", &[], 1, start + Duration::minutes(3)));
+        let alone = ["usr_self".to_string()];
+        assert!(!tracker.observe("wrld_1:one", "usr_self", &alone, 1, start));
+        assert!(!tracker.observe("wrld_1:two", "usr_self", &alone, 1, start + Duration::minutes(2)));
+        assert!(tracker.observe("wrld_1:two", "usr_self", &alone, 1, start + Duration::minutes(3)));
         assert_eq!(concrete_location_parts("wrld_1:two~group(grp_1)"), Some(("wrld_1", "two~group(grp_1)")));
         assert_eq!(concrete_location_parts("wrld_1"), None);
     }
@@ -437,5 +485,17 @@ mod tests {
             Some("wrld_1:new")
         );
         assert_eq!(newly_opened_location(&known, &known, None), None);
+    }
+
+    /// Clearing the table leaves it empty while everyone is still in the
+    /// instance. That is not "only Celeste is here", and it must never
+    /// count towards closing the instance.
+    #[test]
+    fn a_cleared_roster_never_counts_as_an_empty_instance() {
+        let mut tracker = AutoCloseTracker::default();
+        let start = Utc::now();
+        assert!(!tracker.observe("wrld_1:one", "usr_self", &[], 1, start));
+        assert!(!tracker.observe("wrld_1:one", "usr_self", &[], 1, start + Duration::minutes(61)));
+        assert_eq!(tracker.idle_since, None, "no idle time accrues while the roster is untrustworthy");
     }
 }

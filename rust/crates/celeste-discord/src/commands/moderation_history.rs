@@ -127,6 +127,7 @@ pub async fn run_query_target(ctx: &Context, command: &CommandInteraction) -> se
         }
     };
     let display_name = user.display_name.unwrap_or_else(|| vrc_id.clone());
+    let display_name_md = crate::events::audit_emitter::escape_markdown(&display_name);
     let to = Utc::now();
     let from = to - Duration::days(days_back);
     let entries = match context
@@ -142,7 +143,7 @@ pub async fn run_query_target(ctx: &Context, command: &CommandInteraction) -> se
             return super::reply_ephemeral(
                 ctx,
                 command,
-                &format!("Error querying audit target history for [{display_name}](<https://vrchat.com/home/user/{vrc_id}>) ({vrc_id}): {err}"),
+                &format!("Error querying audit target history for [{display_name_md}](<https://vrchat.com/home/user/{vrc_id}>) ({vrc_id}): {err}"),
             )
             .await;
         }
@@ -151,7 +152,7 @@ pub async fn run_query_target(ctx: &Context, command: &CommandInteraction) -> se
         return super::reply_ephemeral(
             ctx,
             command,
-            &format!("No audit target history for [{display_name}](<https://vrchat.com/home/user/{vrc_id}>) ({vrc_id})"),
+            &format!("No audit target history for [{display_name_md}](<https://vrchat.com/home/user/{vrc_id}>) ({vrc_id})"),
         )
         .await;
     }
@@ -160,7 +161,7 @@ pub async fn run_query_target(ctx: &Context, command: &CommandInteraction) -> se
     let requester = command.user.id.to_string();
     let redact_target = should_redact(ctx, &requester, &vrc_id).await;
     let mut lines = vec![format!(
-        "VRChat audit target history for [{display_name}](<https://vrchat.com/home/user/{vrc_id}>):"
+        "VRChat audit target history for [{display_name_md}](<https://vrchat.com/home/user/{vrc_id}>):"
     )];
     if let Some(snowflake) = celeste_data
         .as_ref()
@@ -251,6 +252,7 @@ pub async fn run_query_actor(ctx: &Context, command: &CommandInteraction) -> ser
         }
     };
     let display_name = user.display_name.unwrap_or_else(|| vrc_id.clone());
+    let display_name_md = crate::events::audit_emitter::escape_markdown(&display_name);
     if should_redact(ctx, &command.user.id.to_string(), &vrc_id).await {
         return no_actor_history(ctx, command, &display_name, &vrc_id).await;
     }
@@ -269,7 +271,7 @@ pub async fn run_query_actor(ctx: &Context, command: &CommandInteraction) -> ser
             return super::reply_ephemeral(
                 ctx,
                 command,
-                &format!("Error querying audit actor history for [{display_name}](<https://vrchat.com/home/user/{vrc_id}>) ({vrc_id}): {err}"),
+                &format!("Error querying audit actor history for [{display_name_md}](<https://vrchat.com/home/user/{vrc_id}>) ({vrc_id}): {err}"),
             )
             .await;
         }
@@ -279,7 +281,7 @@ pub async fn run_query_actor(ctx: &Context, command: &CommandInteraction) -> ser
     }
     let celeste_data = { ctx.data.read().await.get::<CelesteDataKey>().cloned() };
     let mut lines = vec![format!(
-        "VRChat audit actor history for [{display_name}](<https://vrchat.com/home/user/{vrc_id}>):"
+        "VRChat audit actor history for [{display_name_md}](<https://vrchat.com/home/user/{vrc_id}>):"
     )];
     if let Some(snowflake) = celeste_data
         .as_ref()
@@ -319,7 +321,10 @@ async fn no_actor_history(
     super::reply_ephemeral(
         ctx,
         command,
-        &format!("No audit actor history for [{display_name}](<https://vrchat.com/home/user/{vrc_id}>) ({vrc_id})"),
+        &format!(
+            "No audit actor history for [{}](<https://vrchat.com/home/user/{vrc_id}>) ({vrc_id})",
+            crate::events::audit_emitter::escape_markdown(display_name)
+        ),
     )
     .await
 }
@@ -345,11 +350,12 @@ pub async fn run_actor_summary(
         }
     };
     let display_name = user.display_name.unwrap_or_else(|| vrc_id.clone());
+    let display_name_md = crate::events::audit_emitter::escape_markdown(&display_name);
     if should_redact(ctx, &command.user.id.to_string(), &vrc_id).await {
         return super::reply_ephemeral(
             ctx,
             command,
-            &format!("No audit actor summary for [{display_name}](<https://vrchat.com/home/user/{vrc_id}>) ({vrc_id})"),
+            &format!("No audit actor summary for [{display_name_md}](<https://vrchat.com/home/user/{vrc_id}>) ({vrc_id})"),
         )
         .await;
     }
@@ -379,7 +385,7 @@ pub async fn run_actor_summary(
     }
     let celeste_data = { ctx.data.read().await.get::<CelesteDataKey>().cloned() };
     let mut lines = vec![format!(
-        "VRChat audit actor summary for [{display_name}](<https://vrchat.com/home/user/{vrc_id}>):"
+        "VRChat audit actor summary for [{display_name_md}](<https://vrchat.com/home/user/{vrc_id}>):"
     )];
     if let Some(snowflake) = celeste_data.and_then(|data| data.user_metadata_get_snowflake(&vrc_id))
     {
@@ -414,6 +420,7 @@ pub async fn run_moderation_log(
         }
     };
     let display_name = user.display_name.unwrap_or_else(|| vrc_id.clone());
+    let display_name_md = crate::events::audit_emitter::escape_markdown(&display_name);
     let data = { ctx.data.read().await.get::<CelesteDataKey>().cloned() };
     let Some(data) = data else {
         return super::reply_ephemeral(ctx, command, "Celeste data is not available.").await;
@@ -428,7 +435,7 @@ pub async fn run_moderation_log(
         return super::reply_ephemeral(
             ctx,
             command,
-            &format!("No moderation history recorded for [{display_name}](https://vrchat.com/home/user/{vrc_id})"),
+            &format!("No moderation history recorded for [{display_name_md}](https://vrchat.com/home/user/{vrc_id})"),
         )
         .await;
     }
@@ -460,7 +467,7 @@ pub async fn run_moderation_log(
         return super::reply_ephemeral(
             ctx,
             command,
-            &format!("No moderation history for [{display_name}](https://vrchat.com/home/user/{vrc_id}) within the configured window ({lookback_days} day(s))."),
+            &format!("No moderation history for [{display_name_md}](https://vrchat.com/home/user/{vrc_id}) within the configured window ({lookback_days} day(s))."),
         )
         .await;
     }
@@ -609,7 +616,7 @@ async fn send_moderation_log(
     }
 
     let mut lines = vec![
-        format!("## Moderation log — {display_name}"),
+        format!("## Moderation log — {}", crate::events::audit_emitter::escape_markdown(display_name)),
         summary.to_string(),
     ];
     lines.extend(action_lines.iter().cloned());
@@ -625,6 +632,9 @@ async fn send_moderation_log(
 }
 
 fn format_entry_line(id: &str, timestamp: i64, description: &str, url: Option<&str>) -> String {
+    // VRChat's sentence carries display names exactly as their owners typed
+    // them, brackets included; escaped so one can't become a link of its own.
+    let description = crate::events::audit_emitter::escape_markdown(description);
     match url {
         Some(url) => format!("`{id}` <t:{timestamp}:f>: [{description}]({url})"),
         None => format!("`{id}` <t:{timestamp}:f>: {description}"),

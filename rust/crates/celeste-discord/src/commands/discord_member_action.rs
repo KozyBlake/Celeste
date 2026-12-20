@@ -228,7 +228,9 @@ pub async fn run(
     command: &CommandInteraction,
     action: MemberAction,
 ) -> serenity::Result<()> {
-    super::defer(ctx, command).await?;
+    // The confirmation names the target and the reason; it is meant for
+    // the moderator alone.
+    super::defer_private(ctx, command).await?;
     let settings = { ctx.data.read().await.get::<SettingsKey>().cloned() };
     if !settings.is_some_and(|settings| settings.discord_kick_ban_enabled.get()) {
         return super::reply_ephemeral(ctx, command, "The built-in Discord moderation commands are not enabled.\nEnable them under **Settings -> Discord** in Celeste.").await;

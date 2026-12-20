@@ -285,13 +285,20 @@ impl TutorialRosterMode {
                 "About a dozen people are present. A community moderator, an ordinary watched-group member, and a mixed-character display name demonstrate routine informational and warning callouts."
             }
             Self::Busy => {
-                "Roughly 35–40 people are present. A real VRChat Nuisance trust rank, a critical watched group, a risky new account, and departures appear without simulating a rapid raid."
+                "Roughly 35–40 people are present. A real VRChat Nuisance trust rank, a critical watched group, a risky new account, an account advertising a bot service in its bio, and departures appear without simulating a rapid raid."
             }
         }
     }
 }
 
 impl TutorialDemo {
+    /// The tour's synthetic mixed-letter name. The second `a` is Cyrillic
+    /// U+0430.
+    const MIXED_NAME: &'static str = "Exаmple Regular";
+
+    /// The bot service named in the tour's harvester row's bio.
+    const BOT_MARKER: &'static str = celeste_core::bot_markers::DEFAULT_MARKERS[0];
+
     fn create() -> Option<Self> {
         use celeste_core::trust_rank::TrustRank;
         use celeste_core::ui::{AvatarBundleInfo, InstanceState, PlayerJoin};
@@ -727,13 +734,40 @@ impl TutorialDemo {
         self.state.player_join(false, player);
     }
 
+    /// An account whose bio names a bot service, as the bot-indicator
+    /// check sees one. The marker is the first of the shipped defaults, so
+    /// the tour shows a string the real check matches out of the box.
+    fn join_bot_marker(&mut self) {
+        let id = "usr_tutorial_bot_marker";
+        let mut player = celeste_core::ui::PlayerJoin::new(
+            id,
+            "Example Harvester Account",
+            chrono::Local::now().naive_local(),
+        );
+        player.account_age = Some((0, 0, 2));
+        player.trust_rank = celeste_core::trust_rank::TrustRank::Visitor;
+        player.avatar_name = Some("Robot".to_string());
+        player.avatar_info = Some(celeste_core::ui::AvatarBundleInfo {
+            performance_rating: Some("Good".to_string()),
+            ..Default::default()
+        });
+        player.advisory = Some(format!(
+            "DEMO: \u{26a0} Bot indicator: {} in bio",
+            Self::BOT_MARKER
+        ));
+        player.text_color = Some((255, 208, 96));
+        player.priority = 80;
+        self.state.player_join(false, player);
+        self.pending_scroll_target = Some(id.to_string());
+    }
+
     fn join_mixed_character_name(&mut self) {
-        // The second `a` is Cyrillic U+0430. This is intentionally synthetic
-        // and demonstrates the same mixed-script impersonation check as a
-        // real local-log join without naming a real VRChat account.
+        // Intentionally synthetic: it demonstrates the same mixed-script
+        // impersonation check as a real local-log join without naming a
+        // real VRChat account.
         let mut player = celeste_core::ui::PlayerJoin::new(
             "usr_tutorial_mixed_name",
-            "Exаmple Regular",
+            Self::MIXED_NAME,
             chrono::Local::now().naive_local(),
         );
         player.account_age = Some((3, 1, 9));
@@ -763,7 +797,7 @@ impl TutorialDemo {
         let elapsed = self.roster_started.elapsed().as_secs_f32();
         let delays: &[f32] = match mode {
             TutorialRosterMode::Lightweight => &[2.0, 3.0, 3.0, 3.0],
-            TutorialRosterMode::Busy => &[2.0, 3.0, 3.5, 3.0],
+            TutorialRosterMode::Busy => &[2.0, 3.0, 3.5, 3.5, 3.0],
         };
         if self.roster_event < delays.len() && elapsed >= delays[self.roster_event] {
             let event = self.roster_event;
@@ -806,10 +840,15 @@ impl TutorialDemo {
                 }
                 (TutorialRosterMode::Lightweight, 2) => {
                     self.join_mixed_character_name();
-                    return Some(TutorialRosterCue::MixedCharacterAlert(
-                        "Warning. A user joined with a display name containing mixed character scripts."
-                            .to_string(),
-                    ));
+                    // Worded by the same functions as a real join, so the
+                    // demo sounds like the call-out it demonstrates:
+                    // "Example Regular joined the lobby. Cyrillic letters in
+                    // name."
+                    return Some(TutorialRosterCue::MixedCharacterAlert(format!(
+                        "{} joined the lobby. {}",
+                        celeste_core::names::sanitize_name_for_speech(Self::MIXED_NAME),
+                        celeste_core::names::mixed_letter_clause(Self::MIXED_NAME),
+                    )));
                 }
                 (TutorialRosterMode::Lightweight, 3) => self.depart_one_ambient(),
                 (TutorialRosterMode::Busy, 0) => {
@@ -861,7 +900,16 @@ impl TutorialDemo {
                         "New-account warning in the busy tutorial instance.".to_string(),
                     ));
                 }
-                (TutorialRosterMode::Busy, 3) => self.depart_one_ambient(),
+                (TutorialRosterMode::Busy, 3) => {
+                    self.join_bot_marker();
+                    // Worded like the real join call-out for an account
+                    // whose bio names a bot service.
+                    return Some(TutorialRosterCue::Speech(format!(
+                        "Example Harvester Account joined the lobby. New, 2 days. Bot indicator, {} in bio.",
+                        Self::BOT_MARKER
+                    )));
+                }
+                (TutorialRosterMode::Busy, 4) => self.depart_one_ambient(),
                 _ => {}
             }
         }
@@ -873,7 +921,7 @@ impl TutorialDemo {
             && self.roster_event
                 >= match mode {
                     TutorialRosterMode::Lightweight => 4,
-                    TutorialRosterMode::Busy => 4,
+                    TutorialRosterMode::Busy => 5,
                 }
     }
 }
@@ -957,8 +1005,8 @@ const TUTORIAL_STEPS: [TutorialStep; 18] = [
         settings_category: None,
         demo_data: true,
         title: "Advisories, columns, and actions",
-        body: "The tour now changes to a busy instance and gradually introduces a user carrying VRChat's Nuisance trust rank, a critical watched-group member, and a risky new account. Advisories can also come from watched users or avatars, suspicious names, pronoun validation, account age, and avatar performance. Click a sortable heading to order rows, drag headings to reorder columns, drag an edge to resize, and right-click a heading to hide or restore columns. The search box above the table, or Ctrl+F, narrows the roster to one person while joins and leaves continue arriving: it matches display name, user ID and worn avatar, and reads decorative fonts, other writing systems and look-alike letters, so the letters visible on a nameplate are the letters to type.",
-        try_it: "Compare informational community rows with the Nuisance trust-rank warning and the red critical watched-group warning as they arrive. Open Profile, Ban, Unban, Invite, and similar actions require VRChat API sign-in and suitable group permissions, so external actions remain disabled on these fake rows.",
+        body: "The tour now changes to a busy instance and gradually introduces a user carrying VRChat's Nuisance trust rank, a critical watched-group member, a risky new account, and an account whose bio advertises a bot service. Advisories can also come from watched users or avatars, suspicious names, pronoun validation, account age, and avatar performance. Three checks look for the bots that harvest instances: a bot service named in a bio, an account that keeps joining and leaving within a few minutes, and a Visitor or Nuisance account that leaves within seconds of joining. None of them act on their own; each says what it saw so a person can decide. Click a sortable heading to order rows, drag headings to reorder columns, drag an edge to resize, and right-click a heading to hide or restore columns. The search box above the table, or Ctrl+F, narrows the roster to one person while joins and leaves continue arriving: it matches display name, user ID and worn avatar, and reads decorative fonts, other writing systems and look-alike letters, so the letters visible on a nameplate are the letters to type.",
+        try_it: "Compare informational community rows with the Nuisance trust-rank warning, the red critical watched-group warning, and the bot indicator as they arrive. Open Profile, Ban, Unban, Invite, and similar actions require VRChat API sign-in and suitable group permissions, so external actions remain disabled on these fake rows.",
     },
     TutorialStep {
         preview: TutorialPreview::None,
@@ -1023,7 +1071,7 @@ const TUTORIAL_STEPS: [TutorialStep; 18] = [
         settings_category: None,
         demo_data: false,
         title: "Help and diagnostics",
-        body: "Help can replay this tour, generate a diagnostic report, and open project, policy, and credit links. Diagnostics is the best starting point for a bug report because it captures the relevant paths and subsystem state without exposing stored passwords or tokens.",
+        body: "Help can replay this tour, generate a diagnostic report, and open project, policy, and credit links. Diagnostics is the best starting point for a bug report because it captures the relevant paths and subsystem state without exposing stored passwords or tokens. For lag or display problems it also reports the graphics renderer, frame timing, and memory use, so send it before restarting a window that has gone slow.",
         try_it: "Use Help → Diagnostics and Copy report when something goes wrong. The tour's temporary files are removed when you finish or exit.",
     },
     TutorialStep {
@@ -1079,7 +1127,7 @@ const TUTORIAL_STEPS: [TutorialStep; 18] = [
         demo_data: false,
         title: "Data, migration, cleanup, and recovery",
         body: "System shows Celeste's data folder and can open or move it, import legacy Scarlet data, clean old caches and logs, restart Celeste, rerun VRChat setup, or reset a broken VRChat session. On Linux it can also install or refresh Celeste in the desktop's application menu. Scarlet import is additive: existing Celeste records win, credentials and settings are skipped, and a backup is created so you can verify the result.",
-        try_it: "Pronoun good/bad lists are managed from General and reloaded after editing. Cache cleanup protects active files and does not delete durable moderation lists or history. Linux users can rerun the launcher install after downloading a newer build.",
+        try_it: "Pronoun good/bad lists are managed from General and reloaded after editing. The bot-indicator list is bot_bio_markers.json in the data folder; edit it there, and the change applies the next time Celeste starts. Cache cleanup protects active files and does not delete durable moderation lists or history. Linux users can rerun the launcher install after downloading a newer build.",
     },
     TutorialStep {
         preview: TutorialPreview::None,
@@ -3383,6 +3431,64 @@ impl CelesteApp {
         }
     }
 
+    /// One heading of the Instance table. The whole cell is the heading:
+    /// left-click sorts, right-click opens the column menu, and dragging
+    /// carries the column to a new place (the payload is its `index`).
+    ///
+    /// This was egui's `dnd_drag_source`, whose drag-only handle sits on top
+    /// of its contents and swallowed every click, so sorting and the menu
+    /// never worked.
+    fn column_heading(
+        ui: &mut egui::Ui,
+        index: usize,
+        column: ColumnId,
+        active_sort: Option<TableSort>,
+    ) -> egui::Response {
+        let cell = ui.max_rect();
+        let marker = match active_sort {
+            Some(TableSort {
+                column: sorted,
+                ascending: true,
+            }) if sorted == column => " [asc]",
+            Some(TableSort {
+                column: sorted,
+                ascending: false,
+            }) if sorted == column => " [desc]",
+            _ => "",
+        };
+        let heading = egui::RichText::new(format!("{}{marker}", column.label()))
+            .strong()
+            .color(crate::theme::TEXT_DIM);
+        ui.add(
+            egui::Label::new(heading.clone())
+                .truncate()
+                .selectable(false)
+                .sense(egui::Sense::hover()),
+        );
+        let header_id = egui::Id::unique("instance_column_header").with(index);
+        let response = ui
+            .interact(cell, header_id, egui::Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::Grab);
+        response.dnd_set_drag_payload(index);
+        if response.dragged() {
+            // A copy of the heading follows the pointer, as egui's drag
+            // source did.
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            if let Some(pointer) = ui.ctx().pointer_interact_pos() {
+                egui::Area::new(header_id.with("dragged"))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(pointer + egui::vec2(12.0, 8.0))
+                    .interactable(false)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.label(heading);
+                        });
+                    });
+            }
+        }
+        response
+    }
+
     fn instance_tab(&mut self, ui: &mut egui::Ui) {
         use egui_extras::{Column, TableBuilder};
 
@@ -3676,47 +3782,12 @@ impl CelesteApp {
                         .header(28.0, |mut header| {
                             for (index, column) in column_order.iter().enumerate() {
                                 header.col(|ui| {
-                                    // A plain label is the drop target. egui's stock
-                                    // `dnd_drop_zone` always paints every target as a
-                                    // filled widget, which produced the row of little
-                                    // grey boxes around otherwise ordinary headings.
-                                    let response = ui
-                                        .dnd_drag_source(
-                                            egui::Id::unique("instance_column_header").with(index),
-                                            index,
-                                            |ui| {
-                                                // Fill the cell so the whole
-                                                // heading is the grab handle
-                                                // and the drag preview reads
-                                                // as the column, not as a
-                                                // loose piece of text.
-                                                ui.set_min_width(ui.available_width());
-                                                let marker = match active_sort {
-                                                    Some(TableSort {
-                                                        column: sorted,
-                                                        ascending: true,
-                                                    }) if sorted == *column => " [asc]",
-                                                    Some(TableSort {
-                                                        column: sorted,
-                                                        ascending: false,
-                                                    }) if sorted == *column => " [desc]",
-                                                    _ => "",
-                                                };
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(format!(
-                                                            "{}{marker}",
-                                                            column.label()
-                                                        ))
-                                                        .strong()
-                                                        .color(crate::theme::TEXT_DIM),
-                                                    )
-                                                    .truncate()
-                                                    .sense(egui::Sense::click_and_drag()),
-                                                );
-                                            },
-                                        )
-                                        .response;
+                                    let response = Self::column_heading(
+                                        ui,
+                                        index,
+                                        *column,
+                                        active_sort,
+                                    );
                                     if column.sortable() && response.clicked() {
                                         clicked_sort = Some(*column);
                                     }
@@ -4893,14 +4964,13 @@ impl CelesteApp {
     }
 
     /// Settings that belong to subsystems this port deliberately does not
-    /// have (see PORTING.md's scope section). They stay registered, because
-    /// removing them would drop the values from a `settings.json` shared
-    /// with the Java build — but showing a "Mobile relay endpoint" field in
-    /// an app with no mobile companion is just clutter with no way to act
-    /// on it.
+    /// have (see PORTING.md's scope section). They stay registered, so a
+    /// `settings.json` shared with the Java build keeps them, but showing a
+    /// field in an app with no way to act on it is just clutter. (The
+    /// mobile companion's settings are gone altogether: its relay no longer
+    /// works.)
     fn is_dropped_subsystem(id: &str) -> bool {
-        const DROPPED_PREFIXES: [&str; 4] = [
-            "mobile_",             // mobile companion / FCM relay
+        const DROPPED_PREFIXES: [&str; 3] = [
             "evidence_",           // evidence submission
             "advisory_translate_", // LibreTranslate advisory translation
             "vrchat_report_",      // report templates
@@ -6391,7 +6461,12 @@ impl CelesteApp {
             if add {
                 let url = self.avatar_provider_input.trim().to_string();
                 if !(url.starts_with("http://") || url.starts_with("https://")) {
-                    self.avatar_provider_error = Some("Enter a full http(s) URL.".to_string());
+                    self.avatar_provider_error = Some("Enter a full https:// URL.".to_string());
+                } else if !celeste_core::misc_utils::is_encrypted_or_local_url(&url) {
+                    self.avatar_provider_error = Some(
+                        "Use an https:// address. A plain http answer can be altered on the way; only a provider on this computer may use http."
+                            .to_string(),
+                    );
                 } else if url.to_ascii_lowercase().contains("worldbalancer") {
                     self.avatar_provider_error =
                         Some("World Balancer is excluded from avatar searches.".to_string());
@@ -7611,8 +7686,7 @@ impl CelesteApp {
                             ui,
                             egui::Id::unique("guided-tour-voice"),
                             &mut selected_voice,
-                            &voices,
-                            &hidden_tts_voices,
+                            VoiceChoices { voices: &voices, hidden: &hidden_tts_voices },
                             &mut self.tutorial_voice_search,
                             190.0,
                             Self::tutorial_voice_label,
@@ -9036,8 +9110,7 @@ impl CelesteApp {
                         ui,
                         egui::Id::unique(descriptor.id()),
                         &mut current,
-                        &values,
-                        &hidden,
+                        VoiceChoices { voices: &values, hidden: &hidden },
                         &mut self.tts_voice_search,
                         CONTROL_WIDTH - 24.0,
                         |voice| voice.to_string(),
@@ -9221,12 +9294,12 @@ impl CelesteApp {
         ui: &mut egui::Ui,
         id: egui::Id,
         current: &mut String,
-        voices: &[String],
-        hidden: &[String],
+        choices: VoiceChoices<'_>,
         search: &mut String,
         width: f32,
         label: impl Fn(&str) -> String,
     ) -> bool {
+        let VoiceChoices { voices, hidden } = choices;
         let current_value = current.clone();
         let current_is_hidden = celeste_core::tts_voices::voice_is_hidden(&current_value, hidden);
         let selected_text = if current_value.is_empty() {
@@ -10333,6 +10406,14 @@ fn normalize_voice_visibility_rules(rules: &mut Vec<String>) {
 
 fn has_voice_visibility_rule(rules: &[String], wanted: &str) -> bool {
     rules.iter().any(|rule| rule.trim() == wanted)
+}
+
+/// The voices a voice picker offers, and the hide rules that keep some of
+/// them out of its list.
+#[derive(Clone, Copy)]
+struct VoiceChoices<'a> {
+    voices: &'a [String],
+    hidden: &'a [String],
 }
 
 /// Groups voices in discovery order so the engine-level switches appear in
@@ -11575,6 +11656,90 @@ mod tests {
         assert_eq!(canonicalize_cli_command("not-a-command"), "not-a-command");
     }
 
+    /// Drives one Instance-table heading with real pointer input: press,
+    /// optionally move, release. Returns what the heading's response
+    /// reported on each frame, and the drag payload seen during the drag.
+    fn drive_column_heading(
+        button: egui::PointerButton,
+        drag: bool,
+    ) -> (bool, bool, Option<usize>) {
+        #[derive(Default)]
+        struct Seen {
+            clicked: bool,
+            secondary: bool,
+            payload: Option<usize>,
+            rect: Option<egui::Rect>,
+        }
+        fn frame(ctx: &egui::Context, seen: &mut Seen, events: Vec<egui::Event>) {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 200.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                ui.allocate_ui(egui::vec2(120.0, 28.0), |ui| {
+                    let response = CelesteApp::column_heading(ui, 3, ColumnId::AccAge, None);
+                    seen.clicked |= response.clicked();
+                    seen.secondary |= response.secondary_clicked();
+                    seen.rect = Some(response.rect);
+                });
+                if let Some(payload) = egui::DragAndDrop::payload::<usize>(ui.ctx()) {
+                    seen.payload = Some(*payload);
+                }
+            });
+            output.textures_delta.clear();
+        }
+
+        let ctx = egui::Context::default();
+        let mut seen = Seen::default();
+        frame(&ctx, &mut seen, Vec::new());
+        let at = seen.rect.expect("the heading was laid out").center();
+        let press = |pressed, pos| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, &mut seen, vec![egui::Event::PointerMoved(at)]);
+        frame(&ctx, &mut seen, vec![press(true, at)]);
+        let mut end = at;
+        if drag {
+            for step in 1..=5 {
+                end = at + egui::vec2(12.0 * step as f32, 0.0);
+                frame(&ctx, &mut seen, vec![egui::Event::PointerMoved(end)]);
+            }
+        }
+        frame(&ctx, &mut seen, vec![press(false, end)]);
+        frame(&ctx, &mut seen, Vec::new());
+        (seen.clicked, seen.secondary, seen.payload)
+    }
+
+    /// The headings used to sit inside egui's drag source, whose drag-only
+    /// handle covered them, so no click ever reached them: sorting and the
+    /// column menu did nothing at all.
+    #[test]
+    fn a_column_heading_sorts_on_click_and_opens_its_menu_on_right_click() {
+        let (clicked, secondary, payload) =
+            drive_column_heading(egui::PointerButton::Primary, false);
+        assert!(clicked, "a left-click on a heading must sort");
+        assert!(!secondary);
+        assert_eq!(payload, None, "a click is not a drag");
+
+        let (clicked, secondary, _) = drive_column_heading(egui::PointerButton::Secondary, false);
+        assert!(secondary, "a right-click on a heading must open the column menu");
+        assert!(!clicked);
+    }
+
+    #[test]
+    fn dragging_a_column_heading_carries_its_index_and_does_not_sort() {
+        let (clicked, _, payload) = drive_column_heading(egui::PointerButton::Primary, true);
+        assert_eq!(payload, Some(3), "the drop side reads the dragged column's index");
+        assert!(!clicked, "letting go after a drag must not also sort");
+    }
+
     #[test]
     fn account_age_omits_zero_components_like_javas_period_renderer() {
         assert_eq!(format_account_age((4, 0, 3)), "4y 3d");
@@ -11757,7 +11922,8 @@ mod tests {
         demo.roster_started = std::time::Instant::now() - std::time::Duration::from_secs(4);
         assert!(matches!(
             demo.tick_roster(TutorialRosterMode::Lightweight, 1),
-            Some(TutorialRosterCue::MixedCharacterAlert(_))
+            Some(TutorialRosterCue::MixedCharacterAlert(text))
+                if text == "Example Regular joined the lobby. Cyrillic letters in name."
         ));
         assert_eq!(demo.state.status_counts(), (12, 0, 12));
         assert!(demo.state.ordered_players().iter().any(|player| player
@@ -11805,8 +11971,19 @@ mod tests {
             .as_deref()
             .is_some_and(|text| text.contains("critical"))));
         demo.roster_started = std::time::Instant::now() - std::time::Duration::from_secs(4);
+        assert!(matches!(
+            demo.tick_roster(TutorialRosterMode::Busy, 2),
+            Some(TutorialRosterCue::Speech(text))
+                if text == "Example Harvester Account joined the lobby. New, 2 days. Bot indicator, hexed.cc in bio."
+        ));
+        assert_eq!(demo.state.status_counts(), (39, 0, 39));
+        assert!(demo.state.ordered_players().iter().any(|player| player
+            .advisory
+            .as_deref()
+            .is_some_and(|text| text.contains("Bot indicator: hexed.cc in bio"))));
+        demo.roster_started = std::time::Instant::now() - std::time::Duration::from_secs(4);
         assert_eq!(demo.tick_roster(TutorialRosterMode::Busy, 2), None);
-        assert_eq!(demo.state.status_counts(), (37, 1, 38));
+        assert_eq!(demo.state.status_counts(), (38, 1, 39));
         assert!(demo.roster_complete(TutorialRosterMode::Busy));
     }
 
@@ -11947,6 +12124,7 @@ mod tests {
                 "VRC Kmart",
                 "Fran560",
                 "NekoWhisperer",
+                "The Witch Of Envy",
                 "CeleryDinoSauR",
             ]
         );

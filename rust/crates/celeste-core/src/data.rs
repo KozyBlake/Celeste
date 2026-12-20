@@ -39,22 +39,64 @@ use serde_json::{Map, Value};
 
 use crate::unique_strings::UniqueStrings;
 
-fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path, or_new: bool) -> Option<T> {
+/// What reading a record file found.
+enum Loaded<T> {
+    Value(T),
+    /// No file: a fresh, blank record is correct.
+    Absent,
+    /// The file is there but could not be read at all (permissions, a
+    /// failing disk). Its content is unknown, so nothing may replace it.
+    Unreadable,
+}
+
+/// Reads a record file without ever losing it.
+///
+/// A file that reads but does not parse -- a field with an unexpected type,
+/// a half-written file from a crash -- is moved aside to
+/// `<name>.unreadable-<UTC time>` and reported, and the record starts blank.
+/// Answering with a blank and later saving it over the file was how a single
+/// bad field used to erase a whole record (or, for `global.json`, every
+/// account link) at the next save.
+fn load_record<T: serde::de::DeserializeOwned>(path: &Path) -> Loaded<T> {
     if !path.is_file() {
-        tracing::warn!("Reading data: no such file: {}", path.display());
-    } else {
-        match std::fs::read_to_string(path) {
-            Ok(contents) => match serde_json::from_str(&contents) {
-                Ok(value) => return Some(value),
-                Err(err) => tracing::error!("Exception reading data {}: {}", path.display(), err),
-            },
-            Err(err) => tracing::error!("Exception reading data {}: {}", path.display(), err),
-        }
+        return Loaded::Absent;
     }
-    if or_new {
-        Some(T::default())
-    } else {
-        None
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) => {
+            tracing::error!(
+                "Could not read {}: {err}. Leaving it untouched; this record will not be saved until it can be read",
+                path.display()
+            );
+            return Loaded::Unreadable;
+        }
+    };
+    match serde_json::from_str(&contents) {
+        Ok(value) => Loaded::Value(value),
+        Err(err) => {
+            let aside = path.with_file_name(format!(
+                "{}.unreadable-{}",
+                path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
+                chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+            ));
+            match std::fs::rename(path, &aside) {
+                Ok(()) => {
+                    tracing::error!(
+                        "{} could not be parsed ({err}); kept it as {} and started this record fresh",
+                        path.display(),
+                        aside.display()
+                    );
+                    Loaded::Absent
+                }
+                Err(rename_err) => {
+                    tracing::error!(
+                        "{} could not be parsed ({err}) and could not be moved aside ({rename_err}); leaving it untouched",
+                        path.display()
+                    );
+                    Loaded::Unreadable
+                }
+            }
+        }
     }
 }
 
@@ -78,11 +120,19 @@ pub struct ObjDatum<T> {
     path: PathBuf,
     value: Mutex<Option<T>>,
     dirty: Mutex<bool>,
+    /// Set when the file exists but could not be read: saving would replace
+    /// content Celeste never saw.
+    unreadable: Mutex<bool>,
 }
 
 impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> ObjDatum<T> {
     fn new(dir: &Path, name: &str) -> Self {
-        ObjDatum { path: dir.join(name), value: Mutex::new(None), dirty: Mutex::new(false) }
+        ObjDatum {
+            path: dir.join(name),
+            value: Mutex::new(None),
+            dirty: Mutex::new(false),
+            unreadable: Mutex::new(false),
+        }
     }
 
     pub fn exists(&self) -> bool {
@@ -100,6 +150,10 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> ObjDatum<T> {
 
     pub fn save(&self) {
         *self.dirty.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        if *self.unreadable.lock().unwrap_or_else(|e| e.into_inner()) {
+            tracing::warn!("Not saving {}: it could not be read when loaded", self.path.display());
+            return;
+        }
         if let Some(value) = self.value.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             write_json(&self.path, value, crate::file_backups::DEFAULT_KEEP);
         }
@@ -111,10 +165,21 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> ObjDatum<T> {
         }
     }
 
+    fn load(&self) -> T {
+        match load_record(&self.path) {
+            Loaded::Value(value) => value,
+            Loaded::Absent => T::default(),
+            Loaded::Unreadable => {
+                *self.unreadable.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                T::default()
+            }
+        }
+    }
+
     pub fn get(&self) -> T {
         let mut guard = self.value.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = read_json(&self.path, true);
+            *guard = Some(self.load());
         }
         guard.clone().unwrap()
     }
@@ -123,7 +188,7 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> ObjDatum<T> {
     pub fn update(&self, edit: impl FnOnce(&mut T)) -> T {
         let mut guard = self.value.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = read_json(&self.path, true);
+            *guard = Some(self.load());
         }
         let value = guard.as_mut().unwrap();
         edit(value);
@@ -146,6 +211,9 @@ pub struct SubData<T> {
     /// record at the same moment both start from the old copy and the
     /// second write discards the first.
     updating: Mutex<()>,
+    /// Ids whose file exists but could not be read. Never written this run,
+    /// so content Celeste never saw is not replaced by a blank.
+    unreadable: Mutex<HashSet<String>>,
 }
 
 const SUB_DATA_CACHE_SIZE: usize = 1024;
@@ -157,6 +225,7 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> SubData<T> {
             values: Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(SUB_DATA_CACHE_SIZE).unwrap())),
             dirties: Mutex::new(HashSet::new()),
             updating: Mutex::new(()),
+            unreadable: Mutex::new(HashSet::new()),
         }
     }
 
@@ -172,6 +241,10 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> SubData<T> {
     fn save_one(&self, id: &str, value: &T) {
         if !crate::json_cache::is_plain_file_name(id) {
             tracing::warn!("Not storing a record under `{id}`: it is not usable as a file name");
+            return;
+        }
+        if self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).contains(id) {
+            tracing::warn!("Not saving record `{id}`: its file could not be read when loaded");
             return;
         }
         // High-cardinality per-entity files: keep=0, no dated backups per
@@ -192,12 +265,20 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> SubData<T> {
         // poller then skipped the entry as already handled, and `save` wrote
         // the blank to disk at shutdown, making that permanent.
         let path = self.path(id);
-        if !crate::json_cache::is_plain_file_name(id) || !path.is_file() {
+        if !crate::json_cache::is_plain_file_name(id) {
             return T::default();
         }
-        let value: T = read_json(&path, true).unwrap();
-        cache.put(id.to_string(), value.clone());
-        value
+        match load_record::<T>(&path) {
+            Loaded::Value(value) => {
+                cache.put(id.to_string(), value.clone());
+                value
+            }
+            Loaded::Absent => T::default(),
+            Loaded::Unreadable => {
+                self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
+                T::default()
+            }
+        }
     }
 
     pub fn mark_dirty(&self, id: &str) {
@@ -222,6 +303,10 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> SubData<T> {
     pub fn put(&self, id: &str, value: T) {
         if !crate::json_cache::is_plain_file_name(id) {
             tracing::warn!("Not storing a record under `{id}`: it is not usable as a file name");
+            return;
+        }
+        if self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).contains(id) {
+            tracing::warn!("Not saving record `{id}`: its file could not be read when loaded");
             return;
         }
         self.save_one(id, &value);
@@ -601,7 +686,26 @@ impl CelesteData {
             .collect()
     }
 
+    /// Links a VRChat account and a Discord account to each other, as one
+    /// pair. Whatever either side was linked to before is unlinked first:
+    /// leaving it made a Discord account that had been relinked elsewhere
+    /// keep resolving to the VRChat identity -- and its moderation
+    /// permissions -- it no longer belonged to.
     pub fn link_id_to_snowflake(&self, user_id: &str, user_snowflake: &str) {
+        if let Some(previous_snowflake) = self.user_metadata_get_snowflake(user_id) {
+            if previous_snowflake != user_snowflake
+                && self.global_get_snowflake_id(&previous_snowflake).as_deref() == Some(user_id)
+            {
+                self.global_remove_snowflake_id(&previous_snowflake);
+            }
+        }
+        if let Some(previous_id) = self.global_get_snowflake_id(user_snowflake) {
+            if previous_id != user_id
+                && self.user_metadata_get_snowflake(&previous_id).as_deref() == Some(user_snowflake)
+            {
+                self.user_metadata_set_snowflake(&previous_id, None);
+            }
+        }
         self.user_metadata_set_snowflake(user_id, Some(user_snowflake.to_string()));
         self.global_set_snowflake_id(user_snowflake, user_id);
     }
@@ -612,8 +716,12 @@ impl CelesteData {
     pub fn unlink_by_snowflake(&self, user_snowflake: &str) -> Option<String> {
         let user_id = self.global_get_snowflake_id(user_snowflake);
         self.global_remove_snowflake_id(user_snowflake);
+        // Only clear the other side if it still points back here; it may
+        // already belong to a newer link.
         if let Some(user_id) = &user_id {
-            self.user_metadata_set_snowflake(user_id, None);
+            if self.user_metadata_get_snowflake(user_id).as_deref() == Some(user_snowflake) {
+                self.user_metadata_set_snowflake(user_id, None);
+            }
         }
         user_id
     }
@@ -624,8 +732,13 @@ impl CelesteData {
     pub fn unlink_by_id(&self, user_id: &str) -> Option<String> {
         let user_snowflake = self.user_metadata_get_snowflake(user_id);
         self.user_metadata_set_snowflake(user_id, None);
+        // Unlinking an old VRChat account used to delete the Discord
+        // account's *current* link to another one. Only remove the reverse
+        // record if it still points back here.
         if let Some(user_snowflake) = &user_snowflake {
-            self.global_remove_snowflake_id(user_snowflake);
+            if self.global_get_snowflake_id(user_snowflake).as_deref() == Some(user_id) {
+                self.global_remove_snowflake_id(user_snowflake);
+            }
         }
         user_snowflake
     }
@@ -902,6 +1015,73 @@ pub struct CustomEvent {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relinking_a_vrchat_account_unlinks_the_old_discord_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = CelesteData::open(dir.path());
+        data.link_id_to_snowflake("usr_x", "111");
+        data.link_id_to_snowflake("usr_x", "222");
+        assert_eq!(data.global_get_snowflake_id("111"), None, "the old Discord account keeps nothing");
+        assert_eq!(data.global_get_snowflake_id("222").as_deref(), Some("usr_x"));
+        assert_eq!(data.user_metadata_get_snowflake("usr_x").as_deref(), Some("222"));
+    }
+
+    #[test]
+    fn unlinking_an_old_vrchat_account_keeps_the_current_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = CelesteData::open(dir.path());
+        data.link_id_to_snowflake("usr_x", "111");
+        data.link_id_to_snowflake("usr_y", "111");
+        assert_eq!(data.user_metadata_get_snowflake("usr_x"), None, "relinking cleared the old VRChat side");
+        // Unlinking the old account by id must not touch 111 -> usr_y.
+        data.unlink_by_id("usr_x");
+        data.save_all();
+        let reopened = CelesteData::open(dir.path());
+        assert_eq!(reopened.global_get_snowflake_id("111").as_deref(), Some("usr_y"));
+        assert_eq!(reopened.user_metadata_get_snowflake("usr_y").as_deref(), Some("111"));
+    }
+
+    #[test]
+    fn a_record_that_does_not_parse_is_kept_not_erased() {
+        let dir = tempfile::tempdir().unwrap();
+        let usr = dir.path().join("usr");
+        std::fs::create_dir_all(&usr).unwrap();
+        // A real field with a type this build does not expect.
+        let original = r#"{"userSnowflake":"999","evidenceSubmissions":"not a list"}"#;
+        std::fs::write(usr.join("usr_bad"), original).unwrap();
+        let data = CelesteData::open(dir.path());
+        let _ = data.user_metadata("usr_bad");
+        data.save_all();
+        let kept: Vec<_> = std::fs::read_dir(&usr)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("usr_bad.unreadable-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "the unparseable file was kept aside: {kept:?}");
+        assert_eq!(std::fs::read_to_string(usr.join(&kept[0])).unwrap(), original);
+        assert!(!usr.join("usr_bad").exists(), "no blank was written in its place by a read-only lookup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_cannot_be_read_is_never_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let usr = dir.path().join("usr");
+        std::fs::create_dir_all(&usr).unwrap();
+        let file = usr.join("usr_locked");
+        std::fs::write(&file, r#"{"userSnowflake":"999"}"#).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_ok() {
+            return; // running as root: permissions cannot make it unreadable
+        }
+        let data = CelesteData::open(dir.path());
+        data.user_metadata_set_snowflake("usr_locked", Some("123".to_string()));
+        data.save_all();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"userSnowflake":"999"}"#);
+    }
+
     /// The distinction the window depends on: a poll that found nothing
     /// still counts as the poller being alive. Keying this off anything
     /// the poll *changed* makes a quiet group look like a dead poller.

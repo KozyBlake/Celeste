@@ -100,6 +100,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
         return super::reply_ephemeral(ctx, command, &body).await;
     }
     let display_name = user.display_name.unwrap_or_else(|| vrc_id.clone());
+    let display_name_md = crate::events::audit_emitter::escape_markdown(&display_name);
     let code = format!(
         "VRC-VERIFY-{}",
         uuid::Uuid::new_v4().simple().to_string()[..8].to_uppercase()
@@ -126,9 +127,9 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
         .await
         .insert(command.user.id.to_string(), pending);
     let intro = if had_member_role {
-        format!("To link [{display_name}](https://vrchat.com/home/user/{vrc_id}) to your Discord account, confirm you own it.")
+        format!("To link [{display_name_md}](https://vrchat.com/home/user/{vrc_id}) to your Discord account, confirm you own it.")
     } else {
-        format!("You're not a verified member yet. To verify and join the VRChat group, confirm you own [{display_name}](https://vrchat.com/home/user/{vrc_id}).")
+        format!("You're not a verified member yet. To verify and join the VRChat group, confirm you own [{display_name_md}](https://vrchat.com/home/user/{vrc_id}).")
     };
     command
         .create_followup(

@@ -497,6 +497,23 @@ mod tests {
 ///
 /// `None` when the engine named by `voice` is not installed. Callers fall
 /// back to whatever engine they can find.
+/// Text as it is safe to pass to a command-line speech engine.
+///
+/// Callouts carry names and messages other people choose, and these engines
+/// read the text from their argument list. Text starting with `-` is parsed
+/// as an option: eSpeak, given a display name like `-w/some/path`, wrote a
+/// sound file to that path instead of speaking, and with nothing after it
+/// spoke nothing at all, silencing that callout. A leading space is not
+/// spoken and stops every engine reading the text as an option. It is used
+/// rather than `--` because not every engine Celeste supports honours `--`.
+pub fn safe_text_arg(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.starts_with('-') {
+        std::borrow::Cow::Owned(format!(" {text}"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 pub fn render_command(
     voice: &str,
     text: &str,
@@ -508,6 +525,7 @@ pub fn render_command(
     let name = parsed.voice.trim().to_string();
     let out: OsString = output.as_os_str().to_os_string();
     let arg = |s: &str| OsString::from(s);
+    let text = &*safe_text_arg(text);
 
     let (program, args): (std::path::PathBuf, Vec<OsString>) = match parsed.engine.as_str() {
         "espeak-ng" | "espeak" => {
@@ -567,6 +585,23 @@ mod render_command_tests {
         args.iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    /// A display name or message beginning with `-` must reach the engine
+    /// as text, never as an option such as eSpeak's `-w <file>`.
+    #[test]
+    fn text_that_looks_like_an_option_is_passed_as_text() {
+        assert_eq!(safe_text_arg("-w/tmp/evil hello"), " -w/tmp/evil hello");
+        assert_eq!(safe_text_arg("--help"), " --help");
+        assert_eq!(safe_text_arg("harm342 joined"), "harm342 joined");
+        assert_eq!(safe_text_arg(""), "");
+        if let Some((_, args)) =
+            render_command("espeak-ng/en", "-w/tmp/evil hello", Path::new("/tmp/x.wav"))
+        {
+            let args = strings(&args);
+            assert_eq!(args.last().map(String::as_str), Some(" -w/tmp/evil hello"));
+            assert!(!args.iter().any(|a| a == "-w/tmp/evil hello"));
+        }
     }
 
     /// The bug this guards: the Discord path stripped `flite/` off and ran

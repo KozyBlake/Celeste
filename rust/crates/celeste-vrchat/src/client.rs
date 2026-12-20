@@ -84,6 +84,38 @@ pub enum VrChatError {
     Api { status: StatusCode, body: String },
     #[error("unexpected response shape: {0}")]
     UnexpectedShape(String),
+    /// A request refused before it was sent, because an id in it would
+    /// have changed which address it went to.
+    #[error("refused an unsafe id: {0}")]
+    UnsafeId(String),
+}
+
+/// Why `path` can't be sent as it is, or `None` when it is safe. A safe
+/// path has no `.` or `..` segment, no empty segment after the first, and
+/// none of the characters that could add a query, a fragment, an encoded
+/// character or a second kind of slash.
+fn unsafe_path_reason(path: &str) -> Option<&'static str> {
+    if !path.starts_with('/') {
+        return Some("a path that does not start with /");
+    }
+    if let Some(c) = path.chars().find(|c| matches!(c, '?' | '#' | '%' | '\\') || c.is_whitespace() || c.is_control()) {
+        return Some(match c {
+            '?' => "a ? (query)",
+            '#' => "a # (fragment)",
+            '%' => "an encoded character",
+            '\\' => "a backslash",
+            _ => "a space or control character",
+        });
+    }
+    for segment in path[1..].split('/') {
+        if segment.is_empty() {
+            return Some("an empty path segment");
+        }
+        if segment == "." || segment == ".." {
+            return Some("a . or .. segment");
+        }
+    }
+    None
 }
 
 impl VrChatError {
@@ -316,8 +348,22 @@ impl VrChatClient {
         has_auth
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base_url, path)
+    /// The full address for an API path, refused when the path could
+    /// reach somewhere other than where it says.
+    ///
+    /// Paths are built by pasting ids into them, and ids come from places
+    /// Celeste doesn't control: the VRChat log (which a world can write
+    /// to), avatar search providers, and what moderators type or paste.
+    /// The HTTP library resolves `..` in an address before sending it, so
+    /// an "id" like `usr_x/../..` turned an unban's `DELETE
+    /// /groups/{group}/bans/{id}` into a `DELETE` on another endpoint.
+    /// Every request goes through here, so this is the one place that can
+    /// guarantee no id ever leaves its slot in the path.
+    fn url(&self, path: &str) -> Result<String, VrChatError> {
+        if let Some(reason) = unsafe_path_reason(path) {
+            return Err(VrChatError::UnsafeId(format!("{reason} in `{path}`")));
+        }
+        Ok(format!("{}{}", self.base_url, path))
     }
 
     /// Port of the Basic-Auth branch of `ScarletVRChat.login()`: calls
@@ -333,7 +379,7 @@ impl VrChatClient {
     ) -> Result<LoginOutcome, VrChatError> {
         let response = self
             .http
-            .get(self.url("/auth/user"))
+            .get(self.url("/auth/user")?)
             .header("Authorization", basic_auth_header(username, password))
             .send_limited(&self.limiter)
             .await?;
@@ -345,7 +391,7 @@ impl VrChatClient {
     pub async fn get_current_user(&self) -> Result<CurrentUser, VrChatError> {
         let response = self
             .http
-            .get(self.url("/auth/user"))
+            .get(self.url("/auth/user")?)
             .send_limited(&self.limiter)
             .await?;
         let status = response.status();
@@ -361,7 +407,7 @@ impl VrChatClient {
     pub async fn logout(&self) -> Result<(), VrChatError> {
         let response = self
             .http
-            .put(self.url("/logout"))
+            .put(self.url("/logout")?)
             .send_limited(&self.limiter)
             .await?;
         let status = response.status();
@@ -378,7 +424,7 @@ impl VrChatClient {
     pub async fn get_server_time(&self) -> Result<DateTime<Utc>, VrChatError> {
         let response = self
             .http
-            .get(self.url("/time"))
+            .get(self.url("/time")?)
             .send_limited(&self.limiter)
             .await?;
         let status = response.status();
@@ -431,7 +477,7 @@ impl VrChatClient {
     pub async fn verify_totp(&self, code: &str) -> Result<bool, VrChatError> {
         let response = self
             .http
-            .post(self.url("/auth/twofactorauth/totp/verify"))
+            .post(self.url("/auth/twofactorauth/totp/verify")?)
             .json(&serde_json::json!({ "code": code }))
             .send_limited(&self.limiter)
             .await?;
@@ -444,7 +490,7 @@ impl VrChatClient {
     pub async fn verify_email_otp(&self, code: &str) -> Result<bool, VrChatError> {
         let response = self
             .http
-            .post(self.url("/auth/twofactorauth/emailotp/verify"))
+            .post(self.url("/auth/twofactorauth/emailotp/verify")?)
             .json(&serde_json::json!({ "code": code }))
             .send_limited(&self.limiter)
             .await?;
@@ -506,7 +552,7 @@ impl VrChatClient {
         }
         let response = self
             .http
-            .get(self.url(&format!("/groups/{group_id}/auditLogs")))
+            .get(self.url(&format!("/groups/{group_id}/auditLogs"))?)
             .query(&query)
             .send_limited(&self.limiter)
             .await?;
@@ -561,7 +607,7 @@ impl VrChatClient {
     ) -> Result<Vec<String>, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/groups/{group_id}/auditLogTypes")))
+            .get(self.url(&format!("/groups/{group_id}/auditLogTypes"))?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -597,7 +643,7 @@ impl VrChatClient {
         let result = async {
             let response = self
                 .http
-                .get(self.url(&format!("/users/{user_id}")))
+                .get(self.url(&format!("/users/{user_id}"))?)
                 .send_limited(&self.limiter)
                 .await?;
             Self::parse_response(response).await
@@ -614,7 +660,7 @@ impl VrChatClient {
         let result = async {
             let response = self
                 .http
-                .get(self.url(&format!("/users/{user_id}")))
+                .get(self.url(&format!("/users/{user_id}"))?)
                 .send_limited(&self.limiter)
                 .await?;
             Self::parse_response(response).await
@@ -663,7 +709,7 @@ impl VrChatClient {
         let result = async {
             let response = self
                 .http
-                .get(self.url(&format!("/profile/{user_id}")))
+                .get(self.url(&format!("/profile/{user_id}"))?)
                 .query(&[("asSelf", "false"), ("withGroupsAndWorlds", "false")])
                 .send_limited(&self.limiter)
                 .await?;
@@ -707,7 +753,7 @@ impl VrChatClient {
         let result = async {
             let response = self
                 .http
-                .get(self.url(&format!("/users/{user_id}/groups")))
+                .get(self.url(&format!("/users/{user_id}/groups"))?)
                 .send_limited(&self.limiter)
                 .await?;
             Self::parse_response(response).await
@@ -724,7 +770,7 @@ impl VrChatClient {
     pub async fn get_user_snapshot(&self, user_id: &str) -> Result<Value, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/users/{user_id}")))
+            .get(self.url(&format!("/users/{user_id}"))?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -734,7 +780,7 @@ impl VrChatClient {
     pub async fn get_user_groups_snapshot(&self, user_id: &str) -> Result<Value, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/users/{user_id}/groups")))
+            .get(self.url(&format!("/users/{user_id}/groups"))?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -749,7 +795,7 @@ impl VrChatClient {
     ) -> Result<Value, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/users/{user_id}/groups/represented")))
+            .get(self.url(&format!("/users/{user_id}/groups/represented"))?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -759,7 +805,7 @@ impl VrChatClient {
     pub async fn get_file(&self, file_id: &str) -> Result<crate::models::ModelFile, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/file/{file_id}")))
+            .get(self.url(&format!("/file/{file_id}"))?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -783,7 +829,7 @@ impl VrChatClient {
         };
         let response = self
             .http
-            .get(self.url(&path))
+            .get(self.url(&path)?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -843,7 +889,7 @@ impl VrChatClient {
             crate::entity_cache::CacheDecision::Miss => {}
         }
         let result = async {
-            let mut request = self.http.get(self.url(&format!("/groups/{group_id}")));
+            let mut request = self.http.get(self.url(&format!("/groups/{group_id}"))?);
             if include_roles {
                 request = request.query(&[("includeRoles", "true")]);
             }
@@ -861,7 +907,7 @@ impl VrChatClient {
     ) -> Result<Vec<crate::models::GroupRole>, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/groups/{group_id}/roles")))
+            .get(self.url(&format!("/groups/{group_id}/roles"))?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -877,7 +923,7 @@ impl VrChatClient {
     ) -> Result<Vec<crate::models::GroupMember>, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/groups/{group_id}/bans")))
+            .get(self.url(&format!("/groups/{group_id}/bans"))?)
             .query(&[("n", n.to_string()), ("offset", offset.to_string())])
             .send_limited(&self.limiter)
             .await?;
@@ -897,7 +943,7 @@ impl VrChatClient {
     ) -> Result<Vec<crate::models::GroupMember>, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/groups/{group_id}/invites")))
+            .get(self.url(&format!("/groups/{group_id}/invites"))?)
             .query(&[("n", n.to_string()), ("offset", offset.to_string())])
             .send_limited(&self.limiter)
             .await?;
@@ -913,7 +959,7 @@ impl VrChatClient {
     ) -> Result<(), VrChatError> {
         let response = self
             .http
-            .post(self.url(&format!("/groups/{group_id}/invites")))
+            .post(self.url(&format!("/groups/{group_id}/invites"))?)
             .json(&serde_json::json!({
                 "userId": user_id,
                 "confirmOverrideBlock": confirm_override_block
@@ -939,7 +985,7 @@ impl VrChatClient {
     ) -> Result<Vec<crate::models::GroupMember>, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/groups/{group_id}/requests")))
+            .get(self.url(&format!("/groups/{group_id}/requests"))?)
             .query(&[
                 ("n", n.to_string()),
                 ("offset", offset.to_string()),
@@ -965,7 +1011,7 @@ impl VrChatClient {
         }
         let response = self
             .http
-            .put(self.url(&format!("/groups/{group_id}/requests/{user_id}")))
+            .put(self.url(&format!("/groups/{group_id}/requests/{user_id}"))?)
             .json(&body)
             .send_limited(&self.limiter)
             .await?;
@@ -987,7 +1033,7 @@ impl VrChatClient {
     ) -> Result<crate::models::GroupMember, VrChatError> {
         let response = self
             .http
-            .post(self.url(&format!("/groups/{group_id}/bans")))
+            .post(self.url(&format!("/groups/{group_id}/bans"))?)
             .json(&serde_json::json!({ "userId": user_id }))
             .send_limited(&self.limiter)
             .await?;
@@ -1003,7 +1049,7 @@ impl VrChatClient {
     ) -> Result<crate::models::GroupMember, VrChatError> {
         let response = self
             .http
-            .delete(self.url(&format!("/groups/{group_id}/bans/{user_id}")))
+            .delete(self.url(&format!("/groups/{group_id}/bans/{user_id}"))?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -1020,7 +1066,7 @@ impl VrChatClient {
     ) -> Result<Option<crate::models::GroupMember>, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/groups/{group_id}/members/{user_id}")))
+            .get(self.url(&format!("/groups/{group_id}/members/{user_id}"))?)
             .send_limited(&self.limiter)
             .await?;
         let status = response.status();
@@ -1048,7 +1094,7 @@ impl VrChatClient {
     ) -> Result<crate::models::GroupMember, VrChatError> {
         let response = self
             .http
-            .put(self.url(&format!("/groups/{group_id}/members/{user_id}")))
+            .put(self.url(&format!("/groups/{group_id}/members/{user_id}"))?)
             .json(&serde_json::json!({ "managerNotes": manager_notes }))
             .send_limited(&self.limiter)
             .await?;
@@ -1069,7 +1115,7 @@ impl VrChatClient {
     ) -> Result<crate::models::GroupMemberSearchResult, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/groups/{group_id}/members/search")))
+            .get(self.url(&format!("/groups/{group_id}/members/search"))?)
             .query(&[
                 ("query", query),
                 ("n", &n.to_string()),
@@ -1089,7 +1135,7 @@ impl VrChatClient {
     ) -> Result<(), VrChatError> {
         let response = self
             .http
-            .delete(self.url(&format!("/groups/{group_id}/members/{user_id}")))
+            .delete(self.url(&format!("/groups/{group_id}/members/{user_id}"))?)
             .send_limited(&self.limiter)
             .await?;
         let status = response.status();
@@ -1113,7 +1159,7 @@ impl VrChatClient {
             .http
             .put(self.url(&format!(
                 "/groups/{group_id}/members/{user_id}/roles/{role_id}"
-            )))
+            ))?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -1131,7 +1177,7 @@ impl VrChatClient {
             .http
             .delete(self.url(&format!(
                 "/groups/{group_id}/members/{user_id}/roles/{role_id}"
-            )))
+            ))?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -1147,7 +1193,7 @@ impl VrChatClient {
     ) -> Result<crate::models::GroupAnnouncement, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/groups/{group_id}/announcement")))
+            .get(self.url(&format!("/groups/{group_id}/announcement"))?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -1170,7 +1216,7 @@ impl VrChatClient {
         }
         let response = self
             .http
-            .post(self.url(&format!("/groups/{group_id}/announcement")))
+            .post(self.url(&format!("/groups/{group_id}/announcement"))?)
             .json(&body)
             .send_limited(&self.limiter)
             .await?;
@@ -1181,7 +1227,7 @@ impl VrChatClient {
     pub async fn delete_group_announcement(&self, group_id: &str) -> Result<(), VrChatError> {
         let response = self
             .http
-            .delete(self.url(&format!("/groups/{group_id}/announcement")))
+            .delete(self.url(&format!("/groups/{group_id}/announcement"))?)
             .send_limited(&self.limiter)
             .await?;
         let status = response.status();
@@ -1209,7 +1255,7 @@ impl VrChatClient {
     ) -> Result<Vec<crate::models::GroupPost>, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/groups/{group_id}/posts")))
+            .get(self.url(&format!("/groups/{group_id}/posts"))?)
             .query(&[
                 ("n", n.to_string()),
                 ("offset", offset.to_string()),
@@ -1242,7 +1288,7 @@ impl VrChatClient {
         }
         let response = self
             .http
-            .post(self.url(&format!("/groups/{group_id}/posts")))
+            .post(self.url(&format!("/groups/{group_id}/posts"))?)
             .json(&body)
             .send_limited(&self.limiter)
             .await?;
@@ -1257,7 +1303,7 @@ impl VrChatClient {
     ) -> Result<(), VrChatError> {
         let response = self
             .http
-            .delete(self.url(&format!("/groups/{group_id}/posts/{post_id}")))
+            .delete(self.url(&format!("/groups/{group_id}/posts/{post_id}"))?)
             .send_limited(&self.limiter)
             .await?;
         let status = response.status();
@@ -1279,7 +1325,7 @@ impl VrChatClient {
     ) -> Result<crate::models::GroupTransferable, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/groups/{group_id}/transfer")))
+            .get(self.url(&format!("/groups/{group_id}/transfer"))?)
             .query(&[("transferTargetId", target_user_id)])
             .send_limited(&self.limiter)
             .await?;
@@ -1298,7 +1344,7 @@ impl VrChatClient {
     ) -> Result<(), VrChatError> {
         let response = self
             .http
-            .post(self.url(&format!("/groups/{group_id}/transfer")))
+            .post(self.url(&format!("/groups/{group_id}/transfer"))?)
             .json(&serde_json::json!({ "transferTargetId": target_user_id }))
             .send_limited(&self.limiter)
             .await?;
@@ -1314,7 +1360,7 @@ impl VrChatClient {
     pub async fn cancel_group_transfer(&self, group_id: &str) -> Result<(), VrChatError> {
         let response = self
             .http
-            .delete(self.url(&format!("/groups/{group_id}/transfer")))
+            .delete(self.url(&format!("/groups/{group_id}/transfer"))?)
             .send_limited(&self.limiter)
             .await?;
         let status = response.status();
@@ -1337,7 +1383,7 @@ impl VrChatClient {
     ) -> Result<Vec<serde_json::Value>, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/groups/{group_id}/instances")))
+            .get(self.url(&format!("/groups/{group_id}/instances"))?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -1348,7 +1394,7 @@ impl VrChatClient {
     pub async fn get_print(&self, print_id: &str) -> Result<serde_json::Value, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/prints/{print_id}")))
+            .get(self.url(&format!("/prints/{print_id}"))?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -1359,7 +1405,7 @@ impl VrChatClient {
     pub async fn get_prop(&self, prop_id: &str) -> Result<serde_json::Value, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/props/{prop_id}")))
+            .get(self.url(&format!("/props/{prop_id}"))?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -1374,7 +1420,7 @@ impl VrChatClient {
     ) -> Result<serde_json::Value, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/user/{user_id}/inventory/{inventory_item_id}")))
+            .get(self.url(&format!("/user/{user_id}/inventory/{inventory_item_id}"))?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -1403,7 +1449,7 @@ impl VrChatClient {
         let result = async {
             let response = self
                 .http
-                .get(self.url(&format!("/worlds/{world_id}")))
+                .get(self.url(&format!("/worlds/{world_id}"))?)
                 .send_limited(&self.limiter)
                 .await?;
             Self::parse_response(response).await
@@ -1436,7 +1482,7 @@ impl VrChatClient {
         let result = async {
             let response = self
                 .http
-                .get(self.url(&format!("/avatars/{avatar_id}")))
+                .get(self.url(&format!("/avatars/{avatar_id}"))?)
                 .send_limited(&self.limiter)
                 .await?;
             Self::parse_response(response).await
@@ -1457,7 +1503,7 @@ impl VrChatClient {
     ) -> Result<Vec<crate::models::World>, VrChatError> {
         let response = self
             .http
-            .get(self.url("/worlds"))
+            .get(self.url("/worlds")?)
             .query(&[
                 ("search", query),
                 ("n", &n.to_string()),
@@ -1480,7 +1526,7 @@ impl VrChatClient {
     ) -> Result<Vec<crate::models::UserSearchResult>, VrChatError> {
         let response = self
             .http
-            .get(self.url("/users"))
+            .get(self.url("/users")?)
             .query(&[
                 ("search", query),
                 ("n", &n.to_string()),
@@ -1504,7 +1550,7 @@ impl VrChatClient {
     ) -> Result<Vec<crate::models::Group>, VrChatError> {
         let response = self
             .http
-            .get(self.url("/groups"))
+            .get(self.url("/groups")?)
             .query(&[
                 ("query", query),
                 ("n", &n.to_string()),
@@ -1524,7 +1570,7 @@ impl VrChatClient {
     ) -> Result<crate::models::Instance, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/instances/{world_id}:{instance_id}")))
+            .get(self.url(&format!("/instances/{world_id}:{instance_id}"))?)
             .send_limited(&self.limiter)
             .await?;
         Self::parse_response(response).await
@@ -1540,7 +1586,7 @@ impl VrChatClient {
     ) -> Result<Option<String>, VrChatError> {
         let response = self
             .http
-            .get(self.url(&format!("/instances/{world_id}:{instance_id}/shortName")))
+            .get(self.url(&format!("/instances/{world_id}:{instance_id}/shortName"))?)
             .send_limited(&self.limiter)
             .await?;
         let value: crate::models::InstanceShortNameResponse =
@@ -1559,7 +1605,7 @@ impl VrChatClient {
     ) -> Result<crate::models::Instance, VrChatError> {
         let response = self
             .http
-            .post(self.url("/instances"))
+            .post(self.url("/instances")?)
             .json(request)
             .send_limited(&self.limiter)
             .await?;
@@ -1580,7 +1626,7 @@ impl VrChatClient {
     ) -> Result<crate::models::Instance, VrChatError> {
         let mut request = self
             .http
-            .delete(self.url(&format!("/instances/{world_id}:{instance_id}")));
+            .delete(self.url(&format!("/instances/{world_id}:{instance_id}"))?);
         if let Some(hard_close) = hard_close {
             request = request.query(&[("hardClose", hard_close.to_string())]);
         }
@@ -1651,17 +1697,8 @@ impl VrChatClient {
         let Some(member) = self.get_group_member(group_id, user_id).await? else {
             return Ok(false);
         };
-        let Some(roles) = &group.roles else {
-            return Ok(false);
-        };
-        Ok(roles
-            .iter()
-            .filter(|role| member.role_ids.contains(&role.id))
-            .any(|role| {
-                role.permissions
-                    .iter()
-                    .any(|held| held == PERMISSION_ALL || permissions.contains(&held.as_str()))
-            }))
+        roles_grant_any(group.roles.as_deref(), &member.role_ids, permissions)
+            .map_err(VrChatError::UnexpectedShape)
     }
 
     async fn has_group_permission(
@@ -1992,9 +2029,83 @@ async fn attempt_login_clearing_stored_credentials_on_rejection(
     }
 }
 
+/// Whether the member's roles grant any of `permissions`.
+///
+/// "No" needs every role the member holds to be described in the group
+/// response. A role the response leaves out could be the moderator role, so
+/// when nothing described grants the permission and something is missing,
+/// the answer is unknown -- an error -- rather than "no". The automatic ban
+/// treats an error as "could not check" and does not ban, which is the safe
+/// side: answering "no" here once made it ban someone whose rights simply
+/// had not been returned.
+fn roles_grant_any(
+    group_roles: Option<&[crate::models::GroupRole]>,
+    member_role_ids: &[String],
+    permissions: &[&str],
+) -> Result<bool, String> {
+    let described = group_roles.unwrap_or_default();
+    let granted = described
+        .iter()
+        .filter(|role| member_role_ids.contains(&role.id))
+        .any(|role| {
+            role.permissions
+                .iter()
+                .any(|held| held == PERMISSION_ALL || permissions.contains(&held.as_str()))
+        });
+    if granted {
+        return Ok(true);
+    }
+    let unresolved: Vec<&str> = member_role_ids
+        .iter()
+        .filter(|id| !described.iter().any(|role| &role.id == *id))
+        .map(String::as_str)
+        .collect();
+    if unresolved.is_empty() {
+        Ok(false)
+    } else {
+        Err(format!(
+            "the group response did not describe the member's role(s) {}",
+            unresolved.join(", ")
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_id_can_never_leave_its_place_in_the_path() {
+        assert_eq!(unsafe_path_reason("/users/usr_849ac025-7f46-4645-b23a-ac52fd13dfac"), None);
+        assert_eq!(unsafe_path_reason("/users/8JoV9XEdpo"), None, "old-style ids are fine");
+        assert_eq!(
+            unsafe_path_reason("/instances/wrld_aaaa:12345~group(grp_x)~groupAccessType(members)~region(us)"),
+            None
+        );
+        assert_eq!(unsafe_path_reason("/groups/grp_x/members/usr_x/roles/grol_y"), None);
+        for bad in [
+            "/groups/grp_x/bans/usr_a/../..",
+            "/groups/grp_x/bans/..",
+            "/groups/grp_x/bans/usr_a/./x",
+            "/groups/grp_x/bans/%2e%2e",
+            "/groups/grp_x/bans/usr_a?x=1",
+            "/groups/grp_x/bans/usr_a#x",
+            "/groups/grp_x/bans/usr\\..\\..",
+            "/groups/grp_x/bans/usr a",
+            "/groups/grp_x/bans/",
+            "/groups//bans/usr_a",
+            "users/usr_a",
+        ] {
+            assert!(unsafe_path_reason(bad).is_some(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsafe_id_is_refused_before_anything_is_sent() {
+        let client = VrChatClient::with_base_url("http://127.0.0.1:9").unwrap();
+        let error = client.unban_from_group("grp_x", "usr_a/../..").await.unwrap_err();
+        assert!(matches!(error, VrChatError::UnsafeId(_)), "{error}");
+    }
     use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -3580,5 +3691,26 @@ mod tests {
             !include_str!("client.rs").contains(&raw_send),
             "raw HTTP sends must live only inside SendLimited"
         );
+    }
+
+    #[test]
+    fn an_undescribed_role_is_not_read_as_no_permission() {
+        let role = |id: &str, permissions: &[&str]| crate::models::GroupRole {
+            id: id.to_string(),
+            group_id: None,
+            name: id.to_string(),
+            description: None,
+            permissions: permissions.iter().map(|p| p.to_string()).collect(),
+            ..serde_json::from_str::<crate::models::GroupRole>(r#"{"id":"x","name":"x"}"#).unwrap()
+        };
+        let moderator = ["group-bans-manage"];
+        let held = vec!["grol_mod".to_string()];
+        // Roles missing from the response entirely, or this role missing.
+        assert!(super::roles_grant_any(None, &held, &moderator).is_err());
+        assert!(super::roles_grant_any(Some(&[role("grol_other", &[])]), &held, &moderator).is_err());
+        // Described and granting, described and not granting, no roles at all.
+        assert_eq!(super::roles_grant_any(Some(&[role("grol_mod", &["group-bans-manage"])]), &held, &moderator), Ok(true));
+        assert_eq!(super::roles_grant_any(Some(&[role("grol_mod", &["group-galleries-manage"])]), &held, &moderator), Ok(false));
+        assert_eq!(super::roles_grant_any(None, &[], &moderator), Ok(false));
     }
 }

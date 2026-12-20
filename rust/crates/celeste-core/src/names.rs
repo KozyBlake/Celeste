@@ -82,6 +82,64 @@ pub fn to_visual_ascii(name: &str) -> Option<String> {
     }
 }
 
+/// A name reduced to how it looks, for spotting one account dressed up as
+/// another.
+///
+/// The mixed-letter check catches a name that borrows letters from another
+/// alphabet. It cannot catch a name built only from Latin lookalikes, such
+/// as fullwidth `Ｃｈｕｒｃｈ` or `ɑ` for `a`, because those are all the
+/// Latin alphabet. Two names with the same skeleton look the same on a
+/// nameplate: lookalike letters become the letter they imitate, case and
+/// separators are dropped, and the usual swaps (`1`, `I` and `l`; `0` and
+/// `o`; `rn` and `m`; `vv` and `w`) are folded together. `None` for names
+/// too short to compare without false alarms.
+pub fn name_skeleton(name: &str) -> Option<String> {
+    let base = to_visual_ascii(name).or_else(|| to_ascii(name))?;
+    let mut folded = String::with_capacity(base.len());
+    for c in base.to_lowercase().chars() {
+        match c {
+            '1' | 'i' | '|' | '!' => folded.push('l'),
+            '0' => folded.push('o'),
+            '5' => folded.push('s'),
+            c if c.is_ascii_alphanumeric() => folded.push(c),
+            _ => {}
+        }
+    }
+    let folded = folded.replace("rn", "m").replace("vv", "w");
+    (folded.chars().count() >= 3).then_some(folded)
+}
+
+/// Whether a name carries characters that draw nothing, or that reorder
+/// the text around them: zero-width spaces, direction overrides, filler
+/// characters and the like. They let a name look identical to someone
+/// else's while being a different name, or look different from how it is
+/// stored. A joiner between two symbols, which builds emoji, doesn't count.
+pub fn has_hidden_characters(name: &str) -> bool {
+    let chars: Vec<char> = name.chars().collect();
+    chars.iter().enumerate().any(|(index, &c)| {
+        if c == '\u{200D}' {
+            let symbol = |i: Option<usize>| {
+                i.and_then(|i| chars.get(i)).is_some_and(|c| {
+                    matches!(
+                        unicode_general_category::get_general_category(*c),
+                        GeneralCategory::OtherSymbol | GeneralCategory::ModifierSymbol
+                    ) || ('\u{1F000}'..='\u{1FAFF}').contains(c)
+                })
+            };
+            return !(symbol(index.checked_sub(1)) && symbol(Some(index + 1)));
+        }
+        matches!(
+            c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{180E}'
+                | '\u{200B}' | '\u{200C}' | '\u{200E}' | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{2800}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}'
+        )
+    })
+}
+
 /// Port of `Names.hasLatinLetter`.
 pub fn has_latin_letter(name: &str) -> bool {
     if name.is_empty() {
@@ -202,6 +260,46 @@ pub fn describe_scripts(name: &str) -> String {
         1 => scripts.remove(0),
         2 => format!("{} and {}", scripts[0], scripts[1]),
         _ => "mixed scripts".to_string(),
+    }
+}
+
+/// The advisory shown for a mixed-letter name: `Mixed-character name
+/// (Greek)`, naming the alphabets mixed into it so a moderator knows what
+/// to look for on the nameplate.
+pub fn mixed_letter_advisory(display_name: &str) -> String {
+    match spoken_alphabets(display_name) {
+        Some(alphabets) => format!("Mixed-character name ({alphabets})"),
+        None => "Mixed-character name".to_string(),
+    }
+}
+
+/// The clause a mixed-letter name adds to the combined join call-out:
+/// `Greek letters in name.`
+///
+/// The call-out already opens with the name as it looks on the nameplate
+/// ([`sanitize_name_for_speech`]) -- the thing the listener will be
+/// searching the instance for -- so this only has to say that it is not
+/// really spelled that way, and with what. Any alphabet counts, not only
+/// the ones with Latin lookalikes, so a name mixing Latin and Japanese is
+/// read out as well.
+pub fn mixed_letter_clause(display_name: &str) -> String {
+    match spoken_alphabets(display_name) {
+        Some(alphabets) if alphabets == "several alphabets" => {
+            "Letters from several alphabets in name.".to_string()
+        }
+        Some(alphabets) => format!("{alphabets} letters in name."),
+        None => "Mixed letters in name.".to_string(),
+    }
+}
+
+/// [`describe_scripts`] worded for a sentence: `None` when it names
+/// nothing, and "several alphabets" in place of its "mixed scripts", which
+/// would read as "mixed-character name (mixed scripts)".
+fn spoken_alphabets(display_name: &str) -> Option<String> {
+    match describe_scripts(display_name).as_str() {
+        "" => None,
+        "mixed scripts" => Some("several alphabets".to_string()),
+        alphabets => Some(alphabets.to_string()),
     }
 }
 
@@ -432,6 +530,31 @@ fn visual_latin_for(c: char) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn lookalike_names_share_a_skeleton() {
+        let church = name_skeleton("Church").unwrap();
+        for disguise in ["Ｃｈｕｒｃｈ", "ᴄʜᴜʀᴄʜ", "Chu\u{200B}rch", "Сhurch", "church", "Chur_ch", "CHURCH"] {
+            assert_eq!(name_skeleton(disguise).as_deref(), Some(church.as_str()), "{disguise}");
+        }
+        assert_eq!(name_skeleton("BIake"), name_skeleton("Blake"), "capital I for l");
+        assert_eq!(name_skeleton("B1ake"), name_skeleton("Blake"));
+        assert_eq!(name_skeleton("harrn"), name_skeleton("harm"));
+        assert_eq!(name_skeleton("hɑrm342"), name_skeleton("harm342"), "Latin alpha for a");
+        assert_ne!(name_skeleton("Church"), name_skeleton("Chuck"));
+        assert_eq!(name_skeleton("Al"), None, "too short to compare");
+    }
+
+    #[test]
+    fn hidden_characters_are_found_but_emoji_are_not() {
+        assert!(has_hidden_characters("Chu\u{200B}rch"));
+        assert!(has_hidden_characters("\u{202E}kcalB"));
+        assert!(has_hidden_characters("Blake\u{3164}"));
+        assert!(has_hidden_characters("Bl\u{200D}ake"));
+        assert!(!has_hidden_characters("Blake Belladonna"));
+        assert!(!has_hidden_characters("hαrm342"));
+        assert!(!has_hidden_characters("Family \u{1F468}\u{200D}\u{1F469}"));
+    }
+
     /// The display name out of the repo owner's own VRChat log: Latin text
     /// with Cyrillic lookalikes substituted in. Exactly the case this module
     /// exists to catch, so it's pinned as a test rather than a synthetic
@@ -444,6 +567,25 @@ mod tests {
         // ...and reads aloud as what the nameplate shows, not as a
         // transliteration of the Cyrillic.
         assert_eq!(to_visual_ascii(SPOOFED).as_deref(), Some("BlakeBelladonna"));
+    }
+
+    #[test]
+    fn a_mixed_letter_clause_names_the_alphabet() {
+        assert_eq!(mixed_letter_clause("hαrm342"), "Greek letters in name.");
+        assert_eq!(mixed_letter_clause(SPOOFED), "Cyrillic letters in name.");
+        // Alphabets without Latin lookalikes are announced too.
+        assert_eq!(mixed_letter_clause("Blakeさくら"), "Japanese letters in name.");
+        assert_eq!(mixed_letter_clause("Вlαke"), "Cyrillic and Greek letters in name.");
+        assert_eq!(mixed_letter_clause("Bлαkeさ"), "Letters from several alphabets in name.");
+        // ...and the call-out it joins says the name as the nameplate shows it.
+        assert_eq!(sanitize_name_for_speech("hαrm342"), "harm342");
+    }
+
+    #[test]
+    fn a_mixed_letter_advisory_names_the_alphabet() {
+        assert_eq!(mixed_letter_advisory("hαrm342"), "Mixed-character name (Greek)");
+        assert_eq!(mixed_letter_advisory("Bлαkeさ"), "Mixed-character name (several alphabets)");
+        assert_eq!(mixed_letter_advisory("Blake"), "Mixed-character name");
     }
 
     #[test]

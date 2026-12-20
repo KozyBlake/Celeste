@@ -55,20 +55,21 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
             return super::reply_ephemeral(ctx, command, &format!("No VRChat user found with id {vrc_id} ({err})")).await;
         }
     };
+    let display_name_md = crate::events::audit_emitter::escape_markdown(&display_name);
 
     if !celeste_data.user_metadata_exists(&vrc_id) {
         return super::reply_ephemeral(
             ctx,
             command,
             &format!(
-                "No VRChat user metadata found for [{display_name}](https://vrchat.com/home/user/{vrc_id})"
+                "No VRChat user metadata found for [{display_name_md}](https://vrchat.com/home/user/{vrc_id})"
             ),
         )
         .await;
     }
     let user_meta = celeste_data.user_metadata(&vrc_id);
     let mut lines =
-        vec![format!("VRChat user metadata for [{display_name}](<https://vrchat.com/home/user/{vrc_id}>):")];
+        vec![format!("VRChat user metadata for [{display_name_md}](<https://vrchat.com/home/user/{vrc_id}>):")];
 
     if !user_meta.audit_entry_ids.is_empty() {
         lines.push("### Moderation events:".to_string());

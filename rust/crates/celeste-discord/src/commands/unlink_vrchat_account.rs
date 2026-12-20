@@ -31,7 +31,10 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
         return super::reply_ephemeral(ctx, command, "You don't have a linked VRChat account.").await;
     };
 
-    if let Some(pending) = ctx.data.read().await.get::<PendingVrChatLinksKey>().cloned() {
+    // Taken in its own statement so the shared-data guard is released
+    // before waiting on the pending-links lock.
+    let pending = ctx.data.read().await.get::<PendingVrChatLinksKey>().cloned();
+    if let Some(pending) = pending {
         pending.write().await.remove(&snowflake);
     }
     celeste_data.unlink_by_snowflake(&snowflake);

@@ -25,8 +25,49 @@ pub fn maybe_ellipsis(max_length: usize, value: &str) -> String {
     out
 }
 
+/// Whether a service address is safe to trust over the network: `https://`
+/// anywhere, or plain `http://` only to this machine itself. Anything on
+/// the path between can read and rewrite a plain http answer, which for an
+/// avatar search provider means the matches Celeste shows moderators.
+pub fn is_encrypted_or_local_url(url: &str) -> bool {
+    let url = url.trim();
+    if url.len() > "https://".len() && url[..8].eq_ignore_ascii_case("https://") {
+        return true;
+    }
+    let Some(rest) = url.get(..7).filter(|scheme| scheme.eq_ignore_ascii_case("http://")).map(|_| &url[7..]) else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plain_http_is_only_trusted_to_this_machine() {
+        assert!(is_encrypted_or_local_url("https://api.avtrdb.com/v2/avatar/search/vrcx"));
+        assert!(is_encrypted_or_local_url("HTTPS://example.com/x"));
+        assert!(is_encrypted_or_local_url("http://localhost:8080/vrcx"));
+        assert!(is_encrypted_or_local_url("http://127.0.0.1/vrcx"));
+        assert!(is_encrypted_or_local_url("http://[::1]:9000/vrcx"));
+        assert!(!is_encrypted_or_local_url("http://example.com/vrcx"));
+        assert!(!is_encrypted_or_local_url("http://localhost.evil.com/vrcx"));
+        assert!(!is_encrypted_or_local_url("http://localhost@evil.com/vrcx"));
+        assert!(!is_encrypted_or_local_url("http://192.168.1.10/vrcx"));
+        assert!(!is_encrypted_or_local_url("ftp://localhost/x"));
+        assert!(!is_encrypted_or_local_url("https://"));
+    }
+
     use super::*;
 
     #[test]

@@ -465,6 +465,9 @@ async fn run_import(
     let Some(attachment) = find_attachment(options, "import-file") else {
         return super::reply_ephemeral(ctx, command, "`import-file` is required.").await;
     };
+    if let Some(refusal) = super::import_too_big(attachment) {
+        return super::reply_ephemeral(ctx, command, &refusal).await;
+    }
     let bytes = match attachment.download().await {
         Ok(bytes) => bytes,
         Err(err) => {

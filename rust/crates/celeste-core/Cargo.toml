@@ -40,5 +40,21 @@ lzma-rust2.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The key that unlocks the saved logins lives in the system keyring when
+# there is one: the Secret Service (GNOME Keyring, KWallet) on Linux, over
+# a pure-Rust D-Bus client so no system library is needed; Credential
+# Manager on Windows; the Keychain on macOS.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["async-secret-service", "crypto-rust", "async-io"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
+
+# Making the saved-login files readable by the current account only, when
+# the data folder sits outside the user profile.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+
 [dev-dependencies]
 tempfile = "3"

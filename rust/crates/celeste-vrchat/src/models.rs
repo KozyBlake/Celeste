@@ -29,6 +29,11 @@ pub struct User {
     pub id: String,
     #[serde(rename = "displayName")]
     pub display_name: Option<String>,
+    /// Where VRChat says the account is: an instance location for your own
+    /// account and, usually, for friends; `private`, `offline` or
+    /// `traveling` otherwise; absent when VRChat doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
     #[serde(rename = "userIcon")]
     pub user_icon: Option<String>,
     #[serde(rename = "currentAvatarImageUrl")]

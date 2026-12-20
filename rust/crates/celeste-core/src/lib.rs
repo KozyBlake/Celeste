@@ -30,6 +30,8 @@ pub mod rejoin_pattern;
 pub mod pronoun_lists;
 pub mod pronoun_validator;
 pub mod secure_store;
+pub mod file_privacy;
+pub mod key_storage;
 pub mod self_crash;
 pub mod settings;
 pub mod staff_list;

@@ -185,6 +185,7 @@ pub(crate) async fn execute_with_context(
         Ok(user) => user.display_name.unwrap_or_else(|| target_id.to_string()),
         Err(err) => return Err(format!("No VRChat user found with id {target_id} ({err})")),
     };
+    let display_name_md = crate::events::audit_emitter::escape_markdown(&display_name);
 
     let currently_banned = match context.client.get_group_member(&context.group_id, target_id).await {
         Ok(Some(member)) => is_banned_member(&member),
@@ -205,10 +206,10 @@ pub(crate) async fn execute_with_context(
             Err(error) => return Err(format!("Could not save the pending moderation action: {error}")),
         }
         match context.client.ban_from_group(&context.group_id, target_id).await {
-            Ok(_) => Ok(format!("Banned {display_name}")),
+            Ok(_) => Ok(format!("Banned {display_name_md}")),
             Err(err) => {
                 let _ = pending.take_pending("group.user.ban", target_id);
-                Err(format!("Failed to ban {display_name}: {err}"))
+                Err(format!("Failed to ban {display_name_md}: {err}"))
             }
         }
     } else {
@@ -224,10 +225,10 @@ pub(crate) async fn execute_with_context(
             Err(error) => return Err(format!("Could not save the pending moderation action: {error}")),
         }
         match context.client.unban_from_group(&context.group_id, target_id).await {
-            Ok(_) => Ok(format!("Unbanned {display_name}")),
+            Ok(_) => Ok(format!("Unbanned {display_name_md}")),
             Err(err) => {
                 let _ = pending.take_pending("group.user.unban", target_id);
-                Err(format!("Failed to unban {display_name}: {err}"))
+                Err(format!("Failed to unban {display_name_md}: {err}"))
             }
         }
     }

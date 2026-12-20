@@ -27,3 +27,8 @@ sha1.workspace = true
 [dev-dependencies]
 wiremock = "0.6"
 tempfile = "3"
+
+# Handing Steam and VRChat back the user's own file creation mask when
+# Celeste launches them.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

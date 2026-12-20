@@ -265,8 +265,17 @@ impl AuditPoller {
                 .config
                 .map_value("auditExType2channelSf", "groupex.instance.monitor")
                 .is_some_and(|value| !value.trim().is_empty());
+        // One copy of the Discord handle for the whole entry, taken here
+        // with the lock released at once. Re-reading it later had two
+        // failure modes: a disconnect during the lookups below left the
+        // later read empty, so the entry was recorded as handled without
+        // ever being posted; and holding the read guard across the send let
+        // a reconnect's queued write and the error reporter's second read
+        // deadlock each other, stopping the poller for good. With this copy,
+        // a disconnect simply makes the send fail and the entry is held.
+        let http = self.http.read().await.clone();
         if (channel.is_some() || monitored)
-            && self.http.read().await.is_none()
+            && http.is_none()
             && self.discord_token_stored()
         {
             return Ok(Delivery::Held("Celeste is not connected to Discord right now".to_string()));
@@ -326,6 +335,20 @@ impl AuditPoller {
                 }
                 Ok(None) => {}
                 Err(error) => tracing::warn!(%error, target_id, "Could not consume pending moderation action"),
+            }
+        }
+        // An unban, by anyone, ends the ban a timer was waiting to lift. Left
+        // in place, the timer would later lift whatever ban came next. Only
+        // an unban made after the timer was set counts: an older entry seen
+        // late must not cancel a timer set since.
+        if entry.event_type == "group.user.unban" {
+            if let Some(target_id) = entry.target_id.as_deref() {
+                let pending = crate::pending_moderation::PendingModeration::open(self.config.data_dir());
+                if let Some(timed) = pending.timed_bans().get(target_id) {
+                    if timed.set_at.is_none_or(|set_at| entry.created_at.timestamp_millis() > set_at) {
+                        let _ = pending.remove_timed_ban(target_id);
+                    }
+                }
             }
         }
         let mut pending_claimed = false;
@@ -401,7 +424,7 @@ impl AuditPoller {
             _ => None,
         };
 
-        if let (Some(http), Some(channel)) = (self.http.read().await.clone(), channel) {
+        if let (Some(http), Some(channel)) = (http, channel) {
             let mut embed = entry_embed(&entry, target.as_ref());
             if let Some(url) = previous_instance.as_ref().and_then(AuditEntryMetadata::message_url) {
                 embed = embed.title("Instance Close").url(url);
@@ -564,7 +587,8 @@ impl AuditPoller {
             // Java's visible sentence uses `kickThreshold * 24`, even though
             // the query window uses `heuristicPeriodDays`; preserve it.
             .description(format!(
-                "{display_name} has been kicked from group instances {kicks} time{} in the last {} hours",
+                "{} has been kicked from group instances {kicks} time{} in the last {} hours",
+                crate::events::audit_emitter::escape_markdown(display_name),
                 if kicks == 1 { "" } else { "s" },
                 threshold * 24,
             ))
@@ -582,14 +606,22 @@ impl AuditPoller {
             .collect::<Vec<_>>()
             .join(", ");
         let message = watched.message.as_deref().unwrap_or_default();
-        let embed = extended_embed("Watched Moderation", 0xFF7F7F)
+        // Discord refuses a whole post when one field is empty, and a watched
+        // entry with no tags or no message is common, so those read
+        // "(none)" rather than costing the post.
+        use crate::events::audit_emitter::field_value;
+        let none = || "*(none)*".to_string();
+        let mut embed = extended_embed("Watched Moderation", 0xFF7F7F)
             .title(display_name)
-            .url(format!("https://vrchat.com/home/user/{}", target.id))
-            .description(message)
+            .url(format!("https://vrchat.com/home/user/{}", target.id));
+        if !message.trim().is_empty() {
+            embed = embed.description(message);
+        }
+        let embed = embed
             .field("User ID", format!("`{}`", target.id), false)
             .field("Type", format!("`{}`", watched.r#type.as_str()), false)
-            .field("Tags", tags, false)
-            .field("Message", message, false)
+            .field("Tags", field_value(tags).unwrap_or_else(none), false)
+            .field("Message", field_value(message.to_string()).unwrap_or_else(none), false)
             .field("Critical", format!("`{}`", watched.critical), true)
             .field("Priority", format!("`{}`", watched.priority), true)
             .field("Silent", format!("`{}`", watched.silent), true);
@@ -766,7 +798,17 @@ impl AuditPoller {
         for (target_id, timed) in pending.timed_bans() {
             if timed.expires_at > now { continue; }
             let banned = match client.get_group_member(&group_id, &target_id).await {
-                Ok(Some(member)) => crate::commands::vrchat_user_ban::is_banned_member(&member),
+                Ok(Some(member)) => {
+                    let banned = crate::commands::vrchat_user_ban::is_banned_member(&member);
+                    if banned && !crate::pending_moderation::ban_belongs_to_timer(member.banned_at.as_deref(), &timed) {
+                        // They were unbanned and banned again since this timer
+                        // was set; the current ban is not this timer's to lift.
+                        tracing::info!(target_id, "Timed ban expired, but a newer ban is in place; leaving it and dropping the timer");
+                        let _ = pending.remove_timed_ban(&target_id);
+                        continue;
+                    }
+                    banned
+                }
                 Ok(None) => false,
                 Err(error) => {
                     tracing::warn!(%error, target_id, "Timed-ban membership lookup failed; will retry");
@@ -776,6 +818,15 @@ impl AuditPoller {
             if !banned {
                 let _ = pending.remove_timed_ban(&target_id);
                 continue;
+            }
+            // The loop works from a snapshot taken before the membership
+            // lookup; a moderator may have changed or removed this timer in
+            // the meantime. `timed_bans` rereads the file, so act only on the
+            // timer as it stands now.
+            let current = pending.timed_bans().remove(&target_id);
+            match current {
+                Some(current) if current.expires_at <= Utc::now().timestamp_millis() => {}
+                _ => continue,
             }
             // `false` means an unban of this person is already marked as
             // on its way. Skipping here made that permanent whenever the
@@ -1156,7 +1207,18 @@ fn entry_embed(entry: &GroupAuditLogEntry, target: Option<&celeste_vrchat::model
     let mut embed = CreateEmbed::new()
         .colour(Colour::new(event_colour(&entry.event_type)))
         .title(event_title(&entry.event_type))
-        .description(entry.description.clone().unwrap_or_else(|| event_title(&entry.event_type)))
+        // VRChat writes this sentence with the target's display name in it,
+        // exactly as they chose it. Names may hold brackets, and an embed
+        // description turns `[text](address)` into a link, so a name like
+        // `[VRChat Support](https://…)` became a disguised link in your
+        // moderation channel. The sentence is plain text; it is escaped.
+        .description(
+            entry
+                .description
+                .as_deref()
+                .map(crate::events::audit_emitter::escape_markdown)
+                .unwrap_or_else(|| event_title(&entry.event_type)),
+        )
         .timestamp(serenity::model::Timestamp::from_unix_timestamp(entry.created_at.timestamp()).expect("chrono timestamp is in range"))
         .footer(CreateEmbedFooter::new(format!(
             "{} {} \u{2727} {}",
@@ -1259,8 +1321,11 @@ fn entry_embed(entry: &GroupAuditLogEntry, target: Option<&celeste_vrchat::model
             embed = embed.title(format!("{verb} Role {prep} {target_name}"))
                 .url(format!("https://vrchat.com/home/user/{target_id}"))
                 .description(format!(
-                    "[{actor_name}](https://vrchat.com/home/user/{actor_id}) {} the role \"[{role_name}](https://vrchat.com/home/group/{group_id}/settings/roles/{role_id})\" {prep} [{target_name}](https://vrchat.com/home/user/{target_id})",
+                    "[{}](https://vrchat.com/home/user/{actor_id}) {} the role \"[{}](https://vrchat.com/home/group/{group_id}/settings/roles/{role_id})\" {prep} [{}](https://vrchat.com/home/user/{target_id})",
+                    crate::events::audit_emitter::escape_markdown(actor_name),
                     if assigning { "assigned" } else { "unassigned" },
+                    crate::events::audit_emitter::escape_markdown(role_name),
+                    crate::events::audit_emitter::escape_markdown(target_name),
                 ));
         }
         "group.role.create" | "group.role.delete" => {

@@ -188,7 +188,11 @@ async fn synthesize_and_queue(
     voice: String,
 ) -> anyhow::Result<()> {
     let output = std::env::temp_dir().join(format!("celeste-tts-{}.wav", uuid::Uuid::new_v4()));
-    synthesize_wav(&output, &text, &voice).await?;
+    if let Err(error) = synthesize_wav(&output, &text, &voice).await {
+        // A synthesizer that fails partway can still leave a file behind.
+        let _ = tokio::fs::remove_file(&output).await;
+        return Err(error);
+    }
     // A synthesizer that "succeeds" but writes nothing produces silence in
     // voice, which is indistinguishable from TTS being broken. Catch it
     // here where we can still say what happened.
@@ -209,9 +213,19 @@ async fn queue_audio_file(
     channel_id: u64,
     output: PathBuf,
 ) -> anyhow::Result<()> {
-    let call = manager
+    // Until the track owns it, the file is ours to clean up: a failed join
+    // (no permission to the channel, a Discord outage) used to leave one
+    // WAV behind per announcement.
+    let call = match manager
         .join(GuildId::new(guild_id), ChannelId::new(channel_id))
-        .await?;
+        .await
+    {
+        Ok(call) => call,
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&output).await;
+            return Err(error.into());
+        }
+    };
     let track = call
         .lock()
         .await
@@ -225,7 +239,11 @@ async fn queue_audio_file(
     // queued. Keep the file until Songbird says this particular track has
     // ended (or failed), then remove it.
     let cleanup = DeleteAudioFile::new(output);
-    track.add_event(Event::Track(TrackEvent::End), cleanup.clone())?;
+    if let Err(error) = track.add_event(Event::Track(TrackEvent::End), cleanup.clone()) {
+        // The track has already ended or was dropped, so no hook will fire.
+        cleanup.remove().await;
+        return Err(error.into());
+    }
     if let Err(error) = track.add_event(Event::Track(TrackEvent::Error), cleanup) {
         // End cleanup is already installed, so an inability to add the
         // extra error hook must not turn a successfully queued utterance
@@ -352,7 +370,10 @@ async fn synthesize_wav(output: &Path, text: &str, voice: &str) -> anyhow::Resul
         if !name.trim().is_empty() {
             command.arg("-v").arg(name.trim());
         }
-        let status = command.arg(text).status().await?;
+        let status = command
+            .arg(&*celeste_core::tts_voices::safe_text_arg(text))
+            .status()
+            .await?;
         anyhow::ensure!(status.success(), "eSpeak exited with {status}");
         return Ok(());
     }

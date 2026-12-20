@@ -42,6 +42,33 @@ fn now_ms() -> i64 {
 pub struct TimedBan {
     pub expires_at: i64,
     pub actor_user_id: String,
+    /// When this timer was set or last changed (epoch ms). Lets the expiry
+    /// check tell the ban this timer belongs to from a newer one. Absent on
+    /// timers written by older builds, which keep the old behaviour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_at: Option<i64>,
+}
+
+/// How far a ban's recorded start may fall after its timer was set and
+/// still be the same ban: the ban request and the timer are written a
+/// moment apart, and VRChat's clock is not Celeste's.
+const BAN_TIMER_SLACK_MS: i64 = 2 * 60 * 1000;
+
+/// Whether the ban VRChat reports now is the one `timed` was set for.
+///
+/// A timer stores only who and when, so on its own it would lift whatever
+/// ban exists at expiry -- including a permanent ban made after the person
+/// had been unbanned and banned again. A ban that started clearly after the
+/// timer was set is a different ban, and is left alone. When either time is
+/// unknown, the old behaviour stands.
+pub fn ban_belongs_to_timer(banned_at: Option<&str>, timed: &TimedBan) -> bool {
+    let (Some(banned_at), Some(set_at)) = (banned_at, timed.set_at) else {
+        return true;
+    };
+    match chrono::DateTime::parse_from_rfc3339(banned_at) {
+        Ok(banned_at) => banned_at.timestamp_millis() <= set_at + BAN_TIMER_SLACK_MS,
+        Err(_) => true,
+    }
 }
 
 #[derive(Debug)]
@@ -353,10 +380,24 @@ mod tests {
         store.set_timed_ban("usr_target", TimedBan {
             expires_at: 1234,
             actor_user_id: "usr_actor".into(),
+            set_at: None,
         }).unwrap();
         let timed = store.timed_bans();
         assert_eq!(timed["usr_target"].expires_at, 1234);
         assert_eq!(timed["usr_target"].actor_user_id, "usr_actor");
         assert!(store.remove_timed_ban("usr_target").unwrap());
+    }
+
+    #[test]
+    fn a_timer_never_lifts_a_ban_made_after_it() {
+        let set_at = chrono::DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z").unwrap().timestamp_millis();
+        let timed = TimedBan { expires_at: set_at + 86_400_000, actor_user_id: "usr_actor".into(), set_at: Some(set_at) };
+        // The ban made with the timer, a few seconds before it was saved.
+        assert!(ban_belongs_to_timer(Some("2026-12-01T11:59:58Z"), &timed));
+        // Unbanned by hand, then banned again permanently two days later.
+        assert!(!ban_belongs_to_timer(Some("2026-12-03T09:00:00Z"), &timed));
+        // Unknown on either side: unchanged behaviour.
+        assert!(ban_belongs_to_timer(None, &timed));
+        assert!(ban_belongs_to_timer(Some("2026-12-03T09:00:00Z"), &TimedBan { set_at: None, ..timed.clone() }));
     }
 }

@@ -368,6 +368,13 @@ pub(crate) async fn tag_access_denial_for(
     }
 }
 
+/// Rewrites a moderation thread's first message after its tags,
+/// description or redaction change.
+///
+/// It used to rebuild the message from scratch, which dropped the first
+/// line naming the moderator and always wrote "Unclaimed", even for a ban
+/// issued through Celeste that had never been unclaimed. It now builds the
+/// same message the poller first posted, and keeps the claim it already had.
 pub(crate) async fn refresh_aux_message(
     ctx: &Context,
     metadata: &celeste_core::data::AuditEntryMetadata,
@@ -385,36 +392,40 @@ pub(crate) async fn refresh_aux_message(
     ) else {
         return;
     };
-    let tag_text = if metadata.entry_tags.is_empty() {
-        "*(none)*".to_string()
-    } else {
-        metadata
-            .entry_tags
-            .iter()
-            .map(|value| tags.get_tag_label(value))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut content = if metadata.entry_redacted {
-        format!("# **__REDACTED__**\n\nUnclaimed\n### Tags:\n{tag_text}")
-    } else {
-        format!("Unclaimed\n### Tags:\n{tag_text}")
-    };
-    if let Some(description) = metadata
-        .entry_description
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        content.push_str("\n### Description:\n");
-        content.push_str(description);
-    }
-    let _ = serenity::model::id::ChannelId::new(thread)
-        .edit_message(
-            &ctx.http,
-            MessageId::new(message),
-            EditMessage::new().content(content),
+    let (data, settings) = {
+        let shared = ctx.data.read().await;
+        (
+            shared.get::<crate::data::CelesteDataKey>().cloned(),
+            shared.get::<crate::data::SettingsKey>().cloned(),
         )
+    };
+    let Some(data) = data else { return };
+    let thread = serenity::model::id::ChannelId::new(thread);
+    let already_claimed = match thread.message(&ctx.http, MessageId::new(message)).await {
+        Ok(existing) => was_claimed(&existing.content),
+        Err(_) => false,
+    };
+    let body = crate::events::audit_poller::moderation_aux_message(
+        metadata,
+        tags,
+        already_claimed,
+        settings.as_deref(),
+        &data,
+    );
+    let content = if metadata.entry_redacted {
+        format!("# **__REDACTED__**\n\n{body}")
+    } else {
+        body
+    };
+    let _ = thread
+        .edit_message(&ctx.http, MessageId::new(message), EditMessage::new().content(content))
         .await;
+}
+
+/// Whether a moderation thread message shows its event as claimed: it has
+/// no "Unclaimed" line.
+fn was_claimed(content: &str) -> bool {
+    !content.lines().any(|line| line.trim() == "Unclaimed")
 }
 
 #[cfg(test)]

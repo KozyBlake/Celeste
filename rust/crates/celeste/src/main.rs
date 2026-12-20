@@ -155,13 +155,21 @@ fn run() -> anyhow::Result<()> {
     } else {
         celeste_ui::data_dir_prompt::choose_startup_data_dir(&resolved)
     };
+    // Before anything is written: whatever Celeste creates from here on is
+    // readable by this account only, and what an earlier version left
+    // readable by others is closed up.
+    celeste_core::file_privacy::private_by_default();
     std::fs::create_dir_all(&data_dir)?;
+    let tightened = celeste_core::file_privacy::tighten_existing(&data_dir);
 
     startup_splash.status("Opening logs and checking imports...");
     let log_file = celeste_core::log::init(&data_dir)?;
     install_panic_hook();
 
     tracing::info!("App: {} {}", celeste_core::identity::APP_NAME, celeste_core::identity::VERSION);
+    if tightened > 0 {
+        tracing::info!("Made {tightened} of Celeste's files readable by this account only");
+    }
     // Say which of the five rules picked the folder. A blank-looking
     // Celeste is nearly always this line disagreeing with what the person
     // expected, and "Discovered" on its own does not tell them that.
@@ -246,7 +254,17 @@ fn run() -> anyhow::Result<()> {
     celeste_vrchat::entity_cache::install(&data_dir);
 
     startup_splash.status("Loading settings and caches...");
-    let settings = Arc::new(Settings::open(&data_dir));
+    let settings = Arc::new(Settings::open_for_run(&data_dir));
+    // The key to the saved logins is in a keyring that can't be read. The
+    // store was left untouched; starting anyway would mean running without
+    // the logins and inviting them to be entered again into a store that
+    // refuses to save. Stop here and say why.
+    if let Some(reason) = settings.encrypted.locked_reason() {
+        anyhow::bail!(
+            "{reason}\n\nIf this computer has no keyring (a headless server, say), start Celeste with \
+             CELESTE_KEY_STORAGE=file from a desktop session once to move the key back into a file."
+        );
+    }
     let renderer_preference =
         celeste_ui::platform::renderer_preference(&settings.graphics_renderer.get())
             .map_err(anyhow::Error::msg)?;

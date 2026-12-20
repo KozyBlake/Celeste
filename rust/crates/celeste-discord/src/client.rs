@@ -44,7 +44,35 @@ fn intents() -> GatewayIntents {
 /// ever constructing a `JDABuilder`.
 pub async fn build_client(raw_token: Option<&str>) -> Option<serenity::Result<Client>> {
     let token = normalize_discord_bot_token(raw_token)?;
-    Some(Client::builder(&token, intents()).event_handler(Handler).register_songbird().await)
+    Some(
+        client_builder(&token)
+            .event_handler(Handler)
+            .register_songbird()
+            .await,
+    )
+}
+
+/// What any message Celeste sends may ping, unless it says otherwise.
+///
+/// Users and roles a message names on purpose (a ticket's opener and
+/// notify role, a moderator in a report) still ping. `@everyone` and
+/// `@here` never do: some text Celeste posts was written by other people,
+/// a moderation description for one, and a stray `@everyone` in it would
+/// otherwise ping the whole server whenever the bot holds that permission.
+fn default_mentions() -> serenity::builder::CreateAllowedMentions {
+    serenity::builder::CreateAllowedMentions::new()
+        .all_users(true)
+        .all_roles(true)
+        .everyone(false)
+        .replied_user(false)
+}
+
+/// `Client::builder`, with [`default_mentions`] applied to every send.
+fn client_builder(token: &str) -> serenity::client::ClientBuilder {
+    let http = serenity::http::HttpBuilder::new(token)
+        .default_allowed_mentions(default_mentions())
+        .build();
+    serenity::client::ClientBuilder::new_with_http(http, intents())
 }
 
 async fn build_client_with_voice(
@@ -53,7 +81,7 @@ async fn build_client_with_voice(
 ) -> Option<serenity::Result<Client>> {
     let token = normalize_discord_bot_token(raw_token)?;
     Some(
-        Client::builder(&token, intents())
+        client_builder(&token)
             .event_handler(Handler)
             .register_songbird_with(voice)
             .await,
@@ -173,6 +201,15 @@ pub async fn connect_and_serve(token: Option<String>, state: SharedState) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn messages_never_ping_everyone_by_default() {
+        let json = serde_json::to_value(super::default_mentions()).unwrap();
+        let parse: Vec<String> = serde_json::from_value(json["parse"].clone()).unwrap();
+        assert!(parse.contains(&"users".to_string()));
+        assert!(parse.contains(&"roles".to_string()));
+        assert!(!parse.contains(&"everyone".to_string()));
+    }
+
     use super::*;
 
     #[tokio::test]
