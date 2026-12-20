@@ -9,8 +9,12 @@ follow Scarlet's design, and a great many of Celeste's source files are
 ports of a specific Java file rather than original work.
 
 This is a rewrite of their work, not a replacement of their authorship.
-The applicable Scarlet copyright and licence notices remain in place,
-and the credits list Celeste shows under **Help** remains as it was.
+Scarlet's copyright and MIT licence notice is kept in full in
+[`LICENSES/Scarlet-MIT.txt`](LICENSES/Scarlet-MIT.txt). It is also built
+into Celeste itself: it is shown under **Help → Credits / About Celeste**
+and saved next to Celeste's own licence in the data folder. The MIT
+Licence applies to the parts of Celeste that come from Scarlet; Celeste's
+own additions are under the PolyForm Shield licence in `LICENSE`.
 
 Scarlet's logo is not included here and is not Celeste's. It belonged
 to that project and was never ours to carry over.

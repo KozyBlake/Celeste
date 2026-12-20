@@ -48,6 +48,13 @@ for size in 16 24 32 48 64 128 256 512; do
     install -m 644 "$icon" "$dir/$app_id.png"
 done
 install -m 644 "$rust_dir/assets/icons/celeste-256.png" "$appdir/$app_id.png"
+
+# Celeste's licence and the MIT notice for Scarlet, which Celeste is a
+# rewrite of, travel with every copy.
+licenses="$appdir/usr/share/licenses/$app_id"
+mkdir -p "$licenses"
+install -m 644 "$repo/LICENSE" "$licenses/LICENSE"
+install -m 644 "$repo/LICENSES/Scarlet-MIT.txt" "$licenses/Scarlet-MIT.txt"
 cp "$appdir/$app_id.png" "$appdir/.DirIcon"
 
 # OpenSSL is the only system library Celeste links that is not part of the

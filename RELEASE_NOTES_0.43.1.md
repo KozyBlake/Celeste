@@ -283,6 +283,11 @@ than 1024 characters, and three of Celeste's posts could do that:
   `settings.json` untouched.
 - **Brief-visit settings name both ranks.** The brief-visit call-out covers
   Nuisance accounts as well as Visitors, and its settings now say so.
+- **Scarlet's MIT notice travels with Celeste.** Celeste is a rewrite of
+  Scarlet, and Scarlet's MIT Licence asks for its copyright notice to be
+  kept with every copy. It is now in `LICENSES/Scarlet-MIT.txt`, built
+  into Celeste under Help → Credits / About Celeste, saved next to
+  Celeste's licence in the data folder, and packed into the AppImage.
 
 ## Thanks
 

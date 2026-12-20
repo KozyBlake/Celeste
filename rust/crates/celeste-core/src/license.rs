@@ -22,8 +22,14 @@ pub const LICENSE_ID: &str = "PolyForm-Shield-1.0.0";
 /// The licence's full text, as shipped in the repository.
 pub const LICENSE_TEXT: &str = include_str!("../../../../LICENSE");
 
+/// Scarlet's MIT copyright and licence notice. Celeste is a rewrite of
+/// Scarlet, and the MIT Licence asks for this notice to be kept with every
+/// copy, so it is built into the program as well as kept in the repository.
+pub const SCARLET_MIT_TEXT: &str = include_str!("../../../../LICENSES/Scarlet-MIT.txt");
+
 const ACCEPTANCE_FILE: &str = "license-acceptance.json";
 const LICENSE_COPY: &str = "LICENSE.txt";
+const SCARLET_MIT_COPY: &str = "Scarlet-MIT.txt";
 
 /// What a headless start needs instead of a dialog.
 pub const ACCEPT_FLAG: &str = "--accept-license";
@@ -65,14 +71,21 @@ pub fn record_acceptance(data_dir: &Path, how: &str) -> std::io::Result<()> {
 }
 
 /// Keeps a copy of the full licence in the data folder, so the terms are
-/// on the machine and not only behind a link. Only written when missing or
-/// out of date.
+/// on the machine and not only behind a link, with Scarlet's MIT notice
+/// beside it. Each is only written when missing or out of date. Returns
+/// the path of Celeste's own licence.
 pub fn save_license_copy(data_dir: &Path) -> std::io::Result<PathBuf> {
     let path = data_dir.join(LICENSE_COPY);
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(LICENSE_TEXT) {
-        crate::file_backups::write_keep(&path, LICENSE_TEXT, 0)?;
-    }
+    keep_copy(&path, LICENSE_TEXT)?;
+    keep_copy(&data_dir.join(SCARLET_MIT_COPY), SCARLET_MIT_TEXT)?;
     Ok(path)
+}
+
+fn keep_copy(path: &Path, text: &str) -> std::io::Result<()> {
+    if std::fs::read_to_string(path).ok().as_deref() != Some(text) {
+        crate::file_backups::write_keep(path, text, 0)?;
+    }
+    Ok(())
 }
 
 /// Whether this start was told on the command line or in the environment
@@ -110,6 +123,10 @@ pub fn agreement_text(license_copy: Option<&Path>) -> String {
          business, except to make a product that competes with it.\n\
          \u{2022} When sharing it, include these terms and the \"Required Notice\" lines.\n\
          \u{2022} It comes as is, with no warranty.\n\
+         \n\
+         Celeste is a rewrite of Scarlet by Vinyarion of the Sybyline Network, \
+         used under the MIT License. Scarlet's notice is kept with Celeste's \
+         licence and shown under Help, Credits / About Celeste.\n\
          \n\
          Full licence: {url}\n\
          {saved}\
@@ -157,6 +174,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let copy = save_license_copy(dir.path()).unwrap();
         assert_eq!(std::fs::read_to_string(copy).unwrap(), LICENSE_TEXT);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(SCARLET_MIT_COPY)).unwrap(),
+            SCARLET_MIT_TEXT
+        );
+    }
+
+    #[test]
+    fn scarlets_mit_notice_is_carried_whole() {
+        assert!(SCARLET_MIT_TEXT.starts_with("MIT License"));
+        assert!(SCARLET_MIT_TEXT.contains("Copyright (c) 2025 Sybyline Network"));
+        assert!(SCARLET_MIT_TEXT.contains(
+            "The above copyright notice and this permission notice shall be included in all"
+        ));
+        assert!(LICENSE_TEXT.contains("LICENSES/Scarlet-MIT.txt"));
+        assert!(agreement_text(None).contains("MIT License"));
     }
 
     #[test]

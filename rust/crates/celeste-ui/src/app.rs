@@ -8637,6 +8637,15 @@ impl CelesteApp {
                                 ui.label(format!("— {role}"));
                             });
                         }
+                        ui.separator();
+                        ui.collapsing("Scarlet's licence (MIT)", |ui| {
+                            ui.label(
+                                "Celeste is a rewrite of Scarlet by Vinyarion of the \
+                                 Sybyline Network. The parts of Celeste that come from \
+                                 Scarlet are used under its MIT License:",
+                            );
+                            ui.monospace(celeste_core::license::SCARLET_MIT_TEXT);
+                        });
                     });
                 });
             if !open {
