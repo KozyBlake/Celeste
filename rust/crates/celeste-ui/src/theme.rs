@@ -84,6 +84,21 @@ pub const PRONOUNS_FLAGGED_TEXT: Color32 = rgb(235, 190, 80);
 /// Java's amber background for the same.
 pub const PRONOUNS_FLAGGED_FILL: Color32 = rgb(80, 55, 10);
 
+/// The colour for an avatar performance rating, from green for the lightest
+/// avatars to red for the heaviest, like the rank icons in VRChat. `None`
+/// for a rating VRChat doesn't have, such as "Unknown".
+pub fn performance_rating(rating: &str) -> Option<Color32> {
+    Some(match rating {
+        "Excellent" => rgb(74, 226, 118),
+        "Good" => rgb(86, 178, 120),
+        "Medium" => rgb(236, 206, 74),
+        "Poor" => rgb(240, 146, 60),
+        "VeryPoor" => rgb(238, 84, 84),
+        _ => return None,
+    })
+}
+
+
 /// Java's `Swing.DEFAULT_ACCENT`. The port had defaulted to a blue of its
 /// own, so an install that never picked an accent did not look like Java's.
 pub const DEFAULT_ACCENT: Color32 = rgb(200, 55, 65);
@@ -226,5 +241,16 @@ mod tests {
         // Saturating rather than wrapping at the ends.
         assert_eq!(tint(Color32::WHITE, 0.5), Color32::WHITE);
         assert_eq!(shade(Color32::BLACK, 0.5), Color32::BLACK);
+    }
+
+    /// The five ratings are told apart at a glance, and nothing else is
+    /// dressed up as one.
+    #[test]
+    fn every_performance_rating_has_its_own_colour() {
+        let colours = ["Excellent", "Good", "Medium", "Poor", "VeryPoor"].map(|rating| performance_rating(rating).unwrap());
+        for (index, colour) in colours.iter().enumerate() {
+            assert!(!colours[index + 1..].contains(colour));
+        }
+        assert_eq!(performance_rating("Unknown"), None);
     }
 }

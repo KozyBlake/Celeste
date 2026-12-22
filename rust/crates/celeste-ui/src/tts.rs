@@ -501,10 +501,14 @@ fn play_clip(wav: std::borrow::Cow<'static, [u8]>, volume: i32) -> std::io::Resu
         )
     })?;
     let (player, args) = prefix.split_first().expect("non-empty player command");
-    let file = TempFile(
-        celeste_core::paths::sound_scratch_dir().join(format!("celeste-clip-{}.wav", std::process::id())),
-    );
-    std::fs::write(&file.0, &wav)?;
+    let file = TempFile(celeste_core::paths::sound_scratch_dir().join(format!(
+        "celeste-clip-{}-{}.wav",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    )));
+    // Never onto a file that is already there: the folder can be one that
+    // everybody on this computer may write to.
+    std::fs::File::options().write(true).create_new(true).open(&file.0)?.write_all(&wav)?;
     let child = Command::new(player)
         .args(args)
         .args(player_volume_args(player, volume))

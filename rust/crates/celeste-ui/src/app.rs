@@ -3352,10 +3352,16 @@ impl CelesteApp {
     /// A single-line cell: clipped to the column with the full value on
     /// hover, so a long id or avatar name can't make the row taller.
     fn text_cell(ui: &mut egui::Ui, text: &str) {
-        let response = ui.add(egui::Label::new(text).truncate());
+        let response = ui.add(egui::Label::new(text).truncate().show_tooltip_when_elided(false));
         if !text.is_empty() {
             response.on_hover_text(text);
         }
+    }
+
+    /// A performance rating in its own colour, whatever the row's is: a green
+    /// row used to make a "VeryPoor" look like a good thing.
+    fn rating_text(ui: &egui::Ui, rating: &str) -> egui::RichText {
+        egui::RichText::new(rating).color(crate::theme::performance_rating(rating).unwrap_or(ui.visuals().text_color()))
     }
 
     /// Table actions need much less horizontal padding than normal toolbar
@@ -3366,7 +3372,7 @@ impl CelesteApp {
         let Some(at) = at else { return Self::text_cell(ui, "") };
         let today = at.date() == chrono::Local::now().date_naive();
         let short = at.format(if today { "%H:%M:%S" } else { "%b %-d %H:%M" }).to_string();
-        ui.add(egui::Label::new(short).truncate()).on_hover_text(at.format("%Y-%m-%d %H:%M:%S").to_string());
+        ui.add(egui::Label::new(short).truncate().show_tooltip_when_elided(false)).on_hover_text(at.format("%Y-%m-%d %H:%M:%S").to_string());
     }
 
     fn table_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -3402,14 +3408,9 @@ impl CelesteApp {
                 Self::text_cell(ui, player.avatar_name.as_deref().unwrap_or(""));
             }
             ColumnId::Performance => {
-                Self::text_cell(
-                    ui,
-                    player
-                        .avatar_info
-                        .as_ref()
-                        .and_then(|info| info.performance_rating.as_deref())
-                        .unwrap_or(""),
-                );
+                if let Some(rating) = player.avatar_info.as_ref().and_then(|info| info.performance_rating.as_deref()) {
+                    ui.add(egui::Label::new(Self::rating_text(ui, rating)).truncate());
+                }
             }
             ColumnId::AvatarStats => {
                 if Self::table_button(ui, "View").clicked() {
@@ -3674,7 +3675,8 @@ impl CelesteApp {
                                     .weak()
                                     .monospace(),
                             )
-                            .truncate(),
+                            .truncate()
+                            .show_tooltip_when_elided(false),
                         )
                         .on_hover_text(&instance.location);
                     }
@@ -4151,7 +4153,7 @@ impl CelesteApp {
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new(where_).strong().size(crate::theme::TEXT_TITLE));
                     ui.add_space(6.0);
-                    ui.add(egui::Label::new(egui::RichText::new(&instance.location).small().weak().monospace()).truncate())
+                    ui.add(egui::Label::new(egui::RichText::new(&instance.location).small().weak().monospace()).truncate().show_tooltip_when_elided(false))
                         .on_hover_text(&instance.location);
                     ui.add_space(14.0);
                     ui.label(egui::RichText::new("Waiting for players").strong().size(crate::theme::TEXT_HEADING));
@@ -4192,18 +4194,18 @@ impl CelesteApp {
                     match &view.info {
                         Some(info) => {
                             ui.label("Performance");
-                            ui.label(info.performance_rating.clone().unwrap_or_else(|| "Unknown".to_string()));
+                            ui.label(Self::rating_text(ui, info.performance_rating.as_deref().unwrap_or("Unknown")));
                             ui.end_row();
 
                             if let Some(file_id) = &info.file_id {
                                 ui.label("Asset bundle");
-                                ui.add(egui::Label::new(egui::RichText::new(file_id).monospace()).truncate())
+                                ui.add(egui::Label::new(egui::RichText::new(file_id).monospace()).truncate().show_tooltip_when_elided(false))
                                     .on_hover_text(file_id);
                                 ui.end_row();
                             }
                             if let Some(name) = &info.file_name {
                                 ui.label("File");
-                                ui.add(egui::Label::new(name).truncate()).on_hover_text(name);
+                                ui.add(egui::Label::new(name).truncate().show_tooltip_when_elided(false)).on_hover_text(name);
                                 ui.end_row();
                             }
                             // The account that published the bundle. For an
@@ -4212,13 +4214,13 @@ impl CelesteApp {
                             // another player's avtr_ id.
                             if let Some(owner_id) = &info.owner_id {
                                 ui.label("Uploaded by");
-                                ui.add(egui::Label::new(egui::RichText::new(owner_id).monospace()).truncate())
+                                ui.add(egui::Label::new(egui::RichText::new(owner_id).monospace()).truncate().show_tooltip_when_elided(false))
                                     .on_hover_text(owner_id);
                                 ui.end_row();
                             }
                             if let Some(avatar_id) = &info.avatar_id {
                                 ui.label("Avatar ID");
-                                ui.add(egui::Label::new(egui::RichText::new(avatar_id).monospace()).truncate())
+                                ui.add(egui::Label::new(egui::RichText::new(avatar_id).monospace()).truncate().show_tooltip_when_elided(false))
                                     .on_hover_text(avatar_id);
                                 ui.end_row();
                             }
@@ -4359,7 +4361,8 @@ impl CelesteApp {
                                 egui::Label::new(
                                     egui::RichText::new(&entry.group_id).monospace().small().weak(),
                                 )
-                                .truncate(),
+                                .truncate()
+                                .show_tooltip_when_elided(false),
                             )
                             .on_hover_text(&entry.group_id);
                             ui.add_space(crate::theme::GAP_TIGHT);
@@ -4431,26 +4434,26 @@ impl CelesteApp {
                             ui.end_row();
                             if let Some(user_id) = &load.user_id {
                                 ui.label("User ID");
-                                ui.add(egui::Label::new(egui::RichText::new(user_id).monospace()).truncate())
+                                ui.add(egui::Label::new(egui::RichText::new(user_id).monospace()).truncate().show_tooltip_when_elided(false))
                                     .on_hover_text(user_id);
                                 ui.end_row();
                             }
                             if let Some(avatar) = &load.avatar_name {
                                 ui.label("Avatar");
-                                ui.add(egui::Label::new(avatar).truncate()).on_hover_text(avatar);
+                                ui.add(egui::Label::new(avatar).truncate().show_tooltip_when_elided(false)).on_hover_text(avatar);
                                 ui.end_row();
                             }
                             // The wearer is who you kick; the author is
                             // who you report. They are usually different.
                             if let Some(author) = &load.avatar_author {
                                 ui.label("Avatar uploaded by");
-                                ui.add(egui::Label::new(egui::RichText::new(author).strong()).truncate())
+                                ui.add(egui::Label::new(egui::RichText::new(author).strong()).truncate().show_tooltip_when_elided(false))
                                     .on_hover_text(author);
                                 ui.end_row();
                             }
                             if let Some(file_id) = &load.bundle_file_id {
                                 ui.label("Asset bundle");
-                                ui.add(egui::Label::new(egui::RichText::new(file_id).monospace()).truncate())
+                                ui.add(egui::Label::new(egui::RichText::new(file_id).monospace()).truncate().show_tooltip_when_elided(false))
                                     .on_hover_text(file_id);
                                 ui.end_row();
                             }
@@ -4467,7 +4470,7 @@ impl CelesteApp {
                                     let text = egui::RichText::new(profile.describe());
                                     let text =
                                         if profile.total > 0 { text.strong() } else { text.weak() };
-                                    ui.add(egui::Label::new(text).truncate())
+                                    ui.add(egui::Label::new(text).truncate().show_tooltip_when_elided(false))
                                         .on_hover_text(profile.describe());
                                 }
                                 None => {
@@ -4487,7 +4490,7 @@ impl CelesteApp {
                             ui.end_row();
                             if let Some(location) = &report.location {
                                 ui.label("Instance");
-                                ui.add(egui::Label::new(egui::RichText::new(location).monospace()).truncate())
+                                ui.add(egui::Label::new(egui::RichText::new(location).monospace()).truncate().show_tooltip_when_elided(false))
                                     .on_hover_text(location);
                                 ui.end_row();
                             }
@@ -5664,7 +5667,8 @@ impl CelesteApp {
                                 .monospace()
                                 .small(),
                         )
-                        .truncate(),
+                        .truncate()
+                        .show_tooltip_when_elided(false),
                     )
                     .on_hover_text(&slot.desired_location);
                 }
@@ -6103,7 +6107,8 @@ impl CelesteApp {
                                 .size(crate::theme::TEXT_SM)
                                 .color(crate::theme::TEXT_DIM),
                         )
-                        .truncate(),
+                        .truncate()
+                        .show_tooltip_when_elided(false),
                     )
                     .on_hover_text(self.data_dir.display().to_string());
                     ui.horizontal(|ui| {
@@ -6606,7 +6611,8 @@ impl CelesteApp {
                                         .size(crate::theme::TEXT_SM)
                                         .color(crate::theme::TEXT_MUTED),
                                 )
-                                .truncate(),
+                                .truncate()
+                                .show_tooltip_when_elided(false),
                             )
                             .on_hover_text(&choice.url);
                         });
@@ -10411,7 +10417,7 @@ impl eframe::App for CelesteApp {
                             // Leaves room for the warnings on the right.
                             ui.scope(|ui| {
                                 ui.set_max_width((ui.available_width() - 190.0).max(60.0));
-                                ui.add(egui::Label::new(egui::RichText::new(&label).small().strong()).truncate())
+                                ui.add(egui::Label::new(egui::RichText::new(&label).small().strong()).truncate().show_tooltip_when_elided(false))
                                     .on_hover_text(format!("{label}\n{}", instance.location));
                             });
                         }

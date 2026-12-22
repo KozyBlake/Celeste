@@ -1824,7 +1824,8 @@ fn render_legacy_import_stage(
         });
         ui.add(
             egui::Label::new(egui::RichText::new(path.display().to_string()).monospace())
-                .truncate(),
+                .truncate()
+                .show_tooltip_when_elided(false),
         )
         .on_hover_text(path.display().to_string());
     } else {

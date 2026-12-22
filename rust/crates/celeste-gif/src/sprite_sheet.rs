@@ -48,10 +48,11 @@ fn unpack(bytes: &[u8]) -> Result<Vec<Frame>, SpriteSheetError> {
     if width > MAX_GIF_DIMENSION || height > MAX_GIF_DIMENSION || pixels > MAX_GIF_PIXELS {
         return Err(SpriteSheetError::DimensionsTooLarge);
     }
-    // One frame can claim to be larger than the picture it is part of. Room
-    // for three full pictures is all that drawing a frame ever takes.
+    // One frame can claim to be larger than the picture it is part of, and
+    // costs its full size to unpack. Real ones aren't, so beyond the two
+    // pictures drawing takes there is room for one more, and a little over.
     let mut limits = Limits::no_limits();
-    limits.max_alloc = Some(MAX_GIF_PIXELS * 4 * 3);
+    limits.max_alloc = Some((pixels * 3 + 512 * 512) * 4);
     decoder.set_limits(limits).map_err(SpriteSheetError::Decode)?;
 
     let mut frames = Vec::new();
@@ -295,9 +296,11 @@ mod tests {
             assert!(matches!(made_from(&gif), Err(SpriteSheetError::DimensionsTooLarge)));
         }
         // The picture is small, and one frame in it claims not to be.
-        let mut gif = header(4, 4);
-        push_frame(&mut gif, 0, 65535, 65535, 0, 1);
-        assert!(matches!(made_from(&gif), Err(SpriteSheetError::DimensionsTooLarge)));
+        for side in [2048, 65535] {
+            let mut gif = header(4, 4);
+            push_frame(&mut gif, 0, side, side, 0, 1);
+            assert!(matches!(made_from(&gif), Err(SpriteSheetError::DimensionsTooLarge)));
+        }
         let mut gif = header(0, 4);
         push_frame(&mut gif, 0, 1, 1, 0, 1);
         assert!(matches!(made_from(&gif), Err(SpriteSheetError::InvalidDimensions)));

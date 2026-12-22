@@ -74,6 +74,8 @@ use celeste_vrchat::client::{
     PERMISSION_GROUP_INSTANCE_MODERATE,
 };
 use celeste_vrchat::log_tail::{LogEvent, LogEventKind, TailerEvent};
+use celeste_vrchat::rate_limit::VrcRateLimiter;
+use tokio::sync::mpsc::error::TrySendError;
 
 use crate::emitter::{AuditEmitter, TtsSink};
 
@@ -150,11 +152,13 @@ pub struct CelesteEventListener {
     /// Whether a VRChat client is running; replaced in tests.
     vrchat_running: fn() -> bool,
     /// Avatar names on their way to the avatar databases, and the answers.
-    analysis_requests: Option<tokio::sync::mpsc::UnboundedSender<celeste_core::versioned_file::VersionedFile>>,
+    analysis_requests: Option<tokio::sync::mpsc::Sender<celeste_core::versioned_file::VersionedFile>>,
     analysis_answers: (
         tokio::sync::mpsc::UnboundedSender<AnalysisAnswer>,
         Option<tokio::sync::mpsc::UnboundedReceiver<AnalysisAnswer>>,
     ),
+    /// Said that avatar lookups are being turned away, this instance.
+    warned_lookups: bool,
     /// Bundles already asked about this VRChat session.
     analyses_asked: HashSet<String>,
     /// Bundles named in the part of the log being caught up on.
@@ -166,7 +170,7 @@ pub struct CelesteEventListener {
     /// People whose avatar VRChat's log has said nothing about yet, and when
     /// to ask the databases instead.
     ratings_due: Vec<(std::time::Instant, AvatarRequest)>,
-    avatar_requests: Option<tokio::sync::mpsc::UnboundedSender<AvatarRequest>>,
+    avatar_requests: Option<tokio::sync::mpsc::Sender<AvatarRequest>>,
     avatar_answers: (
         tokio::sync::mpsc::UnboundedSender<AvatarAnswer>,
         Option<tokio::sync::mpsc::UnboundedReceiver<AvatarAnswer>>,
@@ -292,15 +296,21 @@ enum AvatarRating {
     Unavailable(String),
 }
 
+fn lookup_pace() -> VrcRateLimiter {
+    VrcRateLimiter::new(LOOKUPS_PER_SECOND, LOOKUPS_AT_ONCE as f64)
+}
+
 /// Answers avatar lookups one at a time, in the order they were asked, so
 /// what is posted about somebody stays in order too.
 async fn look_up_avatars(
-    mut requests: tokio::sync::mpsc::UnboundedReceiver<AvatarRequest>,
+    mut requests: tokio::sync::mpsc::Receiver<AvatarRequest>,
     answers: tokio::sync::mpsc::UnboundedSender<AvatarAnswer>,
     avatar_search: Arc<dyn crate::emitter::AvatarSearch>,
     vrchat: SharedVrChat,
 ) {
+    let pace = lookup_pace();
     while let Some(request) = requests.recv().await {
+        pace.acquire().await;
         let found = avatar_search.search_by_name(&request.avatar_name).await;
         let rating = if request.rate {
             let client = vrchat.read().await.clone();
@@ -319,6 +329,14 @@ async fn look_up_avatars(
 /// How long VRChat's own answer about an avatar is waited for before the
 /// databases are asked instead.
 const EXACT_RATING_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// The avatar lookups the log can ask for: enough at once for a full lobby,
+/// then a steady trickle. A world's scripts can write as many of those lines
+/// as they like, and the lookups come out of the same VRChat allowance as
+/// bans and join checks.
+const LOOKUPS_AT_ONCE: usize = 150;
+const LOOKUPS_PER_SECOND: f64 = 0.5;
+/// How many may be waiting. No real instance comes near it.
+const MAX_WAITING_LOOKUPS: usize = 300;
 /// Avatar ratings remembered by name, so one long VRChat session can't grow
 /// the list without end.
 const MAX_REMEMBERED_AVATARS: usize = 4_000;
@@ -334,11 +352,13 @@ struct AnalysisAnswer {
 /// before it has signed in, so this waits for that: everyone's rating used
 /// to be thrown away when Celeste was started in the middle of an instance.
 async fn look_up_analyses(
-    mut requests: tokio::sync::mpsc::UnboundedReceiver<celeste_core::versioned_file::VersionedFile>,
+    mut requests: tokio::sync::mpsc::Receiver<celeste_core::versioned_file::VersionedFile>,
     answers: tokio::sync::mpsc::UnboundedSender<AnalysisAnswer>,
     vrchat: SharedVrChat,
 ) {
+    let pace = lookup_pace();
     while let Some(file) = requests.recv().await {
+        pace.acquire().await;
         let client = loop {
             if let Some(client) = vrchat.read().await.clone() {
                 break client;
@@ -593,6 +613,7 @@ impl CelesteEventListener {
                 let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
                 (sender, Some(receiver))
             },
+            warned_lookups: false,
             analyses_asked: HashSet::new(),
             catch_up_analyses: Vec::new(),
             avatar_info_by_name: HashMap::new(),
@@ -892,6 +913,7 @@ impl CelesteEventListener {
         self.auto_ban_attempted.clear();
         self.auto_ban_failures.clear();
         self.log_untrusted = false;
+        self.warned_lookups = false;
         self.rejoins.reset();
         self.join_facts.clear();
 
@@ -1484,13 +1506,12 @@ impl CelesteEventListener {
         let (answers, avatar_search, vrchat) =
             (self.avatar_answers.0.clone(), self.deps.avatar_search.clone(), self.deps.vrchat.clone());
         let requests = self.avatar_requests.get_or_insert_with(|| {
-            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let (sender, receiver) = tokio::sync::mpsc::channel(MAX_WAITING_LOOKUPS);
             tokio::spawn(look_up_avatars(receiver, answers, avatar_search, vrchat));
             sender
         });
-        if requests.send(request).is_err() {
-            tracing::warn!("Avatar lookups have stopped; restart Celeste to get them back");
-        }
+        let sent = requests.try_send(request).map_err(|error| matches!(error, TrySendError::Full(_)));
+        self.lookup_sent(sent);
     }
 
     async fn avatar_answered(&mut self, answer: AvatarAnswer) {
@@ -2840,7 +2861,9 @@ impl CelesteEventListener {
 
         let Some(versioned) = celeste_core::versioned_file::VersionedFile::parse(analysis) else { return };
         if preamble {
-            self.catch_up_analyses.push(versioned);
+            if self.catch_up_analyses.len() < MAX_WAITING_LOOKUPS {
+                self.catch_up_analyses.push(versioned);
+            }
         } else {
             self.request_analysis(versioned);
         }
@@ -2854,13 +2877,31 @@ impl CelesteEventListener {
         }
         let (answers, vrchat) = (self.analysis_answers.0.clone(), self.deps.vrchat.clone());
         let requests = self.analysis_requests.get_or_insert_with(|| {
-            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let (sender, receiver) = tokio::sync::mpsc::channel(MAX_WAITING_LOOKUPS);
             tokio::spawn(look_up_analyses(receiver, answers, vrchat));
             sender
         });
-        if requests.send(file).is_err() {
-            tracing::warn!("Avatar lookups have stopped; restart Celeste to get them back");
+        let name = file.to_string();
+        let sent = requests.try_send(file).map_err(|error| matches!(error, TrySendError::Full(_)));
+        if sent.is_err() {
+            self.analyses_asked.remove(&name);
         }
+        self.lookup_sent(sent);
+    }
+
+    /// Says once when lookups can't be taken on; `Err(true)` is too many.
+    fn lookup_sent(&mut self, sent: Result<(), bool>) {
+        let Err(too_many) = sent else { return };
+        if std::mem::replace(&mut self.warned_lookups, true) {
+            return;
+        }
+        let message = if too_many {
+            "VRChat's log names far more avatars than an instance can hold. The world may be writing fake lines; some avatars won't be looked up."
+        } else {
+            "Avatar lookups have stopped; restart Celeste to get them back."
+        };
+        tracing::warn!("{message}");
+        self.deps.ui.append_cli_output(message);
     }
 
     async fn log_spawn_print_from_api(&mut self, timestamp: NaiveDateTime, print_id: &str) {
@@ -3032,6 +3073,12 @@ impl CelesteEventListener {
 /// avatar *image* file; VRChat's API no longer exposes that field (see
 /// the 1.21.0 migration note in PORTING.md), so that pass can't run here
 /// and this is the name-match pass only.
+/// A database's rating in VRChat's wording, or `None` for anything else: it
+/// is somebody else's website, and what it says is shown as VRChat's rating.
+fn known_rating(text: &str) -> Option<&'static str> {
+    ["Excellent", "Good", "Medium", "Poor", "VeryPoor"].into_iter().find(|known| known.eq_ignore_ascii_case(text.trim()))
+}
+
 async fn rate_avatar(
     client: Option<Arc<VrChatClient>>,
     found: &[crate::emitter::SearchedAvatar],
@@ -3065,7 +3112,7 @@ async fn rate_avatar(
         let mut info = celeste_core::ui::AvatarBundleInfo {
             file_id: None,
             file_name: Some(avatar_display_name.to_string()),
-            performance_rating: candidate.performance_rating,
+            performance_rating: candidate.performance_rating.as_deref().and_then(known_rating).map(str::to_string),
             owner_id: None,
             // This path matched a catalogued avatar by name, so the author
             // and the avatar id are both real here.
@@ -3568,6 +3615,37 @@ mod tests {
         h.listener.send_due_ratings();
         h.avatar_answer().await;
         assert_eq!(rating(&h, "usr_a").as_deref(), Some("Good"));
+    }
+
+    /// A world can write any number of these lines, each naming an avatar
+    /// that doesn't exist.
+    #[tokio::test]
+    async fn a_flood_of_avatar_lines_leaves_the_allowance_alone() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
+        let mut h = harness(true);
+        h.listener.handle(entry(false, 100, joined(PRIVATE_LOCATION))).await;
+        for number in 0..2_000 {
+            let url = format!("https://api.vrchat.cloud/api/1/analysis/file_{number:08x}-0000-0000-0000-000000000000/1/security");
+            h.listener.handle(entry(false, 101, LogEventKind::ApiRequest { index: 1, method: "GET".into(), url })).await;
+        }
+        assert!(h.listener.analyses_asked.len() <= MAX_WAITING_LOOKUPS + 1);
+        assert!(h.listener.warned_lookups);
+
+        // Once the burst is spent, the rest trickle.
+        let pace = lookup_pace();
+        for _ in 0..LOOKUPS_AT_ONCE {
+            pace.acquire().await;
+        }
+        let next = tokio::time::timeout(std::time::Duration::from_millis(500), pace.acquire()).await;
+        assert!(next.is_err(), "two seconds apart from then on");
+    }
+
+    #[test]
+    fn a_database_can_only_give_a_rating_vrchat_has() {
+        assert_eq!(known_rating("verypoor"), Some("VeryPoor"));
+        assert_eq!(known_rating("Best avatar! example.com"), None);
+        assert_eq!(known_rating("None"), None);
     }
 
     struct StuckAvatarSearch;

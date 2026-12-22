@@ -112,6 +112,9 @@ this build will offer you that.
 - **The last rows of the player list can be scrolled to,** and the Clients
   tab scrolls when its form is taller than the window.
 - **A window left on a monitor that is gone comes back.**
+- **Performance ratings have colours,** from green for Excellent to red for
+  VeryPoor. They used to take the colour of their row.
+- **Hovering over shortened text shows one box,** not the same one twice.
 
 ## Also fixed
 
@@ -155,6 +158,9 @@ Safety and the window:
 
 - Downloads from links people give the bot are given up on if they never
   finish, and more kinds of private network address are refused.
+- A world can write fake lines into VRChat's log. Any number of them naming
+  avatars can no longer use up the VRChat requests that bans and join
+  checks need.
 - Resetting a saved login asks first, since it can't be undone.
 - Player names in more scripts show properly instead of as boxes.
 
