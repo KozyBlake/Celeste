@@ -113,6 +113,51 @@ this build will offer you that.
   tab scrolls when its form is taller than the window.
 - **A window left on a monitor that is gone comes back.**
 
+## Also fixed
+
+Moderation and Discord:
+
+- A kick whose details are hidden from you is no longer described as a ban
+  in the moderation history.
+- Secret staff are never named in a public thread, whoever ran the command.
+- A long kick or ban reason no longer makes Discord refuse the action after
+  the member has already been told about it.
+- Suggestions for long watch lists show up in time. Names that aren't known
+  yet are looked up afterwards, for the next time.
+- Each person has to wait between attempts to link an account, so nobody
+  can use up the VRChat requests that bans and join checks need.
+- Ordinary messages no longer cost a Discord request each to find out
+  whether they are in a ticket.
+- Events read late, after Celeste was closed for a while, are no longer
+  treated as if their instance were still open.
+- Making an animated emoji no longer holds up everything else the bot is
+  doing.
+
+VRChat:
+
+- One wrong "not found" from VRChat no longer sticks. For your own group it
+  made every permission check fail until the cache was cleaned.
+- Setting your computer's clock back no longer stalls requests to VRChat,
+  as could happen when starting up a dual-boot PC.
+- After VRChat crashes, the people it could see no longer count as present
+  in the next instance.
+
+Managed clients:
+
+- An instance is only replaced once several checks in a row say it is gone,
+  since VRChat's list can come back incomplete.
+- A client that keeps failing to launch is no longer retried for ever.
+- A client sitting quietly in an instance for a long time is no longer
+  taken to be somewhere else, and a VRChat you started yourself is no
+  longer mistaken for a managed one.
+
+Safety and the window:
+
+- Downloads from links people give the bot are given up on if they never
+  finish, and more kinds of private network address are refused.
+- Resetting a saved login asks first, since it can't be undone.
+- Player names in more scripts show properly instead of as boxes.
+
 ## Please test, on Windows especially
 
 1. Celeste starts, and signs in to VRChat and Discord.
