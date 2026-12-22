@@ -222,6 +222,8 @@ Moderation:
 ## The window
 
 - **Hovering over shortened text shows one box,** not the same one twice.
+- **The guided tour's example lists are in the real order,** with
+  advisories at the top and people who left at the bottom.
 - **Pop-ups fit on the screen.** Long ones scroll, so their buttons can't
   end up out of reach, the guided tour's included.
 - **A window left on a monitor that is gone comes back.**

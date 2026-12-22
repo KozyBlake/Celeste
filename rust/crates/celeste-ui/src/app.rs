@@ -441,6 +441,7 @@ impl TutorialDemo {
             "Example Departed Player",
             now - chrono::Duration::minutes(3),
         );
+        state.fire_sort();
 
         Some(Self {
             state,
@@ -512,6 +513,7 @@ impl TutorialDemo {
     /// Keep the fake instance moving independently of narrated warnings.
     /// These are deliberately ordinary users: they change the roster but do
     /// not enqueue speech or sounds, just like uneventful real joins/leaves.
+    /// Nor do they scroll the list, which would hide the advisories on top.
     fn tick_ambient_activity(&mut self, mode: TutorialRosterMode, scene: usize) {
         if self.roster_scene != Some(scene) {
             self.roster_scene = Some(scene);
@@ -549,8 +551,7 @@ impl TutorialDemo {
             0,
             celeste_core::trust_rank::TrustRank::User,
         );
-        self.ambient_present.push(id.clone());
-        self.pending_scroll_target = Some(id);
+        self.ambient_present.push(id);
         if self.ambient_present.len() >= target {
             self.ambient_should_leave = true;
         }
@@ -576,7 +577,13 @@ impl TutorialDemo {
             &format!("Example Visitor {number}"),
             chrono::Local::now().naive_local(),
         );
-        self.pending_scroll_target = Some(id);
+        self.state.fire_sort();
+    }
+
+    /// Sorted after every change, as the listener does for a real instance.
+    fn join(&self, player: celeste_core::ui::PlayerJoin) {
+        self.state.player_join(false, player);
+        self.state.fire_sort();
     }
 
     fn join_ordinary(
@@ -646,7 +653,7 @@ impl TutorialDemo {
             performance_rating: Some(performance.to_string()),
             ..Default::default()
         });
-        self.state.player_join(false, player);
+        self.join(player);
     }
 
     fn join_nuisance_rank(&mut self) {
@@ -667,7 +674,7 @@ impl TutorialDemo {
         player.advisory = Some("DEMO: VRChat Nuisance trust rank".to_string());
         player.text_color = celeste_core::trust_rank::TrustRank::Nuisance.color_rgb();
         player.priority = 1000;
-        self.state.player_join(false, player);
+        self.join(player);
         self.pending_scroll_target = Some(id.to_string());
     }
 
@@ -731,7 +738,7 @@ impl TutorialDemo {
             critical,
             silent: false,
         }];
-        self.state.player_join(false, player);
+        self.join(player);
     }
 
     /// An account whose bio names a bot service, as the bot-indicator
@@ -757,7 +764,7 @@ impl TutorialDemo {
         ));
         player.text_color = Some((255, 208, 96));
         player.priority = 80;
-        self.state.player_join(false, player);
+        self.join(player);
         self.pending_scroll_target = Some(id.to_string());
     }
 
@@ -781,7 +788,7 @@ impl TutorialDemo {
         player.advisory = Some("DEMO: display name contains mixed character scripts".to_string());
         player.text_color = Some((255, 208, 96));
         player.priority = 70;
-        self.state.player_join(false, player);
+        self.join(player);
         self.pending_scroll_target = Some("usr_tutorial_mixed_name".to_string());
     }
 
@@ -894,7 +901,7 @@ impl TutorialDemo {
                         performance_rating: Some("VeryPoor".to_string()),
                         ..Default::default()
                     });
-                    self.state.player_join(false, player);
+                    self.join(player);
                     self.pending_scroll_target = Some("usr_tutorial_risky_new".to_string());
                     return Some(TutorialRosterCue::Speech(
                         "New-account warning in the busy tutorial instance.".to_string(),
@@ -12237,6 +12244,14 @@ mod tests {
         assert_eq!(demo.tick_roster(TutorialRosterMode::Lightweight, 1), None);
         assert_eq!(demo.state.status_counts(), (11, 1, 12));
         assert!(demo.roster_complete(TutorialRosterMode::Lightweight));
+        // In the order a real instance has: advisories, everyone else, and
+        // whoever left at the bottom.
+        let shown = demo.state.ordered_players();
+        assert_eq!(
+            shown[..4].iter().map(|player| player.id.as_str()).collect::<Vec<_>>(),
+            ["usr_tutorial_mixed_name", "usr_tutorial_watched_group", "usr_tutorial_mod", "usr_tutorial_ambient_host"]
+        );
+        assert!(shown[11].left.is_some());
 
         demo.tick_ambient_activity(TutorialRosterMode::Busy, 2);
         assert_eq!(demo.state.status_counts(), (1, 0, 1));
