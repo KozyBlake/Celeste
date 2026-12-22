@@ -43,7 +43,7 @@ pub fn register() -> CreateCommand {
 
 pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
     let Some(list) = ({ ctx.data.read().await.get::<crate::data::StaffListKey>().cloned() }) else {
-        super::defer_private(ctx, command).await?;
+        super::defer(ctx, command).await?;
         return super::reply_ephemeral(ctx, command, "The staff list is not available.").await;
     };
     run_generic(ctx, command, list, "staff").await
@@ -106,7 +106,7 @@ pub(crate) async fn run_generic(
     // Private, like every reply here: the listing names your staff (and,
     // for the secret staff list, who may read whose moderation history),
     // and it used to be posted for the whole channel to see.
-    super::defer_private(ctx, command).await?;
+    super::defer(ctx, command).await?;
 
     let options = command.data.options();
     let Some(subcommand) = options.first() else {
@@ -226,6 +226,31 @@ async fn run_add(
     };
     let display_name_md = crate::events::audit_emitter::escape_markdown(&display_name);
 
+    // Checked before anything changes, so a refusal changes nothing.
+    if role_id.is_some() && !super::may_assign_roles(ctx, command, &context).await {
+        return super::reply_ephemeral(ctx, command, super::ROLE_CHANGE_DENIED).await;
+    }
+    let data = { ctx.data.read().await.get::<crate::data::CelesteDataKey>().cloned() };
+    if let (Some(discord_user), Some(data)) = (discord_user, &data) {
+        let admin = match command.member.as_deref() {
+            Some(member) => crate::handler::member_is_owner_or_admin(ctx, command.guild_id, member).await,
+            None => false,
+        };
+        if !admin {
+            let snowflake = discord_user.id.to_string();
+            let refusal = link_refusal(
+                user_id,
+                &snowflake,
+                data.user_metadata_get_snowflake(user_id).as_deref(),
+                data.global_get_snowflake_id(&snowflake).as_deref(),
+                context.client.group_owner_id(&context.group_id).await.as_deref(),
+            );
+            if let Some(refusal) = refusal {
+                return super::reply_ephemeral(ctx, command, refusal).await;
+            }
+        }
+    }
+
     let mut lines = Vec::new();
 
     if let Some(discord_user) = discord_user {
@@ -260,6 +285,31 @@ async fn run_add(
         .map(|_| ())
 }
 
+/// Why someone who isn't a Discord admin may not link these two accounts.
+///
+/// Celeste treats a Discord account as whichever VRChat account it is
+/// linked to, so whoever can set a link can hand out that account's powers,
+/// the group owner's included.
+fn link_refusal(
+    user_id: &str,
+    snowflake: &str,
+    linked_discord: Option<&str>,
+    linked_vrchat: Option<&str>,
+    group_owner: Option<&str>,
+) -> Option<&'static str> {
+    if linked_discord == Some(snowflake) && linked_vrchat == Some(user_id) {
+        return None;
+    }
+    if linked_discord.is_some_and(|linked| linked != snowflake) || linked_vrchat.is_some_and(|linked| linked != user_id) {
+        return Some("One of those accounts is already linked to someone else. Only a Discord admin can change that link; nothing was changed.");
+    }
+    match group_owner {
+        Some(owner) if owner == user_id => Some("That VRChat account owns the group. Only a Discord admin can link it here; nothing was changed. Its owner can use `/link-vrchat-account` instead."),
+        Some(_) => None,
+        None => Some("Celeste could not check who owns the VRChat group, so nothing was changed. Please try again shortly."),
+    }
+}
+
 /// Java (`ScarletDiscordCommands._StaffList._add`) only reports "already has the role" when
 /// the membership lookup returned a member carrying it; a failed/absent lookup falls through
 /// to `addGroupRole`.
@@ -287,6 +337,14 @@ async fn run_delete(
     let role_id = find_string(sub_options, "vrchat-role");
 
     let context = super::vrchat_context(ctx).await.ok();
+
+    if role_id.is_some() {
+        if let Some(context) = &context {
+            if !super::may_assign_roles(ctx, command, context).await {
+                return super::reply_ephemeral(ctx, command, super::ROLE_CHANGE_DENIED).await;
+            }
+        }
+    }
 
     let mut lines = Vec::new();
     let display_name = match &context {
@@ -338,6 +396,20 @@ async fn run_delete(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_new_links_to_ordinary_accounts_are_open_to_everyone() {
+        let refused = |linked_discord, linked_vrchat, owner| {
+            super::link_refusal("usr_a", "1", linked_discord, linked_vrchat, owner).is_some()
+        };
+        let owner = Some("usr_owner");
+        assert!(!refused(None, None, owner));
+        assert!(!refused(Some("1"), Some("usr_a"), owner), "already linked just so");
+        assert!(refused(Some("2"), None, owner), "someone else's VRChat account");
+        assert!(refused(None, Some("usr_b"), owner), "a Discord account with another link");
+        assert!(refused(None, None, Some("usr_a")), "the group owner");
+        assert!(refused(None, None, None), "owner unknown");
+    }
+
     use super::*;
 
     #[test]

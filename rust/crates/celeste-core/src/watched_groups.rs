@@ -182,9 +182,29 @@ pub struct RemovedMarkOutcome {
     pub persisted: Option<usize>,
 }
 
+/// What an import into a watched list did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportCount {
+    pub added: usize,
+    /// Already on the list, and left as they were.
+    pub kept: usize,
+}
+
+impl std::fmt::Display for ImportCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} added", self.added)?;
+        if self.kept > 0 {
+            write!(f, "; {} already on the list and left as they were", self.kept)?;
+        }
+        Ok(())
+    }
+}
+
 pub struct WatchedGroups {
     file: PathBuf,
     groups: Mutex<HashMap<String, WatchedGroup>>,
+    /// Entries this version can't read, written back with the rest.
+    unknown: Vec<serde_json::Value>,
 }
 
 impl WatchedGroups {
@@ -193,28 +213,16 @@ impl WatchedGroups {
     /// hand-edited or legacy-imported file carrying a stray/malformed id).
     pub fn open(dir: &Path, file_name: &str) -> Self {
         let file = dir.join(file_name);
-        let groups: HashMap<String, WatchedGroup> = match std::fs::read_to_string(&file) {
-            Ok(contents) => match serde_json::from_str::<Vec<Option<WatchedGroup>>>(&contents) {
-                Ok(loaded) => loaded
-                    .into_iter()
-                    .flatten()
-                    .filter(|g| g.id.starts_with("grp_"))
-                    .map(|g| (g.id.clone(), g))
-                    .collect(),
-                Err(err) => {
-                    tracing::error!(
-                        "Exception loading watched groups {}: {}",
-                        file.display(),
-                        err
-                    );
-                    HashMap::new()
-                }
-            },
-            Err(_) => HashMap::new(),
-        };
+        let (loaded, unknown) = crate::file_backups::read_list::<WatchedGroup>(&file);
+        let groups = loaded
+            .into_iter()
+            .filter(|g| g.id.starts_with("grp_"))
+            .map(|g| (g.id.clone(), g))
+            .collect();
         let list = WatchedGroups {
             file,
             groups: Mutex::new(groups),
+            unknown,
         };
         if !list.file.is_file() {
             list.save();
@@ -225,7 +233,7 @@ impl WatchedGroups {
     fn save(&self) {
         let guard = self.groups.lock().unwrap_or_else(|e| e.into_inner());
         let groups: Vec<&WatchedGroup> = guard.values().collect();
-        match serde_json::to_string_pretty(&groups) {
+        match crate::file_backups::list_json(&groups, &self.unknown) {
             Ok(json) => {
                 if let Err(err) = crate::file_backups::write(&self.file, &json) {
                     tracing::error!(
@@ -273,15 +281,15 @@ impl WatchedGroups {
 
     /// Imports Java-compatible watched-group JSON. Invalid ids and `null`
     /// array entries are ignored, just as they are when loading the file.
-    pub fn import_json(&self, input: &[u8], overwrite: bool) -> Result<usize> {
+    pub fn import_json(&self, input: &[u8]) -> Result<ImportCount> {
         let groups: Vec<Option<WatchedGroup>> =
             serde_json::from_slice(input).context("parsing watched groups JSON")?;
-        Ok(self.import_groups(groups.into_iter().flatten(), overwrite))
+        Ok(self.import_groups(groups.into_iter().flatten()))
     }
 
     /// Imports the six-column legacy Excel CSV used by Celeste Java:
     /// id, legacy type, unused, critical, message, tags.
-    pub fn import_legacy_csv(&self, input: &[u8], overwrite: bool) -> Result<usize> {
+    pub fn import_legacy_csv(&self, input: &[u8]) -> Result<ImportCount> {
         let mut reader = csv::ReaderBuilder::new()
             .has_headers(false)
             .flexible(true)
@@ -308,35 +316,31 @@ impl WatchedGroups {
             }
             groups.push(group);
         }
-        Ok(self.import_groups(groups, overwrite))
+        Ok(self.import_groups(groups))
     }
 
-    fn import_groups(
-        &self,
-        groups: impl IntoIterator<Item = WatchedGroup>,
-        overwrite: bool,
-    ) -> usize {
-        let mut imported = 0;
+    /// Adds the groups that aren't on the list yet. One that is keeps its
+    /// notes, tags and message: an import used to replace them.
+    fn import_groups(&self, groups: impl IntoIterator<Item = WatchedGroup>) -> ImportCount {
+        let mut count = ImportCount::default();
         {
             let mut current = self.groups.lock().unwrap_or_else(|e| e.into_inner());
-            for group in groups
-                .into_iter()
-                .filter(|group| group.id.starts_with("grp_"))
-            {
-                if overwrite || !current.contains_key(&group.id) {
-                    current.insert(group.id.clone(), group);
-                    imported += 1;
+            for group in groups.into_iter().filter(|group| group.id.starts_with("grp_")) {
+                match current.entry(group.id.clone()) {
+                    std::collections::hash_map::Entry::Occupied(_) => count.kept += 1,
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(group);
+                        count.added += 1;
+                    }
                 }
             }
         }
-        self.save();
-        imported
+        if count.added > 0 {
+            self.save();
+        }
+        count
     }
 
-    /// Port of `addWatchedGroup`. Java's version returns `boolean` for a
-    /// `null` `watchedGroup` guard that Rust's type system already makes
-    /// impossible (a caller can't pass a "null" `WatchedGroup`), so this
-    /// just adds it -- always what Java's `true` branch does.
     pub fn add_watched_group(&self, group: WatchedGroup) {
         self.groups.lock().unwrap_or_else(|e| e.into_inner()).insert(group.id.clone(), group);
         self.save();
@@ -714,7 +718,7 @@ mod tests {
         let groups = WatchedGroups::open(dir.path(), "watched_groups.json");
         let csv =
             b"grp_one,TOXIC,unused,true,Alert,TagA;TAGB\ninvalid,WATCH,unused,false,nope,tag\n";
-        assert_eq!(groups.import_legacy_csv(csv, true).unwrap(), 1);
+        assert_eq!(groups.import_legacy_csv(csv).unwrap().added, 1);
         let group = groups.get_watched_group("grp_one").unwrap();
         assert_eq!(group.r#type, WatchedGroupType::Malicious);
         assert!(group.critical);
@@ -725,28 +729,15 @@ mod tests {
     }
 
     #[test]
-    fn json_import_honors_overwrite() {
+    fn an_import_adds_new_groups_and_leaves_existing_ones_alone() {
         let dir = tempfile::tempdir().unwrap();
         let groups = WatchedGroups::open(dir.path(), "watched_groups.json");
         let mut original = WatchedGroup::new("grp_one");
-        original.priority = 1;
+        original.notes = Some("mine".into());
         groups.add_watched_group(original);
-        assert_eq!(
-            groups
-                .import_json(
-                    br#"[{"id":"grp_one","priority":9},{"id":"grp_two"}]"#,
-                    false
-                )
-                .unwrap(),
-            1
-        );
-        assert_eq!(groups.get_watched_group("grp_one").unwrap().priority, 1);
-        assert_eq!(
-            groups
-                .import_json(br#"[{"id":"grp_one","priority":9}]"#, true)
-                .unwrap(),
-            1
-        );
-        assert_eq!(groups.get_watched_group("grp_one").unwrap().priority, 9);
+        let count = groups.import_json(br#"[{"id":"grp_one","priority":9},{"id":"grp_two"}]"#).unwrap();
+        assert_eq!(count, ImportCount { added: 1, kept: 1 });
+        assert_eq!(groups.get_watched_group("grp_one").unwrap().notes.as_deref(), Some("mine"));
+        assert_eq!(count.to_string(), "1 added; 1 already on the list and left as they were");
     }
 }

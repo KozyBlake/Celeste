@@ -30,6 +30,15 @@ pub struct SpawnedProp<'a> {
     pub image_url: Option<&'a str>,
 }
 
+/// Someone already in the instance; see [`AuditEmitter::emit_players_present`].
+#[derive(Debug, Clone)]
+pub struct PresentPlayer {
+    pub user_id: String,
+    pub display_name: String,
+    pub joined: chrono::DateTime<chrono::Utc>,
+    pub avatar_name: Option<String>,
+}
+
 /// Port of the `ScarletDiscordJDA.emitExtended*` surface the event listener
 /// calls, plus `isEmitting`.
 ///
@@ -61,10 +70,16 @@ pub trait AuditEmitter: Send + Sync {
     /// Ban button, instead of Celeste banning them itself. Only sent when
     /// the "ask a moderator" setting is on.
     ///
-    /// Default is a no-op; the listener checks `is_emitting` for the
-    /// enforcement channel first and says locally when nothing will be
-    /// posted.
-    async fn emit_auto_ban_request(&self, _location: &str, _user_id: &str, _display_name: &str, _matched: &str) {}
+    /// Whether it was posted, since somebody has to act on it: when it
+    /// wasn't, the listener says so locally.
+    async fn emit_auto_ban_request(&self, _location: &str, _user_id: &str, _display_name: &str, _matched: &str) -> bool {
+        false
+    }
+
+    /// Everyone in the group's instance as Celeste starts following it, for
+    /// the live player list. They joined earlier, so nothing else is posted
+    /// about them.
+    async fn emit_players_present(&self, _location: &str, _players: &[PresentPlayer]) {}
 
     async fn emit_user_join(&self, timestamp: NaiveDateTime, location: &str, user_id: &str, display_name: &str);
     async fn emit_user_leave(&self, timestamp: NaiveDateTime, location: &str, user_id: &str, display_name: &str);

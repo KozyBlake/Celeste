@@ -135,38 +135,29 @@ impl Engine {
         }
     }
 
-    /// Port of `TtsService.playPreparedAudio` + `playViaSubprocess`
-    /// (`util/tts/TtsService.java:345-358`, `:400-415`).
+    /// Has the engine turn `text` into a WAV, for [`play_clip`] to play.
     ///
-    /// Java never lets the synthesizer play its own audio on Linux. It
-    /// writes a WAV and hands that to `pw-play`/`paplay`/`aplay`, because
-    /// those route through PipeWire/PulseAudio — so the announcement shows
-    /// up in the volume mixer and follows whichever output device the user
-    /// selected. eSpeak left to itself opens a backend of its own choosing
-    /// and ignores both, which is why TTS came out of the wrong device.
+    /// Java never lets the synthesizer play its own audio on Linux, so that
+    /// the announcement shows up in the volume mixer and follows whichever
+    /// output device the user selected. eSpeak left to itself opens a
+    /// backend of its own choosing and ignores both, which is why TTS came
+    /// out of the wrong device.
     ///
-    /// Overridable with `CELESTE_TTS_PLAYER` (or `SCARLET_TTS_PLAYER`,
-    /// Java's name), which may include arguments. Returns `None` when no
-    /// player is available, and the caller then falls back to letting the
-    /// engine play directly, as Java falls back to Java Sound.
+    /// `None` when this engine can't, and the caller then has it play
+    /// directly, as Java falls back to Java Sound.
     #[cfg(target_os = "linux")]
-    /// The temporary WAV comes back with the player so the worker can delete
-    /// it once the clip has finished, been skipped or been cut off.
-    fn play_via_player(
-        &self,
-        text: &str,
-        voice: &str,
-        volume: i32,
-    ) -> Option<std::io::Result<(Child, PathBuf)>> {
-        let prefix = resolve_player_prefix()?;
-        let wav = std::env::temp_dir().join(format!(
+    fn render(&self, text: &str, voice: &str) -> Option<Vec<u8>> {
+        // The engines only write files. Dropped, and so deleted, as soon as
+        // it has been read.
+        let file = TempFile(celeste_core::paths::sound_scratch_dir().join(format!(
             "celeste-tts-{}-{}.wav",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
-        ));
+        )));
+        let wav = &file.0;
         // The voice id carries its engine as a prefix; the engine only
         // wants the name.
         let name = celeste_core::tts_voices::VoiceId::parse(voice).voice;
@@ -178,7 +169,7 @@ impl Engine {
         let mut synth = match self {
             Self::Espeak(engine) => {
                 let mut command = Command::new(engine);
-                command.arg("-w").arg(&wav);
+                command.arg("-w").arg(wav);
                 if !name.is_empty() {
                     command.args(["-v", name]);
                 }
@@ -190,7 +181,7 @@ impl Engine {
                 if !name.is_empty() {
                     command.args(["-voice", name]);
                 }
-                command.args(["-t", text]).arg("-o").arg(&wav);
+                command.args(["-t", text]).arg("-o").arg(wav);
                 command
             }
             Self::Pico(engine) => {
@@ -198,7 +189,7 @@ impl Engine {
                 if !name.is_empty() {
                     command.args(["-l", name]);
                 }
-                command.arg("-w").arg(&wav).arg(text);
+                command.arg("-w").arg(wav).arg(text);
                 command
             }
             _ => return None,
@@ -207,12 +198,12 @@ impl Engine {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .spawn()
+            .and_then(|mut child| wait_at_most(&mut child, SYNTHESIS_LIMIT));
         match synthesized {
             Ok(status) if status.success() => {}
             Ok(status) => {
                 tracing::warn!("TTS: the speech synthesizer exited with {status}");
-                let _ = std::fs::remove_file(&wav);
                 return None;
             }
             Err(err) => {
@@ -220,40 +211,24 @@ impl Engine {
                 return None;
             }
         }
-        if std::fs::metadata(&wav).map(|meta| meta.len()).unwrap_or(0) == 0 {
+        let clip = std::fs::read(wav).unwrap_or_default();
+        if clip.is_empty() {
             tracing::warn!("TTS: the speech synthesizer produced no audio");
-            let _ = std::fs::remove_file(&wav);
             return None;
         }
-        let (player, args) = prefix.split_first()?;
-        let mut command = Command::new(player);
-        command.args(args).args(player_volume_args(player, volume)).arg(&wav);
-        let spawned = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        // The player reads the file as it goes, so cleanup waits for the
-        // clip to finish rather than racing it: the worker deletes it then.
-        // It used to be deleted only on failure, so every successful callout
-        // left its WAV behind in the temp folder.
-        match spawned {
-            Ok(child) => Some(Ok((child, wav))),
-            Err(error) => {
-                let _ = std::fs::remove_file(&wav);
-                Some(Err(error))
-            }
-        }
+        Some(clip)
     }
 
-    /// The child, plus any temporary file to delete once it has exited.
-    fn spawn(&self, text: &str, voice: &str, volume: i32) -> std::io::Result<(Child, Option<PathBuf>)> {
+    fn spawn(&self, text: &str, voice: &str, volume: i32) -> std::io::Result<Playing> {
         #[cfg(target_os = "linux")]
-        if let Some(result) = self.play_via_player(text, voice, volume) {
-            return result.map(|(child, wav)| (child, Some(wav)));
+        if let Some(clip) = self.render(text, voice) {
+            match play_clip(clip.into(), volume) {
+                Ok(playing) => return Ok(playing),
+                Err(error) => tracing::debug!(%error, "TTS: leaving the speech engine to play for itself"),
+            }
         }
-        // Reached only when no external player exists, so each engine has
-        // to attenuate itself. Flite and pico2wave have no volume control
+        // The engines that play for themselves, or nothing else could, so
+        // each has to attenuate itself. Flite and pico2wave have no volume control
         // of their own; pico cannot play audio at all without the player
         // stage, so neither is a practical gap.
         let volume = volume.clamp(0, 100);
@@ -297,9 +272,8 @@ impl Engine {
             }
             Self::Pico(path) => {
                 // pico2wave cannot play audio itself: it only writes a wav,
-                // so without the external player stage there is nothing to
-                // hear. `play_via_player` handles it above; reaching here
-                // means no player was found.
+                // so there is nothing to hear from it alone. `render` handles
+                // it above; reaching here means nothing could play that.
                 let mut command = Command::new(path);
                 command.args(["-w", "/dev/null"]).arg(text);
                 command
@@ -393,8 +367,153 @@ impl Engine {
                 stdin.write_all(text.as_bytes())?;
             }
         }
-        Ok((child, None))
+        Ok(Playing::Program(child))
     }
+}
+
+/// What is being heard now.
+enum Playing {
+    /// An engine or player making the sound itself.
+    Program(Child),
+    /// A player reading a clip from a file, which goes when it is done.
+    #[cfg(target_os = "linux")]
+    ProgramWithFile(Child, #[allow(dead_code)] TempFile),
+    #[cfg(target_os = "linux")]
+    Clip(Clip),
+}
+
+/// How it ended.
+enum Finished {
+    Fine,
+    Failed(std::process::ExitStatus, Option<Box<dyn std::io::Read + Send>>),
+}
+
+impl Playing {
+    fn child(&mut self) -> Option<&mut Child> {
+        match self {
+            Self::Program(child) => Some(child),
+            #[cfg(target_os = "linux")]
+            Self::ProgramWithFile(child, _) => Some(child),
+            #[cfg(target_os = "linux")]
+            Self::Clip(_) => None,
+        }
+    }
+
+    /// Cuts it off. Returns whether it could.
+    fn stop(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Self::Clip(clip) = self {
+            clip.player.stop();
+            return true;
+        }
+        self.child().is_some_and(|child| child.kill().is_ok())
+    }
+
+    /// Waits for a stopped program to be gone, so none is left behind.
+    fn reap(&mut self) {
+        if let Some(child) = self.child() {
+            let _ = child.wait();
+        }
+    }
+
+    fn finished(&mut self) -> Option<Finished> {
+        #[cfg(target_os = "linux")]
+        if let Self::Clip(clip) = self {
+            return clip.is_over().then_some(Finished::Fine);
+        }
+        let child = self.child()?;
+        let status = child.try_wait().ok().flatten()?;
+        if status.success() {
+            return Some(Finished::Fine);
+        }
+        let errors = child.stderr.take().map(|errors| Box::new(errors) as Box<dyn std::io::Read + Send>);
+        Some(Finished::Failed(status, errors))
+    }
+}
+
+/// A clip Celeste is playing itself.
+///
+/// The output is opened for each one, as a player program would: it then
+/// follows the device chosen in the sound settings, and outlives the sound
+/// server being restarted.
+#[cfg(target_os = "linux")]
+struct Clip {
+    player: rodio::Player,
+    _output: rodio::MixerDeviceSink,
+    /// The sound server went away; the player would wait for it for ever.
+    lost: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+impl Clip {
+    /// Kept playing after the sound, so the last of it has left the sound
+    /// server's own buffer before the output closes.
+    const TAIL: Duration = Duration::from_millis(150);
+
+    fn start(wav: std::borrow::Cow<'static, [u8]>, volume: i32) -> Result<Self, Box<dyn std::error::Error>> {
+        use rodio::Source;
+        let sound = rodio::Decoder::new_wav(std::io::Cursor::new(wav))?;
+        let silence = rodio::source::Zero::new(sound.channels(), sound.sample_rate()).take_duration(Self::TAIL);
+        let lost = Arc::new(AtomicBool::new(false));
+        let on_error = lost.clone();
+        let mut output = rodio::DeviceSinkBuilder::from_default_device()?
+            // About a twentieth of a second. Left to itself PulseAudio may
+            // hold two seconds, and a skip or the next clip waits for that.
+            .with_buffer_size(rodio::cpal::BufferSize::Fixed(2048))
+            .with_error_callback(move |error| {
+                tracing::debug!(%error, "TTS: the sound output reported a problem");
+                use rodio::cpal::ErrorKind::{DeviceNotAvailable, HostUnavailable, StreamInvalidated};
+                if matches!(error.kind(), DeviceNotAvailable | HostUnavailable | StreamInvalidated) {
+                    on_error.store(true, Ordering::SeqCst);
+                }
+            })
+            .open_stream()?;
+        output.log_on_drop(false);
+        let player = rodio::Player::connect_new(output.mixer());
+        player.set_volume(volume.clamp(0, 100) as f32 / 100.0);
+        player.append(sound);
+        player.append(silence);
+        Ok(Self { player, _output: output, lost })
+    }
+
+    fn is_over(&self) -> bool {
+        self.player.empty() || self.lost.load(Ordering::SeqCst)
+    }
+}
+
+/// Plays a WAV: Celeste itself, or a player program where the sound system
+/// can't be reached or one was asked for.
+///
+/// `CELESTE_TTS_PLAYER` (or `SCARLET_TTS_PLAYER`, Java's name) asks for one,
+/// and may include arguments.
+#[cfg(target_os = "linux")]
+fn play_clip(wav: std::borrow::Cow<'static, [u8]>, volume: i32) -> std::io::Result<Playing> {
+    if player_override().is_none() {
+        match Clip::start(wav.clone(), volume) {
+            Ok(clip) => return Ok(Playing::Clip(clip)),
+            Err(error) => tracing::debug!(%error, "TTS: could not reach the sound system; trying a player program"),
+        }
+    }
+    let prefix = resolve_player_prefix().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the sound system could not be reached, and no WAV player is available (tried pw-play, paplay, and aplay)",
+        )
+    })?;
+    let (player, args) = prefix.split_first().expect("non-empty player command");
+    let file = TempFile(
+        celeste_core::paths::sound_scratch_dir().join(format!("celeste-clip-{}.wav", std::process::id())),
+    );
+    std::fs::write(&file.0, &wav)?;
+    let child = Command::new(player)
+        .args(args)
+        .args(player_volume_args(player, volume))
+        .arg(&file.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    Ok(Playing::ProgramWithFile(child, file))
 }
 
 /// Volume arguments for an external WAV player, as a percentage.
@@ -431,25 +550,23 @@ fn player_volume_args(player: &str, percent: i32) -> Vec<String> {
 /// working.
 #[cfg(target_os = "linux")]
 fn resolve_player_prefix() -> Option<Vec<String>> {
-    for name in ["CELESTE_TTS_PLAYER", "SCARLET_TTS_PLAYER"] {
-        if let Ok(value) = std::env::var(name) {
-            let parts: Vec<String> = value.split_whitespace().map(str::to_string).collect();
-            if !parts.is_empty() {
-                return Some(parts);
-            }
-        }
+    if let Some(chosen) = player_override() {
+        return Some(chosen);
     }
     for player in ["pw-play", "paplay", "aplay"] {
         if let Some(path) = find_on_path(player) {
             return Some(vec![path.to_string_lossy().into_owned()]);
         }
     }
-    tracing::warn!(
-        "TTS: no external audio player (pw-play/paplay/aplay) on PATH, so announcements \
-         will play on whatever device the synthesizer picks rather than your selected \
-         output (on Arch: `pacman -S libpipewire` for pw-play, or `libpulse` for paplay)"
-    );
     None
+}
+
+#[cfg(target_os = "linux")]
+fn player_override() -> Option<Vec<String>> {
+    ["CELESTE_TTS_PLAYER", "SCARLET_TTS_PLAYER"].iter().find_map(|name| {
+        let parts: Vec<String> = std::env::var(name).ok()?.split_whitespace().map(str::to_string).collect();
+        (!parts.is_empty()).then_some(parts)
+    })
 }
 
 enum Request {
@@ -459,7 +576,7 @@ enum Request {
         generation: u64,
     },
     Audio {
-        path: PathBuf,
+        alert: Alert,
         generation: u64,
     },
     Shutdown,
@@ -474,7 +591,7 @@ pub struct TtsService {
     volume_percent: Arc<AtomicI32>,
     paused: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
-    active: Arc<Mutex<Option<Child>>>,
+    active: Arc<Mutex<Option<Playing>>>,
     /// Set by [`TtsService::skip`], consumed by the worker.
     ///
     /// Killing the active child alone is not enough: synthesis runs to
@@ -489,9 +606,9 @@ pub struct TtsService {
     /// actually finish before moving to the next part of its demonstration.
     pending: Arc<AtomicU64>,
     engine_name: Option<&'static str>,
-    mixed_character_alert: Option<PathBuf>,
-    nuisance_alert: Option<PathBuf>,
-    attention_alert: Option<PathBuf>,
+    mixed_character_alert: Option<Alert>,
+    nuisance_alert: Option<Alert>,
+    attention_alert: Option<Alert>,
 }
 
 impl Default for TtsService {
@@ -506,16 +623,16 @@ impl TtsService {
         let engine = Engine::detect();
         let engine_name = engine.as_ref().map(Engine::name);
         let mixed_character_alert =
-            extract_alert("mixed-character-alert.wav", MIXED_CHARACTER_ALERT);
-        let nuisance_alert = extract_alert("bl_sfx_siren_chirp.wav", NUISANCE_ALERT);
-        let attention_alert = extract_alert("attention.wav", ATTENTION_ALERT);
+            prepare_alert("mixed-character-alert.wav", MIXED_CHARACTER_ALERT);
+        let nuisance_alert = prepare_alert("bl_sfx_siren_chirp.wav", NUISANCE_ALERT);
+        let attention_alert = prepare_alert("attention.wav", ATTENTION_ALERT);
         let (sender, receiver) = mpsc::channel();
         let paused = Arc::new(AtomicBool::new(false));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let skip_requested = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(0));
         let pending = Arc::new(AtomicU64::new(0));
-        let active: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let active: Arc<Mutex<Option<Playing>>> = Arc::new(Mutex::new(None));
         let volume_percent = Arc::new(AtomicI32::new(100));
         let worker_volume = volume_percent.clone();
         let worker_active = active.clone();
@@ -561,15 +678,18 @@ impl TtsService {
         }
     }
 
-    /// Whether a separate program is available to play a wave file.
+    /// What plays a wave file here, if anything can.
     ///
-    /// Speech does not need one - every engine can make its own noise -
+    /// Speech can do without - every engine can make its own noise -
     /// but an alert chime is a wave file with nothing to play it, so on a
     /// host with no player the chimes are silent while speech works. That
     /// asymmetry is invisible from the UI, so the health check asks here.
     pub fn alert_player_name(&self) -> Option<String> {
         #[cfg(target_os = "linux")]
         {
+            if player_override().is_none() && rodio::DeviceSinkBuilder::from_default_device().is_ok() {
+                return Some("your sound system".to_string());
+            }
             let prefix = resolve_player_prefix()?;
             return prefix.first().map(|player| {
                 std::path::Path::new(player)
@@ -653,18 +773,18 @@ impl TtsService {
         Ok(())
     }
 
-    fn submit_audio(&self, path: Option<&PathBuf>, respect_pause: bool) -> Result<(), String> {
+    fn submit_audio(&self, alert: Option<&Alert>, respect_pause: bool) -> Result<(), String> {
         if respect_pause && self.paused.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let path = path
+        let alert = alert
             .cloned()
             .ok_or_else(|| "The bundled alert sound could not be prepared.".to_string())?;
         self.pending.fetch_add(1, Ordering::SeqCst);
         if self
             .sender
             .send(Request::Audio {
-                path,
+                alert,
                 generation: self.generation.load(Ordering::SeqCst),
             })
             .is_err()
@@ -747,7 +867,7 @@ impl TtsService {
         self.generation.fetch_add(1, Ordering::SeqCst);
         let killed = {
             let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            active.as_mut().is_some_and(|child| child.kill().is_ok())
+            active.as_mut().is_some_and(Playing::stop)
         };
         // Always raise the flag, even when a clip was killed: the engine
         // may already be rendering the next one.
@@ -773,7 +893,7 @@ impl Drop for TtsService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
-            .map(Child::kill);
+            .map(Playing::stop);
     }
 }
 
@@ -783,12 +903,39 @@ impl Drop for TtsService {
 /// the life of the thread, and a six-argument tail of `Arc`s is a list
 /// nobody can read at the call site.
 struct WorkerShared {
-    active: Arc<Mutex<Option<Child>>>,
+    active: Arc<Mutex<Option<Playing>>>,
     shutting_down: Arc<AtomicBool>,
     skip_requested: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     pending: Arc<AtomicU64>,
     volume_percent: Arc<AtomicI32>,
+}
+
+/// How long an engine may take to turn a line into sound.
+#[cfg(not(windows))]
+const SYNTHESIS_LIMIT: Duration = Duration::from_secs(20);
+
+/// Longer than anyone needs to say this many characters. Something still
+/// going after that has frozen, and every announcement is waiting for it.
+fn playback_limit(characters: usize) -> Duration {
+    Duration::from_secs(30) + Duration::from_millis(250) * characters as u32
+}
+
+/// `Child::wait`, ending the program if it takes longer than `limit`.
+#[cfg(not(windows))]
+fn wait_at_most(child: &mut Child, limit: Duration) -> std::io::Result<std::process::ExitStatus> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if started.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "it stopped responding"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn worker(receiver: mpsc::Receiver<Request>, engine: Option<Engine>, shared: WorkerShared) {
@@ -818,6 +965,10 @@ fn worker(receiver: mpsc::Receiver<Request>, engine: Option<Engine>, shared: Wor
         // A skip raised while the previous clip was finishing must not eat
         // this one.
         skip_requested.store(false, Ordering::SeqCst);
+        let limit = playback_limit(match &request {
+            Request::Speak { text, .. } => text.chars().count(),
+            _ => 0,
+        });
         let spawned = match request {
             Request::Speak {
                 text,
@@ -837,77 +988,70 @@ fn worker(receiver: mpsc::Receiver<Request>, engine: Option<Engine>, shared: Wor
                 engine.spawn(&text, &voice, volume_percent.load(Ordering::Relaxed))
             }
             Request::Audio {
-                path,
+                alert,
                 generation: request_generation,
             } => {
                 if request_generation != generation.load(Ordering::SeqCst) {
                     continue;
                 }
-                spawn_audio_file(&path, volume_percent.load(Ordering::Relaxed)).map(|child| (child, None))
+                play_alert(&alert, volume_percent.load(Ordering::Relaxed))
             }
             Request::Shutdown => unreachable!("shutdown handled before pending request guard"),
         };
-        // Deleted when this request is done with, however it ends.
-        let (spawned, _temp_file) = match spawned {
-            Ok((child, temp)) => (Ok(child), temp.map(TempFile)),
-            Err(error) => (Err(error), None),
-        };
         match spawned {
-            Ok(mut child) => {
+            Ok(mut playing) => {
                 // Synthesis blocks, so Skip may have been pressed while
                 // this clip was still being rendered and had nothing to
                 // kill. Honour it now, before a sound is made.
                 if skip_requested.swap(false, Ordering::SeqCst) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    playing.stop();
+                    playing.reap();
                     continue;
                 }
-                *active.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+                *active.lock().unwrap_or_else(|e| e.into_inner()) = Some(playing);
             }
             Err(err) => {
                 tracing::warn!("Could not start TTS engine: {err}");
                 continue;
             }
         }
+        let started = std::time::Instant::now();
         loop {
+            if started.elapsed() >= limit {
+                tracing::warn!("TTS: an announcement was still playing after {}s, so it was stopped", limit.as_secs());
+                skip_requested.store(true, Ordering::SeqCst);
+            }
             if shutting_down.load(Ordering::SeqCst) {
                 let _ = active
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_mut()
-                    .map(Child::kill);
+                    .map(Playing::stop);
                 break;
             }
             if skip_requested.swap(false, Ordering::SeqCst) {
                 let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(child) = guard.as_mut() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if let Some(playing) = guard.as_mut() {
+                    playing.stop();
+                    playing.reap();
                 }
                 guard.take();
                 break;
             }
             let finished = {
                 let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
-                match guard
-                    .as_mut()
-                    .and_then(|child| child.try_wait().ok())
-                    .flatten()
-                {
-                    Some(status) => {
-                        if !status.success() {
-                            let detail = guard
-                                .as_mut()
-                                .and_then(|child| child.stderr.take())
-                                .and_then(|stderr| {
-                                    use std::io::Read;
-                                    let mut buffer = String::new();
-                                    // Bounded: a runaway engine must not be
-                                    // able to fill the log with one failure.
-                                    stderr.take(8 * 1024).read_to_string(&mut buffer).ok()?;
-                                    let trimmed = buffer.trim().to_string();
-                                    (!trimmed.is_empty()).then_some(trimmed)
-                                });
+                match guard.as_mut().and_then(Playing::finished) {
+                    Some(finished) => {
+                        if let Finished::Failed(status, errors) = finished {
+                            let detail = errors.and_then(|errors| {
+                                use std::io::Read;
+                                let mut buffer = String::new();
+                                // Bounded: a runaway engine must not be
+                                // able to fill the log with one failure.
+                                errors.take(8 * 1024).read_to_string(&mut buffer).ok()?;
+                                let trimmed = buffer.trim().to_string();
+                                (!trimmed.is_empty()).then_some(trimmed)
+                            });
                             match detail {
                                 Some(detail) => tracing::warn!(
                                     %status,
@@ -935,19 +1079,36 @@ fn worker(receiver: mpsc::Receiver<Request>, engine: Option<Engine>, shared: Wor
 }
 
 /// A temporary file removed when dropped.
+#[cfg(target_os = "linux")]
 struct TempFile(PathBuf);
 
+#[cfg(target_os = "linux")]
 impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
 }
 
-fn extract_alert(name: &str, bytes: &[u8]) -> Option<PathBuf> {
+/// A bundled alert, ready to play: from memory on Linux, and as a file for
+/// the programs that play it elsewhere.
+#[cfg(target_os = "linux")]
+type Alert = &'static [u8];
+#[cfg(not(target_os = "linux"))]
+type Alert = PathBuf;
+
+fn prepare_alert(name: &str, bytes: &'static [u8]) -> Option<Alert> {
     if !bytes.starts_with(b"RIFF") || bytes.len() <= 44 {
         tracing::warn!(name, "Bundled TTS alert is not a valid WAV file");
         return None;
     }
+    #[cfg(target_os = "linux")]
+    return Some(bytes);
+    #[cfg(not(target_os = "linux"))]
+    extract_alert(name, bytes)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn extract_alert(name: &str, bytes: &[u8]) -> Option<PathBuf> {
     let directory = std::env::temp_dir().join("celeste-sfx");
     if let Err(error) = std::fs::create_dir_all(&directory) {
         tracing::warn!(%error, "Could not create the temporary alert-sound directory");
@@ -961,25 +1122,13 @@ fn extract_alert(name: &str, bytes: &[u8]) -> Option<PathBuf> {
     Some(path)
 }
 
-fn spawn_audio_file(path: &Path, volume: i32) -> std::io::Result<Child> {
-    #[cfg(target_os = "linux")]
-    {
-        let prefix = resolve_player_prefix().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "no WAV player is available (tried pw-play, paplay, and aplay)",
-            )
-        })?;
-        let (player, args) = prefix.split_first().expect("non-empty player command");
-        return Command::new(player)
-            .args(args)
-            .args(player_volume_args(player, volume))
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn();
-    }
+#[cfg(target_os = "linux")]
+fn play_alert(alert: &Alert, volume: i32) -> std::io::Result<Playing> {
+    play_clip((*alert).into(), volume)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn play_alert(path: &Alert, volume: i32) -> std::io::Result<Playing> {
     #[cfg(target_os = "macos")]
     {
         let player = find_on_path("afplay").ok_or_else(|| {
@@ -989,7 +1138,7 @@ fn spawn_audio_file(path: &Path, volume: i32) -> std::io::Result<Child> {
         if volume < 100 {
             command.args(["-v", &format!("{:.3}", f64::from(volume.clamp(0, 100)) / 100.0)]);
         }
-        return command.arg(path).spawn();
+        return command.arg(path).spawn().map(Playing::Program);
     }
     #[cfg(target_os = "windows")]
     {
@@ -1016,7 +1165,8 @@ fn spawn_audio_file(path: &Path, volume: i32) -> std::io::Result<Child> {
             .stdout(Stdio::null())
             // Reported by the same waiter that reports speech failures.
             .stderr(Stdio::piped())
-            .spawn();
+            .spawn()
+            .map(Playing::Program);
     }
     #[allow(unreachable_code)]
     Err(std::io::Error::new(
@@ -1117,6 +1267,18 @@ fn is_executable(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_frozen_speech_program_is_given_up_on() {
+        let started = std::time::Instant::now();
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let error = super::wait_at_most(&mut child, std::time::Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        assert!(super::wait_at_most(&mut child, std::time::Duration::from_secs(20)).unwrap().success());
+    }
+
     /// A voice id names its engine, and the speak path must honour it.
     /// Choosing a Flite voice while eSpeak is also installed previously
     /// ran eSpeak with a Flite voice name.

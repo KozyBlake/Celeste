@@ -66,6 +66,9 @@ pub struct ImportReport {
     pub records_added: usize,
     pub conflicts_preserved: usize,
     pub files_replaced: usize,
+    /// Damaged records, on either side, that were left alone.
+    #[serde(default)]
+    pub records_skipped: usize,
 }
 
 impl ImportReport {
@@ -78,6 +81,9 @@ impl ImportReport {
             self.conflicts_preserved,
             self.source.display(),
         );
+        if self.records_skipped > 0 {
+            summary.push_str(&format!(" {} damaged record(s) were left out.", self.records_skipped));
+        }
         if let Some(backup) = &self.backup {
             summary.push_str(&format!(" Backup: {}.", backup.display()));
         }
@@ -166,7 +172,7 @@ pub fn run_pending_with_progress(
         Ok(report) => StoredResult { message: report.summary(), success: true },
         Err(error) => StoredResult {
             message: format!(
-                "Scarlet import failed: {error}. Celeste settings were not changed and the source folder remains untouched: {}",
+                "Scarlet import failed: {error:#}. The source folder remains untouched: {}",
                 display_source.display()
             ),
             success: false,
@@ -238,6 +244,12 @@ pub fn import_with_progress(
         source.display()
     );
     std::fs::create_dir_all(destination)?;
+    // Read every list first, so one that is damaged stops the import before
+    // it has changed anything.
+    for file in ARRAY_FILES.iter().map(|(file, _, _)| *file).chain(OBJECT_FILES) {
+        read_json(&source.join(file)).context("nothing was changed")?;
+        read_json(&destination.join(file)).context("nothing was changed")?;
+    }
     progress(0.02, "Backing up existing Celeste data...");
     let backup = create_backup_if_needed(destination)?;
     let mut report = ImportReport {
@@ -245,34 +257,52 @@ pub fn import_with_progress(
         backup,
         ..ImportReport::default()
     };
+    if let Err(error) = import_everything(source, destination, mode, progress, &mut report) {
+        return Err(error.context(match (&report.backup, report.files_changed) {
+            (_, 0) => "nothing was changed".to_string(),
+            (Some(backup), changed) => format!(
+                "it stopped part-way, after changing {changed} file(s); your data from before is in {}",
+                backup.display()
+            ),
+            (None, changed) => format!("it stopped part-way, after adding {changed} file(s)"),
+        }));
+    }
+    progress(1.0, "Scarlet data import complete.");
+    Ok(report)
+}
 
+fn import_everything(
+    source: &Path,
+    destination: &Path,
+    mode: ImportMode,
+    progress: &mut impl FnMut(f32, &str),
+    report: &mut ImportReport,
+) -> Result<()> {
     let total = ARRAY_FILES.len() + OBJECT_FILES.len() + RECORD_DIRECTORIES.len();
     let mut completed = 0usize;
     for (file, key, maximum) in ARRAY_FILES {
         progress(0.05 + 0.9 * completed as f32 / total as f32, &format!("Importing {file}..."));
         match mode {
-            ImportMode::Merge => merge_array_file(source, destination, file, key, maximum, &mut report)?,
-            ImportMode::Replace => replace_json_file(source, destination, file, true, &mut report)?,
+            ImportMode::Merge => merge_array_file(source, destination, file, key, maximum, report)?,
+            ImportMode::Replace => replace_json_file(source, destination, file, true, report)?,
         }
         completed += 1;
     }
     for file in OBJECT_FILES {
         progress(0.05 + 0.9 * completed as f32 / total as f32, &format!("Importing {file}..."));
         match mode {
-            ImportMode::Merge => merge_object_file(source, destination, file, &mut report)?,
-            ImportMode::Replace => replace_json_file(source, destination, file, false, &mut report)?,
+            ImportMode::Merge => merge_object_file(source, destination, file, report)?,
+            ImportMode::Replace => replace_json_file(source, destination, file, false, report)?,
         }
         completed += 1;
     }
     for directory in RECORD_DIRECTORIES {
         progress(0.05 + 0.9 * completed as f32 / total as f32, &format!("Importing {directory}/ records..."));
-        merge_record_directory(source, destination, directory, mode, &mut report)?;
+        merge_record_directory(source, destination, directory, mode, report)?;
         completed += 1;
     }
 
-    progress(1.0, "Scarlet data import complete.");
-
-    Ok(report)
+    Ok(())
 }
 
 fn create_backup_if_needed(destination: &Path) -> Result<Option<PathBuf>> {
@@ -481,7 +511,10 @@ fn merge_record_directory(
         }
         let source_path = entry.path();
         let destination_path = destination_dir.join(entry.file_name());
-        let Some(mut source_value) = read_json(&source_path)? else {
+        // One damaged record is no reason to refuse thousands of good ones.
+        let Ok(Some(mut source_value)) = read_json(&source_path) else {
+            tracing::warn!("Not importing {}: it could not be read", source_path.display());
+            report.records_skipped += 1;
             continue;
         };
         if mode == ImportMode::Replace {
@@ -493,8 +526,12 @@ fn merge_record_directory(
             report.files_changed += 1;
             continue;
         }
-        let mut destination_value =
-            read_json(&destination_path)?.unwrap_or_else(|| Value::Object(Default::default()));
+        let Ok(existing) = read_json(&destination_path) else {
+            tracing::warn!("Not importing over {}: it could not be read", destination_path.display());
+            report.records_skipped += 1;
+            continue;
+        };
+        let mut destination_value = existing.unwrap_or_else(|| Value::Object(Default::default()));
         let before = report.records_added;
         merge_missing(&mut destination_value, &mut source_value, report);
         if report.records_added > before {
@@ -523,6 +560,30 @@ mod tests {
         let mut source = serde_json::json!({ "userSnowflake": "123" });
         merge_missing(&mut destination, &mut source, &mut report);
         assert_eq!(destination["userSnowflake"], "999");
+    }
+
+    #[test]
+    fn a_damaged_list_stops_the_import_untouched_and_a_damaged_record_is_skipped() {
+        let (source, destination) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (from, to) = (source.path(), destination.path());
+        std::fs::write(from.join("settings.json"), "{\"x\":1}").unwrap();
+        std::fs::write(from.join("staff_list.json"), "[\"usr_theirs\"]").unwrap();
+        std::fs::write(from.join("global.json"), "{bad").unwrap();
+        std::fs::create_dir(from.join("usr")).unwrap();
+        std::fs::write(from.join("usr").join("usr_good"), "{\"a\":1}").unwrap();
+        std::fs::write(from.join("usr").join("usr_bad"), "{bad").unwrap();
+        std::fs::write(to.join("staff_list.json"), "[\"usr_mine\"]").unwrap();
+
+        queue(to, from, ImportMode::Merge).unwrap();
+        assert!(run_pending(to).unwrap().is_err());
+        assert!(take_result(to).unwrap().1.contains("nothing was changed"));
+        assert_eq!(std::fs::read_to_string(to.join("staff_list.json")).unwrap(), "[\"usr_mine\"]");
+
+        std::fs::remove_file(from.join("global.json")).unwrap();
+        let report = merge(from, to).unwrap();
+        assert_eq!(report.records_skipped, 1);
+        assert!(to.join("usr").join("usr_good").is_file());
+        assert!(std::fs::read_to_string(to.join("staff_list.json")).unwrap().contains("usr_theirs"));
     }
 
     #[test]

@@ -80,6 +80,15 @@ impl EntityKind {
         }
     }
 
+    /// The name if already known, without asking VRChat; see
+    /// [`known_user_name`](celeste_vrchat::client::VrChatClient::known_user_name).
+    fn known_name(&self, client: &celeste_vrchat::client::VrChatClient, id: &str) -> Option<Option<String>> {
+        match self {
+            EntityKind::User => client.known_user_name(id),
+            EntityKind::Avatar => client.known_avatar_name(id),
+        }
+    }
+
     /// Java's `_getEntityName(_getEntity(id, minEpoch))`. Every call site
     /// that renders a *list* of watched entities passes
     /// `CelesteJsonCache.ALWAYS_PREFER_CACHED`, so after the first lookup
@@ -380,41 +389,35 @@ pub(crate) async fn autocomplete(
         let slot = ctx.data.read().await.get::<crate::data::VrChatClientKey>().cloned();
         match slot { Some(slot) => slot.read().await.clone(), None => None }
     };
+    // Only names already known: looking them all up takes longer than the
+    // three seconds Discord allows. Missing ones are looked up afterwards.
     let mut response = CreateAutocompleteResponse::new();
     let mut choices = 0usize;
+    let mut unnamed = Vec::new();
     for entity in entities.get_all() {
-        if !query.is_empty() && !entity.id.to_lowercase().contains(&query) {
-            let name = match &client {
-                Some(client) => {
-                    kind.fetch_name_cached(client, &entity.id, ALWAYS_PREFER_CACHED).await
-                }
-                None => None,
-            };
-            if !name.as_deref().is_some_and(|name| name.to_lowercase().contains(&query)) {
-                continue;
-            }
-            let name = name.unwrap_or_else(|| entity.id.clone());
+        let known = client.as_ref().and_then(|client| kind.known_name(client, &entity.id));
+        if known.is_none() {
+            unnamed.push(entity.id.clone());
+        }
+        let name = known.flatten().unwrap_or_else(|| entity.id.clone());
+        let matches = query.is_empty()
+            || entity.id.to_lowercase().contains(&query)
+            || name.to_lowercase().contains(&query);
+        if matches && choices < 25 {
             response = response.add_string_choice(
                 format!("{name} ({})", entity.id).chars().take(100).collect::<String>(),
                 entity.id,
             );
-        } else {
-            let name = match &client {
-                Some(client) => {
-                    kind.fetch_name_cached(client, &entity.id, ALWAYS_PREFER_CACHED).await
-                }
-                None => None,
+            choices += 1;
+        }
+    }
+    if let Some(client) = client {
+        super::learn_names(unnamed, move |id| {
+            let client = client.clone();
+            async move {
+                kind.fetch_name_cached(&client, &id, ALWAYS_PREFER_CACHED).await;
             }
-            .unwrap_or_else(|| entity.id.clone());
-            response = response.add_string_choice(
-                format!("{name} ({})", entity.id).chars().take(100).collect::<String>(),
-                entity.id,
-            );
-        }
-        choices += 1;
-        if choices >= 25 {
-            break;
-        }
+        });
     }
     command.create_response(&ctx.http, CreateInteractionResponse::Autocomplete(response)).await
 }
@@ -526,6 +529,7 @@ async fn run_export(
                     &ctx.http,
                     CreateInteractionResponseFollowup::new()
                         .content(format!("Exported watched {}.", kind.plural()))
+                        .ephemeral(true)
                         .add_file(CreateAttachment::bytes(json, kind.export_filename())),
                 )
                 .await?;
@@ -569,11 +573,11 @@ async fn run_import(
     let filename = attachment.filename.to_lowercase();
     let result = if filename.ends_with(".csv") {
         entities
-            .import_legacy_csv(&bytes, true)
+            .import_legacy_csv(&bytes)
             .map(|count| (count, "legacy CSV"))
     } else if filename.ends_with(".json") {
         entities
-            .import_json(&bytes, true)
+            .import_json(&bytes)
             .map(|count| (count, "JSON"))
     } else {
         return super::reply_ephemeral(
@@ -592,7 +596,7 @@ async fn run_import(
                 ctx,
                 command,
                 &format!(
-                    "Successfully imported watched {} {format} ({count} valid entries).",
+                    "Imported watched {} from {format}: {count}.",
                     kind.plural()
                 ),
             )
@@ -1272,7 +1276,7 @@ async fn run_remove_tag(
     let mut removed = false;
     entities.update(id, |e| removed = e.tags.remove(tag));
     let message = if removed {
-        format!("Removed {} tag `{tag}`)", kind.singular())
+        format!("Removed {} tag `{tag}`", kind.singular())
     } else {
         format!("That {} doesn't have that tag", kind.singular())
     };

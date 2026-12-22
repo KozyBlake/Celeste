@@ -329,7 +329,9 @@ impl SearchError {
             Self::Http(code) if (400..500).contains(code) => Duration::from_secs(30 * 60),
             Self::Http(code) if *code >= 500 => Duration::from_secs(5 * 60),
             Self::Network(error) if error.is_timeout() => Duration::from_secs(45),
-            Self::Network(_) => Duration::from_secs(30 * 60),
+            // Most likely this end: a dropped connection fails every
+            // provider at once, and is usually back within the minute.
+            Self::Network(_) => Duration::from_secs(60),
             Self::Http(_) => Duration::from_secs(45),
         }
     }

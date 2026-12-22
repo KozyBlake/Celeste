@@ -194,13 +194,20 @@ fn normalize_advisory_part(value: Option<&str>) -> Option<String> {
     }
 }
 
-/// Port of `ScarletUI.COMPARE`, the player-table sort: still-present players
-/// first, then highest priority, then earliest join.
+/// The player-table sort: still-present players first, then highest
+/// priority, then coloured rows, then any other row with an advisory, then
+/// earliest join.
+///
+/// `ScarletUI.COMPARE` stops at the priority. Most advisories (a new account,
+/// a mixed-character name, a silent watched group) never set one, so those
+/// rows stayed wherever their join time put them.
 pub fn compare_players(a: &ConnectedPlayer, b: &ConnectedPlayer) -> std::cmp::Ordering {
     a.left
         .is_some()
         .cmp(&b.left.is_some())
         .then_with(|| b.priority.cmp(&a.priority))
+        .then_with(|| b.text_color.is_some().cmp(&a.text_color.is_some()))
+        .then_with(|| b.advisory.is_some().cmp(&a.advisory.is_some()))
         .then_with(|| a.joined.cmp(&b.joined))
 }
 

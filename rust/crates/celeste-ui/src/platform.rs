@@ -598,12 +598,28 @@ fn linux_audio_settings_candidates(
     candidates
 }
 
+/// `Notify`, from the freedesktop.org notification specification.
+#[cfg(target_os = "linux")]
+fn notify_over_dbus(summary: &str, body: &str) -> zbus::Result<()> {
+    const NORMAL_URGENCY: u8 = 1;
+    const DESKTOP_DECIDES_HOW_LONG: i32 = -1;
+    let hints = std::collections::HashMap::from([("urgency", zbus::zvariant::Value::from(NORMAL_URGENCY))]);
+    let no_actions: &[&str] = &[];
+    zbus::blocking::Connection::session()?.call_method(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        Some("org.freedesktop.Notifications"),
+        "Notify",
+        &("Celeste", 0u32, "", summary, body, no_actions, hints, DESKTOP_DECIDES_HOW_LONG),
+    )?;
+    Ok(())
+}
+
 /// Raises a native desktop notification.
 ///
-/// Shelled out rather than taken as a dependency, matching how Celeste
-/// already reaches speech engines and audio players: no extra crate, and a
-/// missing tool degrades to "no notification" instead of a build that only
-/// works on one distribution.
+/// On Linux this asks the desktop's notification service itself, the same
+/// request `notify-send` makes, so it works where that isn't installed.
+/// Nothing depends on it: with no such service there is no notification.
 ///
 /// Windows is deliberately absent. Its native idiom for "a window wants
 /// you" is the taskbar flash, which Celeste already requests, and raising a
@@ -612,15 +628,14 @@ fn linux_audio_settings_candidates(
 pub fn desktop_notification(summary: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
-        let spawned = std::process::Command::new("notify-send")
-            .args(["--app-name=Celeste", "--urgency=normal", summary, body])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        if let Err(error) = spawned {
-            tracing::debug!(%error, "notify-send is unavailable; no desktop notification");
-        }
+        let (summary, body) = (summary.to_string(), body.to_string());
+        // Off the window's thread: a desktop that is slow to answer must
+        // not freeze Celeste.
+        std::thread::spawn(move || {
+            if let Err(error) = notify_over_dbus(&summary, &body) {
+                tracing::debug!(%error, "No desktop notification: the notification service did not take it");
+            }
+        });
     }
     #[cfg(target_os = "macos")]
     {

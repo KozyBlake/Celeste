@@ -620,6 +620,10 @@ async fn role_change(
         Err(message) => return super::reply_ephemeral(ctx, command, &message).await,
     };
 
+    if !super::may_assign_roles(ctx, command, &context).await {
+        return super::reply_ephemeral(ctx, command, super::ROLE_CHANGE_DENIED).await;
+    }
+
     let display_name = match context.client.get_user(user_id).await {
         Ok(user) => user.display_name.unwrap_or_else(|| user_id.to_string()),
         Err(err) => {
@@ -1004,18 +1008,9 @@ async fn create_announcement(
         .create_group_announcement(&context.group_id, title, text, send_notification, image_id)
         .await
     {
-        Ok(announcement) => command
-            .create_followup(
-                &ctx.http,
-                CreateInteractionResponseFollowup::new()
-                    .content(format!(
-                        "Created group announcement.\n{}",
-                        announcement_text(&announcement)
-                    ))
-                    .ephemeral(true),
-            )
-            .await
-            .map(|_| ()),
+        Ok(announcement) => {
+            super::reply_ephemeral(ctx, command, &format!("Created group announcement.\n{}", announcement_text(&announcement))).await
+        }
         Err(err) => {
             super::reply_ephemeral(
                 ctx,
@@ -1167,15 +1162,7 @@ async fn create_post(
         )
         .await
     {
-        Ok(post) => command
-            .create_followup(
-                &ctx.http,
-                CreateInteractionResponseFollowup::new()
-                    .content(format!("Created group post.\n{}", post_line(&post)))
-                    .ephemeral(true),
-            )
-            .await
-            .map(|_| ()),
+        Ok(post) => super::reply_ephemeral(ctx, command, &format!("Created group post.\n{}", post_line(&post))).await,
         Err(err) => {
             super::reply_ephemeral(
                 ctx,

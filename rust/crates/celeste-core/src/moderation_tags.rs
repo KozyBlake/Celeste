@@ -61,23 +61,19 @@ pub enum TagRemoveResult {
 pub struct ModerationTags {
     file: PathBuf,
     tags: Mutex<Vec<Tag>>,
+    /// Entries this version can't read, written back with the rest.
+    unknown: Vec<serde_json::Value>,
 }
 
 impl ModerationTags {
     pub fn open(dir: &Path, file_name: &str) -> Self {
         let file = dir.join(file_name);
-        let tags = match std::fs::read_to_string(&file) {
-            Ok(contents) => serde_json::from_str(&contents).unwrap_or_else(|err| {
-                tracing::error!("Exception loading moderation tags {}: {}", file.display(), err);
-                Vec::new()
-            }),
-            Err(_) => Vec::new(),
-        };
-        ModerationTags { file, tags: Mutex::new(tags) }
+        let (tags, unknown) = crate::file_backups::read_list::<Tag>(&file);
+        ModerationTags { file, tags: Mutex::new(tags), unknown }
     }
 
     fn save(&self, tags: &[Tag]) {
-        match serde_json::to_string_pretty(tags) {
+        match crate::file_backups::list_json(tags, &self.unknown) {
             Ok(json) => {
                 if let Err(err) = crate::file_backups::write(&self.file, &json) {
                     tracing::error!("Exception saving moderation tags {}: {}", self.file.display(), err);

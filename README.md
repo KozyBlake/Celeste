@@ -225,7 +225,7 @@ It can also generate a link that pre-fills the VRChat Help Desk report form from
 
 ### Desktop notifications
 
-- Advisories can raise native desktop notifications (Windows Action Center, Linux `notify-send`, macOS `osascript` — PowerShell is never invoked), configured per category in **Settings → Desktop Notifications**.
+- Advisories can raise native desktop notifications (Windows Action Center, Linux through the desktop's own notification service, macOS `osascript` — PowerShell is never invoked), configured per category in **Settings → Desktop Notifications**.
 
 ---
 
@@ -401,7 +401,7 @@ On Linux it enumerates every engine it finds, in this order, and offers all of t
 | eSpeak NG | `espeak-ng` | `espeak-ng` |
 | eSpeak | `espeak` | `espeak` |
 
-Package names differ between distributions; the table covers the two most common. Playback goes through `pw-play`, `paplay` or `aplay`, whichever is present — set `CELESTE_TTS_PLAYER` to override.
+Package names differ between distributions; the table covers the two most common. Celeste plays the alert sounds, and speech from Flite, Pico and eSpeak, itself through PipeWire or PulseAudio; the other engines play their own. `pw-play`, `paplay` or `aplay` is used if the sound system can't be reached — set `CELESTE_TTS_PLAYER` to always use a program of your choice.
 
 macOS uses the built-in `say`; Windows uses SAPI voices via PowerShell.
 

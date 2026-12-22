@@ -36,16 +36,8 @@ impl StaffList {
     /// an empty file, matching Java's `if (!file.isFile()) { save(); }`.
     pub fn open(dir: &Path, file_name: &str) -> Self {
         let file = dir.join(file_name);
-        let ids: HashSet<String> = match std::fs::read_to_string(&file) {
-            Ok(contents) => match serde_json::from_str::<Vec<Option<String>>>(&contents) {
-                Ok(loaded) => loaded.into_iter().flatten().collect(),
-                Err(err) => {
-                    tracing::error!("Exception loading staff list {}: {}", file.display(), err);
-                    HashSet::new()
-                }
-            },
-            Err(_) => HashSet::new(),
-        };
+        let (ids, _) = crate::file_backups::read_list::<String>(&file);
+        let ids: HashSet<String> = ids.into_iter().collect();
         let names: HashMap<String, String> = std::fs::read_to_string(names_path(&file))
             .ok()
             .and_then(|contents| serde_json::from_str(&contents).ok())

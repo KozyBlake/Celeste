@@ -112,7 +112,7 @@ pub fn register(action: MemberAction) -> CreateCommand {
             CommandOptionType::String,
             "reason",
             "Reason shown to the member",
-        ))
+        ).max_length(400))
 }
 
 fn highest_role<'a>(roles: &'a HashMap<RoleId, Role>, member_roles: &[RoleId]) -> Option<&'a Role> {
@@ -230,7 +230,7 @@ pub async fn run(
 ) -> serenity::Result<()> {
     // The confirmation names the target and the reason; it is meant for
     // the moderator alone.
-    super::defer_private(ctx, command).await?;
+    super::defer(ctx, command).await?;
     let settings = { ctx.data.read().await.get::<SettingsKey>().cloned() };
     if !settings.is_some_and(|settings| settings.discord_kick_ban_enabled.get()) {
         return super::reply_ephemeral(ctx, command, "The built-in Discord moderation commands are not enabled.\nEnable them under **Settings -> Discord** in Celeste.").await;
@@ -405,6 +405,15 @@ pub(crate) async fn perform(
         return Err("Could not retrieve that member — they may have already left.".into());
     }
     if let Some(target) = &target {
+        // Discord would not let them do this to someone above them, so
+        // Celeste must not do it for them.
+        if !can_interact(&guild.roles, &actor.roles, &target.roles, guild.owner_id == actor.user.id) {
+            return Err(format!(
+                "Cannot {} **{}** — their highest role is equal to or above yours.",
+                draft.action.verb(),
+                target.display_name()
+            ));
+        }
         if guild.owner_id == target.user.id {
             return Err(format!(
                 "Cannot {} **{}** — they are the server owner.",
@@ -471,6 +480,9 @@ pub(crate) async fn perform(
         ),
         None => format!("{} via Celeste by {actor_name}", draft.action.past_title()),
     };
+    // Discord takes 512 characters here and refuses the whole action over
+    // it, by which time the member has been told it happened.
+    let audit_reason = maybe_ellipsis(512, &audit_reason);
     let result = if draft.action == MemberAction::Ban {
         draft
             .guild_id

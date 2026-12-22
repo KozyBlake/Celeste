@@ -24,16 +24,19 @@ pub fn register(ban: bool) -> CreateCommand {
 }
 
 pub async fn run(ctx: &Context, command: &CommandInteraction, ban: bool) -> serenity::Result<()> {
-    if let Err(message) = super::moderation_context_for_snowflake_with_override(
-        ctx,
-        &command.user.id.to_string(),
-        command.member.as_deref(),
-        celeste_vrchat::client::PERMISSION_GROUP_BANS_MANAGE,
-        Some(celeste_core::permission::CelestePermission::GroupexBansManage.id()),
-        Some(if ban { "ban users" } else { "unban users" }),
-    )
-    .await
-    {
+    // A form has to be the first answer Discord gets, within three seconds,
+    // so only what Celeste already knows is checked here. Submitting the
+    // form checks the permission with VRChat before anyone is banned.
+    let snowflake = command.user.id.to_string();
+    let linked = {
+        ctx.data
+            .read()
+            .await
+            .get::<crate::data::CelesteDataKey>()
+            .is_some_and(|data| data.global_get_snowflake_id(&snowflake).is_some())
+    };
+    if !linked {
+        let message = super::linked_account_required(&snowflake);
         return command
             .create_response(
                 &ctx.http,

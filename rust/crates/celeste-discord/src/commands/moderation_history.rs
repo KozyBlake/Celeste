@@ -4,7 +4,7 @@
 
 use chrono::{Duration, Utc};
 use serenity::builder::{
-    CreateCommand, CreateCommandOption, CreateEmbed, CreateInteractionResponseFollowup,
+    CreateCommand, CreateCommandOption, CreateEmbed,
     CreateMessage, CreateThread,
 };
 use serenity::client::Context;
@@ -105,6 +105,24 @@ async fn should_redact(ctx: &Context, requester_snowflake: &str, vrc_id: &str) -
         .is_some_and(|id| secret_staff.is_id(id))
 }
 
+async fn is_secret_staff(ctx: &Context, vrc_id: &str) -> bool {
+    ctx.data.read().await.get::<SecretStaffListKey>().is_some_and(|staff| staff.is_id(vrc_id))
+}
+
+async fn send_history(
+    ctx: &Context,
+    command: &CommandInteraction,
+    lines: &[String],
+    private: bool,
+) -> serenity::Result<()> {
+    let pages = super::paginate_on_lines(&lines.join("\n"), super::MESSAGE_LIMIT);
+    if private {
+        super::send_pages_private(ctx, command, pages).await
+    } else {
+        super::send_pages(ctx, command, pages).await
+    }
+}
+
 pub async fn run_query_target(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
     super::defer(ctx, command).await?;
     let (vrc_id, days_back) = match options(command) {
@@ -160,6 +178,8 @@ pub async fn run_query_target(ctx: &Context, command: &CommandInteraction) -> se
     let celeste_data = { ctx.data.read().await.get::<CelesteDataKey>().cloned() };
     let requester = command.user.id.to_string();
     let redact_target = should_redact(ctx, &requester, &vrc_id).await;
+    // Shown in full only because of who asked, so only they get to see it.
+    let mut names_secret_staff = !redact_target && is_secret_staff(ctx, &vrc_id).await;
     let mut lines = vec![format!(
         "VRChat audit target history for [{display_name_md}](<https://vrchat.com/home/user/{vrc_id}>):"
     )];
@@ -190,6 +210,9 @@ pub async fn run_query_target(ctx: &Context, command: &CommandInteraction) -> se
             Some(actor_id) => should_redact(ctx, &requester, actor_id).await,
             None => false,
         };
+        if let Some(actor_id) = entry.actor_id.as_deref() {
+            names_secret_staff |= !actor_redacted && is_secret_staff(ctx, actor_id).await;
+        }
         let mut description = entry
             .description
             .unwrap_or_else(|| entry.event_type.clone());
@@ -206,6 +229,7 @@ pub async fn run_query_target(ctx: &Context, command: &CommandInteraction) -> se
                 entry.actor_display_name.as_deref(),
                 &redaction_name,
                 &display_name,
+                &entry.event_type,
             );
         }
         let linked = if actor_redacted {
@@ -222,12 +246,7 @@ pub async fn run_query_target(ctx: &Context, command: &CommandInteraction) -> se
             linked.as_deref(),
         ));
     }
-    super::send_pages(
-        ctx,
-        command,
-        super::paginate_on_lines(&lines.join("\n"), 2000),
-    )
-    .await
+    send_history(ctx, command, &lines, names_secret_staff).await
 }
 
 pub async fn run_query_actor(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
@@ -304,12 +323,8 @@ pub async fn run_query_actor(ctx: &Context, command: &CommandInteraction) -> ser
             linked.as_deref(),
         ));
     }
-    super::send_pages(
-        ctx,
-        command,
-        super::paginate_on_lines(&lines.join("\n"), 2000),
-    )
-    .await
+    let names_secret_staff = is_secret_staff(ctx, &vrc_id).await;
+    send_history(ctx, command, &lines, names_secret_staff).await
 }
 
 async fn no_actor_history(
@@ -517,6 +532,7 @@ pub async fn run_moderation_log(
         entries.len(),
         parts.join(", ")
     );
+    let secret_staff = { ctx.data.read().await.get::<SecretStaffListKey>().cloned() };
     let mut action_lines = Vec::new();
     for (created_at, _, meta) in entries.iter().take(150) {
         let entry = meta.entry.as_ref().expect("filtered above");
@@ -534,6 +550,17 @@ pub async fn run_moderation_log(
             .entry_description
             .as_deref()
             .or_else(|| entry.get("description").and_then(|value| value.as_str()));
+        // This goes in a public thread, so secret staff are never named in
+        // it, whoever asked for it.
+        let is_secret = |id: Option<&str>| {
+            id.is_some_and(|id| secret_staff.as_ref().is_some_and(|staff| staff.is_id(id)))
+        };
+        if is_secret(meta.aux_actor_id.as_deref())
+            || is_secret(entry.get("actorId").and_then(|value| value.as_str()))
+        {
+            action_lines.push(format!("<t:{}:f> **{title}**", created_at.timestamp()));
+            continue;
+        }
         let mut line = format!("<t:{}:f> **{title}**", created_at.timestamp());
         if let Some(actor) = actor.filter(|value| !value.is_empty()) {
             line.push_str(&format!(" by {actor}"));
@@ -620,15 +647,7 @@ async fn send_moderation_log(
         summary.to_string(),
     ];
     lines.extend(action_lines.iter().cloned());
-    for page in super::paginate_on_lines(&lines.join("\n"), 2000) {
-        command
-            .create_followup(
-                &ctx.http,
-                CreateInteractionResponseFollowup::new().content(page),
-            )
-            .await?;
-    }
-    Ok(())
+    super::send_pages(ctx, command, super::paginate_on_lines(&lines.join("\n"), 2000)).await
 }
 
 fn format_entry_line(id: &str, timestamp: i64, description: &str, url: Option<&str>) -> String {
@@ -666,12 +685,23 @@ fn redacted_description(
     actor_display_name: Option<&str>,
     redaction_name: &str,
     target_display_name: &str,
+    event_type: &str,
 ) -> String {
     match actor_display_name {
         Some(actor_name) if !actor_name.is_empty() && description.contains(actor_name) => {
             description.replace(actor_name, redaction_name)
         }
-        _ => format!("User {target_display_name} was banned by {redaction_name}."),
+        _ => {
+            let done = match event_type {
+                "group.user.ban" => "banned",
+                "group.user.unban" => "unbanned",
+                "group.instance.kick" => "kicked from an instance",
+                "group.instance.warn" => "warned",
+                "group.member.remove" => "removed from the group",
+                other => return format!("{} for user {target_display_name}, by {redaction_name}.", audit_type_title(other)),
+            };
+            format!("User {target_display_name} was {done} by {redaction_name}.")
+        }
     }
 }
 
@@ -687,6 +717,7 @@ mod tests {
             Some("SomeModerator"),
             "Celeste",
             "Target",
+            "group.user.ban",
         );
         assert_eq!(leaked, "User Target was banned by Celeste.");
         assert!(!leaked.contains("ban evasion"));
@@ -700,6 +731,7 @@ mod tests {
                 Some("SomeModerator"),
                 "Celeste",
                 "Target",
+                "group.user.ban",
             ),
             "Celeste banned this user"
         );
@@ -708,13 +740,21 @@ mod tests {
     #[test]
     fn a_missing_or_empty_actor_name_falls_back_to_javas_sentence() {
         assert_eq!(
-            redacted_description("anything at all", None, "Celeste", "Target"),
+            redacted_description("anything at all", None, "Celeste", "Target", "group.user.ban"),
             "User Target was banned by Celeste."
         );
         assert_eq!(
-            redacted_description("anything at all", Some(""), "Celeste", "Target"),
+            redacted_description("anything at all", Some(""), "Celeste", "Target", "group.user.ban"),
             "User Target was banned by Celeste."
         );
+    }
+
+    #[test]
+    fn a_hidden_kick_is_not_called_a_ban() {
+        let say = |event_type| redacted_description("hidden", None, "Celeste", "Target", event_type);
+        assert_eq!(say("group.instance.kick"), "User Target was kicked from an instance by Celeste.");
+        assert_eq!(say("group.instance.warn"), "User Target was warned by Celeste.");
+        assert!(!say("group.role.update").contains("banned"));
     }
 
     use super::*;

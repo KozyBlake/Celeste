@@ -4,7 +4,7 @@
 use serenity::builder::{
     CreateActionRow, CreateEmbed, CreateEmbedAuthor, CreateInputText, CreateInteractionResponse,
     CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateModal,
-    CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption,
+    CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, EditInteractionResponse,
 };
 use serenity::client::Context;
 use serenity::model::application::ActionRowComponent;
@@ -151,11 +151,27 @@ async fn ephemeral_component(
             &ctx.http,
             CreateInteractionResponse::Message(
                 CreateInteractionResponseMessage::new()
-                    .content(message)
+                    .content(crate::commands::clip(message.into()))
                     .ephemeral(true),
             ),
         )
         .await
+}
+
+/// The same private reply as [`ephemeral_component`], for an interaction
+/// that has already been answered.
+async fn followup_component(
+    ctx: &Context,
+    interaction: &ComponentInteraction,
+    message: impl Into<String>,
+) -> serenity::Result<()> {
+    interaction
+        .create_followup(
+            &ctx.http,
+            CreateInteractionResponseFollowup::new().content(crate::commands::clip(message.into())).ephemeral(true),
+        )
+        .await
+        .map(|_| ())
 }
 
 async fn ephemeral_modal(
@@ -168,7 +184,7 @@ async fn ephemeral_modal(
             &ctx.http,
             CreateInteractionResponse::Message(
                 CreateInteractionResponseMessage::new()
-                    .content(message)
+                    .content(crate::commands::clip(message.into()))
                     .ephemeral(true),
             ),
         )
@@ -428,7 +444,7 @@ async fn handle_import_watched_groups(
     }
     interaction.create_followup(
         &ctx.http,
-        CreateInteractionResponseFollowup::new().content(results.join("\n")).ephemeral(true),
+        CreateInteractionResponseFollowup::new().content(crate::commands::clip(results.join("\n"))).ephemeral(true),
     ).await.map(|_| ())
 }
 
@@ -1010,6 +1026,14 @@ async fn handle_watched_remove(
     let ComponentInteractionDataKind::StringSelect { values } = &interaction.data.kind else {
         return ephemeral_component(ctx, interaction, "Expected watched entries to remove.").await;
     };
+    let name = match kind {
+        "group" => crate::commands::watched_group::NAME,
+        "user" => crate::commands::watched_user::NAME,
+        _ => crate::commands::watched_avatar::NAME,
+    };
+    if !crate::handler::may_run_slash(ctx, interaction.guild_id, interaction.member.as_ref(), name, "remove-menu").await {
+        return ephemeral_component(ctx, interaction, format!("You do not have permission to use `/{name} remove-menu`.")).await;
+    }
     let mut removed = 0usize;
     match kind {
         "group" => {
@@ -1210,6 +1234,11 @@ async fn create_instance(
     creation: InstanceCreation,
     creations: &crate::data::InstanceCreations,
 ) -> serenity::Result<()> {
+    // The permission checks below are up to seven VRChat requests, and
+    // Discord gives up after three seconds, so it is answered first.
+    interaction
+        .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
+        .await?;
     let celeste_data = {
         ctx.data
             .read()
@@ -1227,7 +1256,7 @@ async fn create_instance(
     let Some(actor_id) = celeste_data
         .and_then(|data| data.global_get_snowflake_id(&interaction.user.id.to_string()))
     else {
-        return ephemeral_component(
+        return followup_component(
             ctx,
             interaction,
             "You must link your Discord and VRChat accounts before creating an instance.",
@@ -1235,7 +1264,7 @@ async fn create_instance(
         .await;
     };
     let Some(vrchat_slot) = vrchat_slot else {
-        return ephemeral_component(
+        return followup_component(
             ctx,
             interaction,
             "Celeste isn't logged in to VRChat right now.",
@@ -1243,7 +1272,7 @@ async fn create_instance(
         .await;
     };
     let Some(client) = vrchat_slot.read().await.clone() else {
-        return ephemeral_component(
+        return followup_component(
             ctx,
             interaction,
             "Celeste isn't logged in to VRChat right now.",
@@ -1261,7 +1290,7 @@ async fn create_instance(
     let self_id = match client.get_current_user().await {
         Ok(user) => user.id,
         Err(err) => {
-            return ephemeral_component(
+            return followup_component(
                 ctx,
                 interaction,
                 format!("Could not identify Celeste's VRChat account: {err}"),
@@ -1280,7 +1309,7 @@ async fn create_instance(
             {
                 Ok(true) => {}
                 Ok(false) => {
-                    return ephemeral_component(
+                    return followup_component(
                         ctx,
                         interaction,
                         format!("{missing_message} the VRChat permission `{permission}`."),
@@ -1288,7 +1317,7 @@ async fn create_instance(
                     .await
                 }
                 Err(err) => {
-                    return ephemeral_component(
+                    return followup_component(
                         ctx,
                         interaction,
                         format!("Could not check VRChat permissions: {err}"),
@@ -1299,15 +1328,17 @@ async fn create_instance(
         }
     }
 
-    creations.write().await.remove(token);
+    // Taking the draft is what claims it: the button stays pressable while
+    // the checks run, and a second press must not make a second instance.
+    if creations.write().await.remove(token).is_none() {
+        return Ok(());
+    }
     interaction
-        .create_response(
+        .edit_response(
             &ctx.http,
-            CreateInteractionResponse::UpdateMessage(
-                CreateInteractionResponseMessage::new()
-                    .content("Creating the VRChat instance…")
-                    .components(Vec::new()),
-            ),
+            EditInteractionResponse::new()
+                .content("Creating the VRChat instance…")
+                .components(Vec::new()),
         )
         .await?;
 
@@ -1627,6 +1658,10 @@ async fn handle_immediate_ban_component(
             )).await
         }
         "immediate-ban-confirm" => {
+            // Answer Discord first: it gives up after three seconds, and a
+            // ban that takes longer would go through while the moderator
+            // was told it failed.
+            interaction.create_response(&ctx.http, CreateInteractionResponse::Acknowledge).await?;
             let result = crate::commands::vrchat_user_ban::execute(
                 ctx,
                 &interaction.user.id.to_string(),
@@ -1635,10 +1670,11 @@ async fn handle_immediate_ban_component(
                 true,
             ).await;
             match result {
-                Ok(message) => interaction.create_response(&ctx.http, CreateInteractionResponse::UpdateMessage(
-                    CreateInteractionResponseMessage::new().content(message).components(Vec::new()),
-                )).await,
-                Err(message) => ephemeral_component(ctx, interaction, message).await,
+                Ok(message) => interaction.edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new().content(message).components(Vec::new()),
+                ).await.map(|_| ()),
+                Err(message) => followup_component(ctx, interaction, message).await,
             }
         }
         _ => ephemeral_component(ctx, interaction, "Unknown pending-ban action.").await,
@@ -1795,6 +1831,16 @@ async fn handle_vrchat_user_multi(
     if ids.is_empty() {
         return ephemeral_modal(ctx, interaction, "No user ids found!").await;
     }
+    // Answered before the permission checks, which ask VRChat and can take
+    // longer than the three seconds Discord waits.
+    interaction
+        .create_response(
+            &ctx.http,
+            CreateInteractionResponse::Defer(
+                CreateInteractionResponseMessage::new().ephemeral(true),
+            ),
+        )
+        .await?;
     let context = match crate::commands::moderation_context_for_snowflake_with_override(
         ctx,
         &interaction.user.id.to_string(),
@@ -1806,17 +1852,16 @@ async fn handle_vrchat_user_multi(
     .await
     {
         Ok(context) => context,
-        Err(message) => return ephemeral_modal(ctx, interaction, message).await,
+        Err(message) => {
+            return interaction
+                .create_followup(
+                    &ctx.http,
+                    CreateInteractionResponseFollowup::new().content(message).ephemeral(true),
+                )
+                .await
+                .map(|_| ())
+        }
     };
-    interaction
-        .create_response(
-            &ctx.http,
-            CreateInteractionResponse::Defer(
-                CreateInteractionResponseMessage::new().ephemeral(true),
-            ),
-        )
-        .await?;
-
     let mut changed = 0usize;
     let mut skipped = 0usize;
     let mut failed = Vec::new();
@@ -1854,7 +1899,7 @@ async fn handle_vrchat_user_multi(
         .create_followup(
             &ctx.http,
             CreateInteractionResponseFollowup::new()
-                .content(message)
+                .content(crate::commands::clip(message))
                 .ephemeral(true),
         )
         .await
@@ -1928,6 +1973,14 @@ async fn handle_watched_notes_modal(
     // the server's DPerms rules. The modal is ephemeral to the authorized
     // slash-command caller, so adding a MANAGE_SERVER gate here prevents a
     // legitimately delegated `set-notes` command from ever completing.
+    let name = match parts.as_slice() {
+        ["watched-group-set-notes", ..] => crate::commands::watched_group::NAME,
+        ["watched-entity-set-notes", "user", _] => crate::commands::watched_user::NAME,
+        _ => crate::commands::watched_avatar::NAME,
+    };
+    if !crate::handler::may_run_slash(ctx, interaction.guild_id, interaction.member.as_ref(), name, "set-notes").await {
+        return ephemeral_modal(ctx, interaction, format!("You do not have permission to use `/{name} set-notes`.")).await;
+    }
     let notes = modal_text(interaction, "notes");
     let updated = match parts.as_slice() {
         ["watched-group-set-notes", group_id] => {

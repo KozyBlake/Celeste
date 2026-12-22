@@ -72,6 +72,14 @@ winit = { version = "0.30", default-features = false, features = [
     "wayland-csd-adwaita",
     "wayland-dlopen",
 ] }
+# Desktop notifications. rfd already brings in this version for its file
+# picker, so it adds nothing to the build.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+# Alert sounds and rendered speech. `pulseaudio` is how it reaches the
+# device picked in the desktop's sound settings, on PipeWire too; without it
+# cpal opens the bare ALSA device, which those hold for themselves.
+rodio = { version = "0.23", default-features = false, features = ["playback", "wav"] }
+cpal = { version = "0.18", default-features = false, features = ["pulseaudio"] }
 
 [dev-dependencies]
 tempfile = "3"

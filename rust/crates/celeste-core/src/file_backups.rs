@@ -148,9 +148,126 @@ pub fn backups_newest_first(target: &Path) -> Vec<PathBuf> {
     backups
 }
 
+/// Reads `target` with `parse`, or `None` when there is no such file.
+///
+/// A file that is there but damaged is not the same as an empty one:
+/// starting blank would drop the settings in it, and the next save would
+/// then write that blank over them. The damaged file is kept under another
+/// name and the newest backup that still reads takes its place.
+pub fn read_or_recover<T>(target: &Path, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let read = |path: &Path| fs::read(path).map(|bytes| std::str::from_utf8(&bytes).ok().and_then(&parse));
+    let problem = match read(target) {
+        Ok(Some(value)) => return Some(value),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => format!("could not be read ({error})"),
+        Ok(None) => "is damaged".to_string(),
+    };
+    let mut aside = target.as_os_str().to_owned();
+    aside.push(chrono::Utc::now().format(".unreadable-%Y%m%dT%H%M%SZ").to_string());
+    match fs::rename(target, &aside) {
+        Ok(()) => tracing::error!("{} {problem}; kept as {}", target.display(), Path::new(&aside).display()),
+        Err(error) => tracing::error!("{} {problem}, and could not be set aside: {error}", target.display()),
+    }
+    recover(target, parse)
+}
+
+/// The newest backup of `target` that still reads, put back in its place.
+pub fn recover<T>(target: &Path, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let read = |path: &Path| fs::read(path).map(|bytes| std::str::from_utf8(&bytes).ok().and_then(&parse));
+    for backup in backups_newest_first(target) {
+        if let Ok(Some(value)) = read(&backup) {
+            tracing::warn!("Using the backup {} in place of {}", backup.display(), target.display());
+            if !target.exists() {
+                if let Err(error) = fs::copy(&backup, target) {
+                    tracing::warn!("Could not put the backup in place: {error}");
+                }
+            }
+            return Some(value);
+        }
+    }
+    tracing::error!("No usable backup of {}; starting without it", target.display());
+    None
+}
+
+/// Reads a JSON list, returning the entries it understands and, as they
+/// were written, the ones it doesn't.
+///
+/// One entry from a newer version, or edited by hand, must not cost the
+/// whole list. The caller writes the ones it can't use back out with the
+/// rest, so they aren't lost either.
+pub fn read_list<T: serde::de::DeserializeOwned>(target: &Path) -> (Vec<T>, Vec<serde_json::Value>) {
+    use serde_json::Value;
+    let entries: Vec<Value> = read_or_recover(target, |text| serde_json::from_str(text).ok()).unwrap_or_default();
+    let mut known = Vec::with_capacity(entries.len());
+    let mut unknown = Vec::new();
+    for entry in entries.into_iter().filter(|entry| !entry.is_null()) {
+        match T::deserialize(&entry) {
+            Ok(value) => known.push(value),
+            Err(error) => {
+                tracing::warn!("Leaving out an entry in {} that Celeste doesn't understand: {error}", target.display());
+                unknown.push(entry);
+            }
+        }
+    }
+    (known, unknown)
+}
+
+/// `known` as JSON, followed by the entries [`read_list`] couldn't use.
+pub fn list_json<T: serde::Serialize>(known: &[T], unknown: &[serde_json::Value]) -> serde_json::Result<String> {
+    let mut entries = known.iter().map(serde_json::to_value).collect::<Result<Vec<_>, _>>()?;
+    entries.extend_from_slice(unknown);
+    serde_json::to_string_pretty(&entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_entry_celeste_does_not_know_neither_empties_the_list_nor_gets_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("watched_groups.json");
+        fs::write(&target, r#"[{"id":"grp_a"},{"id":"grp_b","type":"FROM_THE_FUTURE"},null]"#).unwrap();
+        let groups = crate::watched_groups::WatchedGroups::open(dir.path(), "watched_groups.json");
+        assert_eq!(groups.get_all().len(), 1);
+        groups.add_watched_group(crate::watched_groups::WatchedGroup::new("grp_c"));
+        let saved = fs::read_to_string(&target).unwrap();
+        assert!(["grp_a", "FROM_THE_FUTURE", "grp_c"].iter().all(|text| saved.contains(text)), "{saved}");
+    }
+
+    #[test]
+    fn a_damaged_list_comes_back_from_its_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let staff = crate::staff_list::StaffList::open(dir.path(), "staff_list.json");
+        staff.add_id("usr_a");
+        // A backup is the version before a save, so the newest one here
+        // lacks only the last change.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        staff.add_id("usr_b");
+        fs::write(dir.path().join("staff_list.json"), "[\"usr_").unwrap();
+        let staff = crate::staff_list::StaffList::open(dir.path(), "staff_list.json");
+        assert!(staff.is_id("usr_a"));
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_and_replaced_by_the_newest_good_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("perms.json");
+        let number = |text: &str| text.parse::<i32>().ok();
+        assert_eq!(read_or_recover(&target, number), None);
+        assert!(!target.exists());
+
+        fs::create_dir(dir.path().join("backups")).unwrap();
+        for (stamp, text) in [("20260101-000000", "1"), ("20260102-000000", "2"), ("20260103-000000", "half")] {
+            fs::write(dir.path().join("backups").join(format!("perms.json.{stamp}.bak")), text).unwrap();
+        }
+        fs::write(&target, "{dama").unwrap();
+        assert_eq!(read_or_recover(&target, number), Some(2));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "2");
+        let kept = fs::read_dir(dir.path()).unwrap().flatten()
+            .find(|entry| entry.file_name().to_string_lossy().contains(".unreadable-")).unwrap();
+        assert_eq!(fs::read_to_string(kept.path()).unwrap(), "{dama");
+    }
 
     #[test]
     fn writes_and_reads_back_content() {

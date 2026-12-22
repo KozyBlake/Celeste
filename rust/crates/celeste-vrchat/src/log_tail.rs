@@ -147,7 +147,7 @@ fn dirs_home() -> PathBuf {
 fn find_in_steam_libraries(home: &Path, relative: &str) -> Option<PathBuf> {
     for root in detect_steam_library_roots(home) {
         let candidate = root.join(proton_prefix()).join(relative);
-        tracing::debug!("Looking for VRChat's logs in {}", candidate.display());
+        tracing::trace!("Looking for VRChat's logs in {}", candidate.display());
         if candidate.exists() {
             return Some(candidate);
         }
@@ -554,6 +554,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(1000);
 /// How long Java's tailer thread waits between "has a log file appeared
 /// yet?" checks before the first one exists (`MiscUtils.sleep(10_000L)`).
 const WAIT_FOR_LOG_INTERVAL: Duration = Duration::from_millis(10_000);
+/// How often to look again for a VRChat folder that isn't there.
+const WAIT_FOR_FOLDER_INTERVAL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
 /// Everything the tailer reports, ported from `ScarletVRChatLogs.Listener`.
 ///
@@ -640,14 +642,28 @@ pub fn spawn_tailer(handle: &tokio::runtime::Handle) -> mpsc::UnboundedReceiver<
 /// events, just without the one-line delay. Continuation lines match no
 /// branch in either implementation.
 pub async fn tail_forever(app_data_dir: PathBuf, sender: mpsc::UnboundedSender<TailerEvent>) {
+    let mut app_data_dir = app_data_dir;
     if !app_data_dir.is_dir() {
-        let _ = sender.send(TailerEvent::CatchUp { file: None });
+        if sender.send(TailerEvent::CatchUp { file: None }).is_err() {
+            return;
+        }
         tracing::warn!(
-            "The VRChat Client does not seem to be installed on this machine, disabling log tailer-parser! \
-             (looked in {})",
+            "VRChat's folder isn't there (looked in {}). Celeste keeps looking, in case VRChat has yet to be \
+             started here or its drive isn't connected",
             app_data_dir.display()
         );
-        return;
+        while !app_data_dir.is_dir() {
+            if sender.is_closed() {
+                return;
+            }
+            tokio::time::sleep(WAIT_FOR_FOLDER_INTERVAL).await;
+            if cfg!(target_os = "linux") {
+                if let Some(found) = find_in_steam_libraries(&dirs_home(), APP_DATA_DIR_RELATIVE) {
+                    app_data_dir = found;
+                }
+            }
+        }
+        tracing::info!("VRChat's folder has appeared at {}", app_data_dir.display());
     }
 
     let mut current_path = loop {
@@ -831,10 +847,20 @@ fn compact_preamble(events: Vec<LogEvent>) -> Vec<LogEvent> {
         .iter()
         .rposition(|event| matches!(&event.kind, LogEventKind::EnteringRoom { .. }))
         .unwrap_or(last_join);
-    let authenticated = events[..start]
-        .iter()
-        .rposition(|event| matches!(&event.kind, LogEventKind::UserAuthenticated { .. }))
-        .map(|index| events[index].clone());
+    // The latest sign-in, but not one written while in an instance: VRChat
+    // never does that, though a world's scripts can.
+    let mut authenticated = None;
+    let mut in_instance = false;
+    for event in &events[..start] {
+        match &event.kind {
+            LogEventKind::UserJoined { .. } => in_instance = true,
+            LogEventKind::UserLeft => in_instance = false,
+            LogEventKind::UserAuthenticated { .. } if !in_instance || authenticated.is_none() => {
+                authenticated = Some(event.clone());
+            }
+            _ => {}
+        }
+    }
     let mut compact = Vec::with_capacity(events.len() - start + usize::from(authenticated.is_some()));
     if let Some(event) = authenticated {
         compact.push(event);
@@ -1045,6 +1071,14 @@ mod tests {
                 user_id: "usr_current".into(),
             }),
         ]);
+
+        let faked = compact_preamble(vec![
+            event(0, LogEventKind::UserAuthenticated { display_name: "Owner".into(), user_id: "usr_owner".into() }),
+            event(1, LogEventKind::UserJoined { location: "wrld_old:1".into() }),
+            event(2, LogEventKind::UserAuthenticated { display_name: "Fake".into(), user_id: "usr_fake".into() }),
+            event(3, LogEventKind::UserJoined { location: "wrld_current:2".into() }),
+        ]);
+        assert!(matches!(&faked[0].kind, LogEventKind::UserAuthenticated { user_id, .. } if user_id == "usr_owner"));
 
         assert_eq!(compact.len(), 4);
         assert!(matches!(&compact[0].kind, LogEventKind::UserAuthenticated { .. }));
@@ -1375,22 +1409,36 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
     }
 
-    /// Java's tailer thread reports `catchUp(null)` and stops with the
-    /// "does not seem to be installed" warning when VRChat's app-data
-    /// directory doesn't exist at all. Consumers rely on that single
-    /// catch-up to stop waiting for an instance that will never open.
+    /// Java stops for good when VRChat's folder doesn't exist at startup.
+    /// Here the one catch-up is sent, so nothing waits on an instance that
+    /// isn't there, and the log is still picked up once the folder appears.
     #[tokio::test]
-    async fn no_vrchat_directory_reports_catch_up_then_stops() {
-        let missing = std::path::PathBuf::from("/definitely/not/a/vrchat/install");
+    async fn a_vrchat_folder_that_appears_later_is_picked_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("VRChat");
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = tokio::spawn(tail_forever(missing, tx));
-
-        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        let handle = tokio::spawn(tail_forever(folder.clone(), tx));
+        let limit = Duration::from_secs(10);
+        let event = tokio::time::timeout(limit, rx.recv()).await.unwrap().unwrap();
         assert_eq!(event, TailerEvent::CatchUp { file: None });
 
-        // The task returns rather than polling forever.
-        tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap();
-        assert!(rx.recv().await.is_none(), "tailer should have stopped, closing the channel");
+        let log = folder.join("output_log_2026-12-21_20-00-00.txt");
+        let hidden = dir.path().join("being-made");
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::write(hidden.join(log.file_name().unwrap()), "").unwrap();
+        std::fs::rename(&hidden, &folder).unwrap();
+        let event = tokio::time::timeout(limit, rx.recv()).await.unwrap().unwrap();
+        assert_eq!(event, TailerEvent::Init { file: log });
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_folder_ends_when_nobody_is_listening() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(tail_forever(PathBuf::from("/definitely/not/a/vrchat/install"), tx));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(10), handle).await.unwrap().unwrap();
     }
 
     /// A machine with VRChat installed but no log written yet: Java keeps

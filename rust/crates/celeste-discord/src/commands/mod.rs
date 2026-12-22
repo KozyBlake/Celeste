@@ -103,32 +103,16 @@ pub(crate) fn paginate_entries(
     pages
 }
 
-/// Acks the interaction immediately without a visible message yet ("Celeste
-/// is thinking..."), then lets the handler take as long as it needs (a
-/// VRChat API call, a paginated multi-message reply) without racing
-/// Discord's ~3 second ack window on the initial response. Every command
-/// that does any I/O calls this first, then reports its result with
-/// [`send_pages`]/[`reply_ephemeral`] (both post-defer followups, not a
-/// second initial response).
-pub(crate) async fn defer(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
-    command
-        .create_response(
-            &ctx.http,
-            CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new()),
-        )
-        .await
-}
-
-/// [`defer`], but private: the "thinking..." placeholder and every
-/// follow-up are visible only to whoever ran the command.
+/// Answers the interaction at once ("Celeste is thinking..."), so the
+/// handler can take as long as it needs without racing Discord's three
+/// seconds. Every command that does any I/O calls this first.
 ///
-/// Discord turns the first follow-up after a defer into an edit of the
-/// deferred response, which keeps the defer's visibility. A follow-up
-/// marked ephemeral after a *public* defer can therefore land in the
-/// channel for everyone. Commands whose output is sensitive -- a secret,
-/// or a moderation confirmation naming its target and reason -- must
-/// defer with this instead.
-pub(crate) async fn defer_private(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
+/// Always private. Discord turns the first follow-up after this into an
+/// edit of the "thinking" message, which keeps *that* message's visibility
+/// and ignores the follow-up's own, so a private reply after a public defer
+/// is shown to the whole channel. A result meant for the channel goes
+/// through [`publish`] first, and one that forgets to is merely private.
+pub(crate) async fn defer(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
     command
         .create_response(
             &ctx.http,
@@ -137,13 +121,22 @@ pub(crate) async fn defer_private(ctx: &Context, command: &CommandInteraction) -
         .await
 }
 
-/// Sends each already-[`paginate_on_lines`]-split page as its own
-/// follow-up message, in order. Must be called after [`defer`].
+/// Takes away the private "thinking" message, so the follow-ups after this
+/// are messages of their own that the whole channel sees.
+pub(crate) async fn publish(ctx: &Context, command: &CommandInteraction) {
+    if let Err(error) = command.delete_response(&ctx.http).await {
+        tracing::debug!(%error, "Could not clear the private placeholder; the result stays private");
+    }
+}
+
+/// Posts each already-[`paginate_on_lines`]-split page for the channel to
+/// see, in order. Must be called after [`defer`].
 pub(crate) async fn send_pages(
     ctx: &Context,
     command: &CommandInteraction,
     pages: Vec<String>,
 ) -> serenity::Result<()> {
+    publish(ctx, command).await;
     for page in pages {
         command
             .create_followup(
@@ -155,8 +148,7 @@ pub(crate) async fn send_pages(
     Ok(())
 }
 
-/// [`send_pages`] for a command that deferred with [`defer_private`]:
-/// every page, not only the first, is marked ephemeral.
+/// [`send_pages`], but only for whoever ran the command.
 pub(crate) async fn send_pages_private(
     ctx: &Context,
     command: &CommandInteraction,
@@ -173,8 +165,6 @@ pub(crate) async fn send_pages_private(
     Ok(())
 }
 
-/// A short, ephemeral (only-you-can-see-it) error/status reply. Must be
-/// called after [`defer`].
 /// The largest attachment Celeste will read for an import. Watched lists
 /// are a few megabytes at most; boosted servers allow attachments far
 /// bigger, and an import reads the whole file into memory.
@@ -192,20 +182,68 @@ pub(crate) fn import_too_big(attachment: &serenity::model::channel::Attachment) 
     })
 }
 
+/// A reply only whoever ran the command sees. Must be called after
+/// [`defer`]. Split over several messages when it is longer than Discord
+/// takes in one.
 pub(crate) async fn reply_ephemeral(
     ctx: &Context,
     command: &CommandInteraction,
     message: &str,
 ) -> serenity::Result<()> {
-    command
-        .create_followup(
-            &ctx.http,
-            CreateInteractionResponseFollowup::new()
-                .content(message)
-                .ephemeral(true),
-        )
-        .await
-        .map(|_| ())
+    send_pages_private(ctx, command, paginate_on_lines(message, MESSAGE_LIMIT)).await
+}
+
+/// The most characters Discord takes in one message.
+pub(crate) const MESSAGE_LIMIT: usize = 2000;
+
+/// `message`, shortened if Discord would refuse it for its length.
+pub(crate) fn clip(message: String) -> String {
+    if message.chars().count() <= MESSAGE_LIMIT {
+        return message;
+    }
+    message.chars().take(MESSAGE_LIMIT - 1).chain(['…']).collect()
+}
+
+/// Whether whoever ran `command` may give or take VRChat group roles: a
+/// Discord admin, the group's owner, or someone whose linked VRChat account
+/// can assign roles in the group. Being given the command isn't enough,
+/// since it would let them give themselves any role Celeste can.
+pub(crate) async fn may_assign_roles(
+    ctx: &Context,
+    command: &CommandInteraction,
+    context: &ModerationContext,
+) -> bool {
+    let Some(member) = command.member.as_deref() else { return false };
+    if crate::handler::member_is_owner_or_admin(ctx, command.guild_id, member).await {
+        return true;
+    }
+    let data = { ctx.data.read().await.get::<crate::data::CelesteDataKey>().cloned() };
+    let linked = data.and_then(|data| data.global_get_snowflake_id(&command.user.id.to_string()));
+    let Some(linked) = linked else { return false };
+    context.client.group_owner_id(&context.group_id).await.as_deref() == Some(linked.as_str())
+        || member_has_vrchat_permission(ctx, member, celeste_vrchat::client::PERMISSION_GROUP_ROLES_ASSIGN).await
+}
+
+pub(crate) const ROLE_CHANGE_DENIED: &str = "You need the VRChat group permission `group-roles-assign`, on the VRChat account linked to your Discord, to change someone's group roles.";
+
+/// Looks up a few names VRChat hasn't been asked for yet, in the
+/// background, so autocomplete can show them next time. One batch at a time
+/// and a small one: moderation shares the same request allowance.
+pub(crate) fn learn_names<F: std::future::Future<Output = ()> + Send + 'static>(
+    missing: Vec<String>,
+    look_up: impl Fn(String) -> F + Send + 'static,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LEARNING: AtomicBool = AtomicBool::new(false);
+    if missing.is_empty() || LEARNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async move {
+        for id in missing.into_iter().take(25) {
+            look_up(id).await;
+        }
+        LEARNING.store(false, Ordering::SeqCst);
+    });
 }
 
 /// Shared Java-style watched-entry removal picker. Discord permits five
@@ -508,6 +546,16 @@ pub async fn dispatch(ctx: &Context, command: &CommandInteraction) {
     };
     if let Err(err) = result {
         tracing::error!("Error handling command `{}`: {}", command.data.name, err);
+        // Otherwise it says "thinking" for a quarter of an hour. Does
+        // nothing when even the first answer failed.
+        let _ = command
+            .create_followup(
+                &ctx.http,
+                CreateInteractionResponseFollowup::new()
+                    .content("Something went wrong while answering. What you asked for may still have been done; Celeste's log has the details.")
+                    .ephemeral(true),
+            )
+            .await;
     }
 }
 
@@ -701,6 +749,14 @@ pub(crate) async fn group_moderation_context(
     .await
 }
 
+/// The refusal for a moderator whose Discord account isn't linked to a
+/// VRChat one.
+pub(crate) fn linked_account_required(snowflake: &str) -> String {
+    format!(
+        "You must have linked ids to perform this action.\n(Use `/staff-list add` `vrchat-user`:*<your VRChat user ID>* `discord-user`:<@{snowflake}> to accomplish this)"
+    )
+}
+
 /// Java spells the ban/unban denial out in full, naming the exact override
 /// command an admin would run. `action` is the verb phrase Java uses
 /// ("ban users", "unban users").
@@ -750,11 +806,7 @@ pub(crate) async fn moderation_context_for_snowflake_with_override(
     .ok_or_else(|| "Celeste data is not available.".to_string())?;
     let context = vrchat_context(ctx).await?;
 
-    let actor_vrc_id = celeste_data.global_get_snowflake_id(snowflake).ok_or_else(|| {
-        format!(
-            "You must have linked ids to perform this action.\n(Use `/staff-list add` `vrchat-user`:*<your VRChat user ID>* `discord-user`:<@{snowflake}> to accomplish this)"
-        )
-    })?;
+    let actor_vrc_id = celeste_data.global_get_snowflake_id(snowflake).ok_or_else(|| linked_account_required(snowflake))?;
 
     // Java's `VrchatGroups.checkMemberAndSelfPerms` lets the group's owner
     // through regardless of roles:
@@ -863,11 +915,21 @@ pub fn paginate_on_lines(input: &str, max_component_len: usize) -> Vec<String> {
             }
         }
     }
+    // Discord refuses an empty message.
+    parts.retain(|part| !part.is_empty());
     parts
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_replies_fit_what_discord_takes() {
+        assert_eq!(super::clip("short".into()), "short");
+        assert_eq!(super::clip("é".repeat(4000)).chars().count(), super::MESSAGE_LIMIT);
+        let pages = super::paginate_on_lines(&format!("a\n{}\nb", "\n".repeat(5000)), super::MESSAGE_LIMIT);
+        assert!(!pages.is_empty() && pages.iter().all(|page| !page.is_empty()));
+    }
+
     #[test]
     fn ban_denial_names_the_override_command_like_java() {
         let message = super::permission_denial(

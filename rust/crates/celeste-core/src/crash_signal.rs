@@ -105,6 +105,32 @@ pub fn install(log_file: &std::path::Path) -> bool {
 
 /// No-op off unix: Windows has no signal disposition to install into, and
 /// its fatal-error path is structured exceptions rather than signals.
+/// Whether this process was started with `SIGHUP` ignored, which is what
+/// `nohup` does so a program outlives its terminal.
+#[cfg(unix)]
+pub fn hangup_is_ignored() -> bool {
+    // SAFETY: with no new action given, sigaction only reports the current
+    // one into `current`.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// Ends the process at once, running nothing else: no exit handlers, which
+/// the graphics driver installs and which can hang or crash when the window
+/// is still drawing on another thread. Everything must be saved first.
+pub fn exit_at_once(code: i32) -> ! {
+    #[cfg(unix)]
+    // SAFETY: `_exit` takes no pointers and does not return.
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
+}
+
 #[cfg(not(unix))]
 pub fn install(_log_file: &std::path::Path) -> bool {
     false

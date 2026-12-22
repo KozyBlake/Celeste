@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serenity::model::id::{ChannelId, GuildId};
-use songbird::{Event, EventContext, EventHandler, TrackEvent};
 use tokio::io::AsyncWriteExt;
 
 #[derive(Clone)]
@@ -14,6 +13,10 @@ pub struct DiscordVoiceTts {
     /// the UI so "TTS isn't coming through on Discord" has an answer in the
     /// app rather than only in the log.
     status: Arc<std::sync::Mutex<TtsRouteStatus>>,
+    manager: Arc<songbird::Songbird>,
+    config: Arc<crate::data::DiscordConfigStore>,
+    settings: Arc<celeste_core::settings::Settings>,
+    runtime: tokio::runtime::Handle,
 }
 
 enum VoiceRequest {
@@ -25,15 +28,6 @@ enum VoiceRequest {
         bytes: &'static [u8],
         name: &'static str,
     },
-    /// Drop whatever is speaking in Discord voice and move to the next
-    /// queued clip.
-    ///
-    /// The desktop Skip button only ever killed the *local* audio player.
-    /// With `tts_use_default_audio_device` off, announcements are rendered
-    /// into Discord instead and nothing local is playing — so Skip killed
-    /// nothing, reported nothing, and the announcement carried on. That is
-    /// the reported "it doesn't skip, it just continues".
-    Skip,
 }
 
 #[derive(Default)]
@@ -74,22 +68,13 @@ impl DiscordVoiceTts {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<VoiceRequest>();
         let status = Arc::new(std::sync::Mutex::new(TtsRouteStatus::default()));
         let worker_status = status.clone();
+        let shared = (manager.clone(), config.clone(), settings.clone(), runtime.clone());
         runtime.spawn(async move {
             while let Some(request) = receiver.recv().await {
                 // Every one of these used to be a bare `continue`, so a
                 // missing voice channel looked exactly like a working
                 // config that simply never spoke. Say why, once per
                 // distinct reason, and remember it for the status bar.
-                // Skip needs the call, not the configured channel, and
-                // must not be dropped by the config checks below.
-                if matches!(request, VoiceRequest::Skip) {
-                    if let Some(guild_id) = crate::data::configured_guild_id(&settings, &config) {
-                        if let Some(call) = manager.get(GuildId::new(guild_id)) {
-                            let _ = call.lock().await.queue().skip();
-                        }
-                    }
-                    continue;
-                }
                 let guild_id = crate::data::configured_guild_id(&settings, &config);
                 let Some(guild_id) = guild_id else {
                     report(
@@ -111,7 +96,6 @@ impl DiscordVoiceTts {
                     continue;
                 };
                 let result = match request {
-                    VoiceRequest::Skip => unreachable!("handled above"),
                     VoiceRequest::Speak { text, voice } => {
                         synthesize_and_queue(manager.clone(), guild_id, channel_id, text, voice)
                             .await
@@ -129,7 +113,8 @@ impl DiscordVoiceTts {
                 }
             }
         });
-        Self { sender, status }
+        let (manager, config, settings, runtime) = shared;
+        Self { sender, status, manager, config, settings, runtime }
     }
 
     /// The reason the last announcement didn't reach Discord voice, if any.
@@ -152,8 +137,15 @@ impl DiscordVoiceTts {
 
     /// Stop the clip currently playing in Discord voice; the queue
     /// carries on with the next one.
+    ///
+    /// Not sent through the queue of announcements: it would wait there for
+    /// the very thing it is meant to get past.
     pub fn skip(&self) {
-        let _ = self.sender.send(VoiceRequest::Skip);
+        let Some(guild_id) = crate::data::configured_guild_id(&self.settings, &self.config) else { return };
+        let Some(call) = self.manager.get(GuildId::new(guild_id)) else { return };
+        self.runtime.spawn(async move {
+            let _ = call.lock().await.queue().skip();
+        });
     }
 
     /// Queue a bundled WAV before a spoken warning. The worker and
@@ -175,10 +167,12 @@ async fn queue_bundled_audio(
         bytes.starts_with(b"RIFF") && bytes.len() > 44,
         "bundled alert is not a valid WAV"
     );
-    let output = std::env::temp_dir().join(format!("celeste-{name}-{}.wav", uuid::Uuid::new_v4()));
-    tokio::fs::write(&output, bytes).await?;
-    queue_audio_file(manager, guild_id, channel_id, output).await
+    tracing::debug!(name, "Queueing a bundled alert for Discord");
+    queue_audio(manager, guild_id, channel_id, bytes.into()).await
 }
+
+/// How long a speech program may take over one announcement.
+const SYNTHESIS_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 async fn synthesize_and_queue(
     manager: Arc<songbird::Songbird>,
@@ -187,108 +181,35 @@ async fn synthesize_and_queue(
     text: String,
     voice: String,
 ) -> anyhow::Result<()> {
-    let output = std::env::temp_dir().join(format!("celeste-tts-{}.wav", uuid::Uuid::new_v4()));
-    if let Err(error) = synthesize_wav(&output, &text, &voice).await {
-        // A synthesizer that fails partway can still leave a file behind.
-        let _ = tokio::fs::remove_file(&output).await;
-        return Err(error);
-    }
+    let output = celeste_core::paths::sound_scratch_dir().join(format!("celeste-tts-{}.wav", uuid::Uuid::new_v4()));
+    // A speech program that hangs would silence every later announcement.
+    // Dropping the attempt also ends the program (`kill_on_drop`).
+    let synthesized = tokio::time::timeout(SYNTHESIS_LIMIT, synthesize_wav(&output, &text, &voice))
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the speech program took longer than {} seconds", SYNTHESIS_LIMIT.as_secs())));
+    // Speech programs only write files. It is played from memory, so the
+    // file goes at once, and also when the program failed partway.
+    let audio = tokio::fs::read(&output).await;
+    let _ = tokio::fs::remove_file(&output).await;
+    synthesized?;
     // A synthesizer that "succeeds" but writes nothing produces silence in
     // voice, which is indistinguishable from TTS being broken. Catch it
     // here where we can still say what happened.
-    match tokio::fs::metadata(&output).await {
-        Ok(meta) if meta.len() > 0 => {}
-        Ok(_) => {
-            let _ = tokio::fs::remove_file(&output).await;
-            anyhow::bail!("the speech synthesizer produced an empty audio file");
-        }
-        Err(error) => anyhow::bail!("the speech synthesizer wrote no audio file ({error})"),
-    }
-    queue_audio_file(manager, guild_id, channel_id, output).await
+    let audio = audio.map_err(|error| anyhow::anyhow!("the speech synthesizer wrote no audio file ({error})"))?;
+    anyhow::ensure!(!audio.is_empty(), "the speech synthesizer produced an empty audio file");
+    queue_audio(manager, guild_id, channel_id, audio.into()).await
 }
 
-async fn queue_audio_file(
+async fn queue_audio(
     manager: Arc<songbird::Songbird>,
     guild_id: u64,
     channel_id: u64,
-    output: PathBuf,
+    audio: songbird::input::Input,
 ) -> anyhow::Result<()> {
-    // Until the track owns it, the file is ours to clean up: a failed join
-    // (no permission to the channel, a Discord outage) used to leave one
-    // WAV behind per announcement.
-    let call = match manager
-        .join(GuildId::new(guild_id), ChannelId::new(channel_id))
-        .await
-    {
-        Ok(call) => call,
-        Err(error) => {
-            let _ = tokio::fs::remove_file(&output).await;
-            return Err(error.into());
-        }
-    };
-    let track = call
-        .lock()
-        .await
-        .enqueue_input(songbird::input::File::new(output.clone()).into())
-        .await;
-
-    // `File` is opened lazily by Songbird. Deleting it immediately after
-    // enqueueing recreates the exact race fixed in Java's TtsService: a
-    // queued track can reach the decoder after its WAV has disappeared.
-    // A fixed timeout is not safe either when several announcements are
-    // queued. Keep the file until Songbird says this particular track has
-    // ended (or failed), then remove it.
-    let cleanup = DeleteAudioFile::new(output);
-    if let Err(error) = track.add_event(Event::Track(TrackEvent::End), cleanup.clone()) {
-        // The track has already ended or was dropped, so no hook will fire.
-        cleanup.remove().await;
-        return Err(error.into());
-    }
-    if let Err(error) = track.add_event(Event::Track(TrackEvent::Error), cleanup) {
-        // End cleanup is already installed, so an inability to add the
-        // extra error hook must not turn a successfully queued utterance
-        // into a reported playback failure.
-        tracing::debug!(%error, "Could not attach Discord TTS error cleanup hook");
-    }
+    let call = manager.join(GuildId::new(guild_id), ChannelId::new(channel_id)).await?;
+    call.lock().await.enqueue_input(audio).await;
     tracing::info!(guild_id, channel_id, "Queued Discord TTS audio");
     Ok(())
-}
-
-#[derive(Clone)]
-struct DeleteAudioFile {
-    path: Arc<PathBuf>,
-    removed: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl DeleteAudioFile {
-    fn new(path: PathBuf) -> Self {
-        Self {
-            path: Arc::new(path),
-            removed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        }
-    }
-
-    async fn remove(&self) {
-        if !self.removed.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            if let Err(error) = tokio::fs::remove_file(self.path.as_ref()).await {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(
-                        %error,
-                        path = %self.path.display(),
-                        "Could not remove completed Discord TTS audio file"
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl EventHandler for DeleteAudioFile {
-    async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
-        self.remove().await;
-        None
-    }
 }
 
 async fn synthesize_wav(output: &Path, text: &str, voice: &str) -> anyhow::Result<()> {
@@ -298,6 +219,7 @@ async fn synthesize_wav(output: &Path, text: &str, voice: &str) -> anyhow::Resul
             anyhow::anyhow!("RHVoice voice selected, but RHVoice-test was not found on PATH")
         })?;
         let mut child = tokio::process::Command::new(executable)
+            .kill_on_drop(true)
             .arg("-p")
             .arg(&parsed_voice.voice)
             .arg("-o")
@@ -321,6 +243,7 @@ async fn synthesize_wav(output: &Path, text: &str, voice: &str) -> anyhow::Resul
         let input = output.with_extension("txt");
         tokio::fs::write(&input, text).await?;
         let result = tokio::process::Command::new(text2wave)
+            .kill_on_drop(true)
             .arg("-o")
             .arg(output)
             .arg("-eval")
@@ -339,6 +262,7 @@ async fn synthesize_wav(output: &Path, text: &str, voice: &str) -> anyhow::Resul
     // and writes nothing - the "wrote no audio file" error in the log.
     if let Some((program, args)) = celeste_core::tts_voices::render_command(voice, text, output) {
         let status = tokio::process::Command::new(&program)
+            .kill_on_drop(true)
             .args(&args)
             .status()
             .await?;
@@ -365,7 +289,7 @@ async fn synthesize_wav(output: &Path, text: &str, voice: &str) -> anyhow::Resul
                 )
             })?;
         let mut command = tokio::process::Command::new(executable);
-        command.arg("-w").arg(output);
+        command.kill_on_drop(true).arg("-w").arg(output);
         let name = celeste_core::tts_voices::VoiceId::parse(voice).voice;
         if !name.trim().is_empty() {
             command.arg("-v").arg(name.trim());
@@ -397,6 +321,7 @@ async fn synthesize_wav(output: &Path, text: &str, voice: &str) -> anyhow::Resul
         // failure on stderr, and a windowless GUI process has nowhere for
         // an inherited stderr to go, so the reason was being thrown away.
         let result = tokio::process::Command::new(executable)
+            .kill_on_drop(true)
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("CELESTE_TTS_WAV", output)
             .env("CELESTE_TTS_TEXT", text)
@@ -503,16 +428,33 @@ mod tests {
         let _ = tokio::fs::remove_file(path).await;
     }
 
+    /// Announcements and alerts are queued from memory. Songbird has to
+    /// recognise one without a file name to go by.
     #[tokio::test]
-    async fn completed_track_cleanup_removes_the_wave_once() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("queued.wav");
-        tokio::fs::write(&path, b"RIFF test data").await.unwrap();
-        let cleanup = DeleteAudioFile::new(path.clone());
+    async fn a_wave_in_memory_can_be_played() {
+        let mut wave = b"RIFF".to_vec();
+        let samples = [0u8; 960];
+        wave.extend((36 + samples.len() as u32).to_le_bytes());
+        wave.extend(b"WAVEfmt ");
+        wave.extend(16u32.to_le_bytes());
+        // PCM, one channel, 24 kHz, 16-bit.
+        for part in [1u16, 1] {
+            wave.extend(part.to_le_bytes());
+        }
+        wave.extend(24_000u32.to_le_bytes());
+        wave.extend(48_000u32.to_le_bytes());
+        for part in [2u16, 16] {
+            wave.extend(part.to_le_bytes());
+        }
+        wave.extend(b"data");
+        wave.extend((samples.len() as u32).to_le_bytes());
+        wave.extend(samples);
 
-        cleanup.clone().remove().await;
-        cleanup.remove().await;
-
-        assert!(!path.exists());
+        let input: songbird::input::Input = wave.into();
+        let ready = input
+            .make_playable_async(songbird::input::codecs::get_codec_registry(), songbird::input::codecs::get_probe())
+            .await
+            .unwrap();
+        assert!(ready.is_playable());
     }
 }

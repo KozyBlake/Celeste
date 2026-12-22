@@ -125,11 +125,10 @@ pub struct DiscordConfigStore {
 impl DiscordConfigStore {
     pub fn open(data_dir: &Path) -> Self {
         let file = data_dir.join("discord_bot.json");
-        let value = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|contents| serde_json::from_str::<serde_json::Value>(&contents).ok())
-            .and_then(|value| value.as_object().cloned())
-            .unwrap_or_default();
+        let value = celeste_core::file_backups::read_or_recover(&file, |text| {
+            serde_json::from_str::<serde_json::Value>(text).ok()?.as_object().cloned()
+        })
+        .unwrap_or_default();
         Self {
             file,
             value: Mutex::new(value),

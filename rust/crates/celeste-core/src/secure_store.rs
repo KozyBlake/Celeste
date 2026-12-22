@@ -70,6 +70,9 @@ const IV_LENGTH: usize = 12;
 const IDENTITY_SALT: &str = "/net/sybyline/scarlet";
 const FALLBACK_PREFIX: &str = "plain:";
 const STORE_FILENAME: &str = "secure-prefs.json";
+/// A second copy of the store, always written with it. It never lags
+/// behind, so a login removed from one is gone from both.
+const STORE_COPY_FILENAME: &str = "secure-prefs.copy.json";
 
 fn b64_encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -134,6 +137,8 @@ pub struct EncryptedPrefs {
     /// store on disk was never opened, holds nothing here, and is never
     /// written: saving anything would replace the real one.
     locked: Option<String>,
+    /// What the user should be told about a store found damaged on opening.
+    damage_notice: Option<String>,
 }
 
 impl EncryptedPrefs {
@@ -146,7 +151,29 @@ impl EncryptedPrefs {
         // Files written by earlier versions were readable by every account
         // on the machine; close them up before anything else happens.
         restrict_to_owner(&store_path(data_dir));
-        let mut store = load_store(data_dir);
+        restrict_to_owner(&copy_path(data_dir));
+        let (mut store, damage_notice) = match load_store(&store_path(data_dir)) {
+            Loaded::Store(store) => {
+                // A folder from before the copy existed, or one whose last
+                // save was cut short between the two.
+                if !matches!(load_store(&copy_path(data_dir)), Loaded::Store(copy) if copy == store) {
+                    save_file(&copy_path(data_dir), &store);
+                }
+                (store, None)
+            }
+            Loaded::Missing => (HashMap::new(), None),
+            Loaded::Damaged(bytes) => recover_damaged(data_dir, &bytes),
+            // Not the same as empty: carrying on would save over logins
+            // that are most likely still fine.
+            Loaded::Unreadable(error) => {
+                let reason = format!(
+                    "Celeste could not read your saved logins in {}: {error}. Nothing has been changed.",
+                    store_path(data_dir).display()
+                );
+                tracing::error!("{reason}");
+                return Self::locked(data_dir, reason);
+            }
+        };
         let master_key = hash_key(&format!("local-password:{IDENTITY_SALT}"));
         let init_key = derive_key(global_password.as_bytes(), IDENTITY_SALT);
 
@@ -181,6 +208,7 @@ impl EncryptedPrefs {
             key_cache: Mutex::new(HashMap::new()),
             local_password,
             locked: None,
+            damage_notice,
         }
     }
 
@@ -193,12 +221,18 @@ impl EncryptedPrefs {
             key_cache: Mutex::new(HashMap::new()),
             local_password: Vec::new(),
             locked: Some(reason),
+            damage_notice: None,
         }
     }
 
     /// Why the store could not be unlocked, if it couldn't.
     pub fn locked_reason(&self) -> Option<&str> {
         self.locked.as_deref()
+    }
+
+    /// What to tell the user when the store was found damaged on opening.
+    pub fn damage_notice(&self) -> Option<&str> {
+        self.damage_notice.as_deref()
     }
 
     fn refuse_while_locked(&self) -> bool {
@@ -267,27 +301,77 @@ fn store_path(data_dir: &Path) -> PathBuf {
     data_dir.join(STORE_FILENAME)
 }
 
-fn load_store(data_dir: &Path) -> HashMap<String, String> {
-    let path = store_path(data_dir);
-    match std::fs::read_to_string(&path) {
-        Ok(contents) => serde_json::from_str(&contents).unwrap_or_default(),
-        Err(_) => HashMap::new(),
+fn copy_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(STORE_COPY_FILENAME)
+}
+
+enum Loaded {
+    Store(HashMap<String, String>),
+    Missing,
+    /// Read, but not a store: cut short, emptied or scrambled.
+    Damaged(Vec<u8>),
+    /// There, but the system would not give it up.
+    Unreadable(std::io::Error),
+}
+
+fn load_store(path: &Path) -> Loaded {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(store) => Loaded::Store(store),
+            Err(_) => Loaded::Damaged(bytes),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Loaded::Missing,
+        Err(error) => Loaded::Unreadable(error),
     }
 }
 
-fn save_store(data_dir: &Path, store: &HashMap<String, String>) {
-    let _ = std::fs::create_dir_all(data_dir);
-    let path = store_path(data_dir);
-    match serde_json::to_string_pretty(store) {
-        Ok(json) => {
-            // Backup-before-overwrite + atomic rename, same crash-safety
-            // shape as FileBackups::writer for Celeste's other JSON files.
-            let tmp = path.with_extension("json.tmp");
-            if write_private(&tmp, json.as_bytes()).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+/// Keeps the damaged store under another name and carries on from the
+/// copy, or from nothing when that is no good either.
+fn recover_damaged(data_dir: &Path, bytes: &[u8]) -> (HashMap<String, String>, Option<String>) {
+    let aside = data_dir.join(format!("secure-prefs.unreadable-{}.json", timestamp()));
+    let kept = match write_private(&aside, bytes) {
+        Ok(()) => format!("The damaged file was kept as {}.", aside.display()),
+        Err(error) => format!("The damaged file could not be kept ({error})."),
+    };
+    let (store, notice) = match load_store(&copy_path(data_dir)) {
+        Loaded::Store(store) => {
+            save_file(&store_path(data_dir), &store);
+            (store, format!("The file holding your saved logins was damaged, so Celeste restored them from its own copy. {kept}"))
         }
-        Err(err) => tracing::error!("secure store: failed to serialize store: {}", err),
+        _ => (
+            HashMap::new(),
+            format!("The file holding your saved logins is damaged and there is no good copy, so you will need to enter your VRChat login and Discord token again. {kept}"),
+        ),
+    };
+    tracing::error!("{notice}");
+    (store, Some(notice))
+}
+
+fn save_store(data_dir: &Path, store: &HashMap<String, String>) {
+    save_file(&store_path(data_dir), store);
+    save_file(&copy_path(data_dir), store);
+}
+
+fn save_file(path: &Path, store: &HashMap<String, String>) {
+    // Written beside it and renamed into place, so a crash part-way leaves
+    // the previous file whole.
+    let save = || -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(store).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        let result = write_private(&tmp, json.as_bytes()).and_then(|()| std::fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    };
+    if let Err(error) = save() {
+        tracing::error!(
+            "Your saved logins could NOT be saved to {}: {error}. A login entered just now will be asked for again next time",
+            path.display()
+        );
     }
 }
 
@@ -469,6 +553,52 @@ mod tests {
         locked.remove("discord.token");
         assert_eq!(std::fs::read_to_string(store_path(dir.path())).unwrap(), before);
         assert_eq!(EncryptedPrefs::open(dir.path(), "the-right-key").get("discord.token").as_deref(), Some("super-secret-token"));
+    }
+
+    #[test]
+    fn a_damaged_store_is_restored_from_its_copy() {
+        for damage in ["", "{\"half", "null"] {
+            let dir = tempfile::tempdir().unwrap();
+            EncryptedPrefs::open(dir.path(), "pw").put("discord.token", Some("secret"));
+            std::fs::write(store_path(dir.path()), damage).unwrap();
+            let reopened = EncryptedPrefs::open(dir.path(), "pw");
+            assert_eq!(reopened.get("discord.token").as_deref(), Some("secret"), "{damage:?}");
+            assert!(reopened.damage_notice().unwrap().contains("restored"));
+            assert!(EncryptedPrefs::open(dir.path(), "pw").damage_notice().is_none(), "repaired for good");
+        }
+    }
+
+    #[test]
+    fn a_damaged_store_with_no_copy_is_kept_aside_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(store_path(dir.path()), "not a store").unwrap();
+        let prefs = EncryptedPrefs::open(dir.path(), "pw");
+        assert!(prefs.damage_notice().unwrap().contains("enter your VRChat login"));
+        let kept = std::fs::read_dir(dir.path()).unwrap().flatten()
+            .find(|entry| entry.file_name().to_string_lossy().contains("unreadable")).unwrap();
+        assert_eq!(std::fs::read_to_string(kept.path()).unwrap(), "not a store");
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_is_locked_rather_than_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        // Reading a folder fails without being "not found".
+        std::fs::create_dir(store_path(dir.path())).unwrap();
+        let prefs = EncryptedPrefs::open(dir.path(), "pw");
+        assert!(prefs.locked_reason().is_some());
+        prefs.put("k", Some("v"));
+        assert!(store_path(dir.path()).is_dir());
+        assert!(!copy_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn a_removed_login_is_gone_from_the_copy_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = EncryptedPrefs::open(dir.path(), "pw");
+        prefs.put("k", Some("v"));
+        prefs.remove("k");
+        std::fs::write(store_path(dir.path()), "").unwrap();
+        assert_eq!(EncryptedPrefs::open(dir.path(), "pw").get("k"), None);
     }
 
     #[cfg(unix)]

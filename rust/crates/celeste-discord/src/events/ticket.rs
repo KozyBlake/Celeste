@@ -41,6 +41,14 @@ const CHANNEL_CREATE_DELAY: std::time::Duration = std::time::Duration::from_secs
 /// Port of `ticketToolAutoRespondedChannels`: channels already responded in,
 /// so neither trigger can double-post. Java holds this on the JDA client
 /// instance; this is the same per-process set.
+/// Whether a channel was made recently enough to be a ticket just opened.
+/// Discord ids carry their creation time, so this needs no lookup.
+fn channel_is_new(channel: ChannelId, now_unix: i64) -> bool {
+    // Serenity dates come from the `time` crate, chrono elsewhere in the
+    // workspace; compare as unix seconds rather than converting types.
+    now_unix - channel.created_at().unix_timestamp() <= MAX_CHANNEL_AGE.num_seconds()
+}
+
 fn responded_channels() -> &'static Mutex<HashSet<ChannelId>> {
     static RESPONDED: OnceLock<Mutex<HashSet<ChannelId>>> = OnceLock::new();
     RESPONDED.get_or_init(|| Mutex::new(HashSet::new()))
@@ -88,7 +96,7 @@ impl TicketConfig {
             .json("ticketToolChannelNameRegex")
             .and_then(|value| value.as_str().map(str::to_string))
             .filter(|raw| !raw.trim().is_empty())
-            .and_then(|raw| match regex::Regex::new(&raw) {
+            .and_then(|raw| match whole_name_pattern(&raw) {
                 Ok(pattern) => Some(pattern),
                 Err(err) => {
                     tracing::warn!("Ticket Tool channel-name regex is invalid, ignoring it: {err}");
@@ -118,16 +126,17 @@ impl TicketConfig {
         }
         let category_match = self.category_id.is_some() && channel.parent_id == self.category_id;
         let name_match =
-            self.channel_name_pattern.as_ref().is_some_and(|pattern| full_match(pattern, &channel.name));
+            self.channel_name_pattern.as_ref().is_some_and(|pattern| pattern.is_match(&channel.name));
         category_match || name_match
     }
 }
 
 /// Java's `Matcher.matches()` requires the *whole* string to match, while
 /// Rust's `is_match` is a search. Anchoring keeps a pattern like `ticket-.*`
-/// from also matching `old-ticket-99`.
-fn full_match(pattern: &regex::Regex, value: &str) -> bool {
-    pattern.find(value).is_some_and(|found| found.start() == 0 && found.end() == value.len())
+/// from also matching `old-ticket-99`, and has to be part of the pattern:
+/// with `ticket|ticket-\d+`, a search settles for the first half.
+fn whole_name_pattern(raw: &str) -> Result<regex::Regex, regex::Error> {
+    regex::Regex::new(&format!(r"\A(?:{raw})\z"))
 }
 
 /// Port of `handleChannelCreate`.
@@ -158,19 +167,21 @@ pub async fn on_message(ctx: &Context, message: &Message) {
     if message.author.id == ctx.cache.current_user().id {
         return;
     }
+    // This runs for every message in the server, and looking the channel up
+    // is a request to Discord. Everything that can be answered without one
+    // comes first, so an ordinary message costs nothing.
+    if !channel_is_new(message.channel_id, chrono::Utc::now().timestamp()) {
+        return;
+    }
     let Some(config) = TicketConfig::load(ctx).await else { return };
-    if config.guild_id != Some(guild_id) {
+    if !config.enabled || config.guild_id != Some(guild_id) {
+        return;
+    }
+    if responded_channels().lock().unwrap_or_else(|e| e.into_inner()).contains(&message.channel_id) {
         return;
     }
 
     let Some(channel) = guild_channel(ctx, message.channel_id).await else { return };
-    // Serenity dates come from the `time` crate, chrono elsewhere in the
-    // workspace; compare as unix seconds rather than converting types.
-    let created_unix = message.channel_id.created_at().unix_timestamp();
-    let age_seconds = chrono::Utc::now().timestamp() - created_unix;
-    if age_seconds > MAX_CHANNEL_AGE.num_seconds() {
-        return;
-    }
     if !config.is_candidate(&channel) {
         return;
     }
@@ -253,7 +264,15 @@ async fn send_auto_response(
     };
     let content = format!("<@{opener}>{notify}\n\n{}", config.message);
 
-    match channel.id.send_message(&ctx.http, CreateMessage::new().content(content)).await {
+    // The message can be set to twice what Discord takes at once.
+    let mut sent = Ok(());
+    for page in crate::commands::paginate_on_lines(&content, crate::commands::MESSAGE_LIMIT) {
+        sent = channel.id.send_message(&ctx.http, CreateMessage::new().content(page)).await.map(|_| ());
+        if sent.is_err() {
+            break;
+        }
+    }
+    match sent {
         Ok(_) => tracing::info!(
             "Ticket Tool auto-response sent in {} ({}) for opener {} via {}",
             channel.name,
@@ -326,11 +345,21 @@ mod tests {
 
     #[test]
     fn channel_name_matching_is_anchored_like_javas_matches() {
-        let pattern = regex::Regex::new("ticket-.*").unwrap();
-        assert!(full_match(&pattern, "ticket-0042"));
+        let pattern = whole_name_pattern("ticket-.*").unwrap();
+        assert!(pattern.is_match("ticket-0042"));
         // `Matcher.matches()` would reject this; a bare `is_match` would not.
-        assert!(!full_match(&pattern, "old-ticket-0042"));
-        assert!(!full_match(&pattern, "general"));
+        assert!(!pattern.is_match("old-ticket-0042"));
+        assert!(!pattern.is_match("general"));
+        assert!(whole_name_pattern(r"ticket|ticket-\d+").unwrap().is_match("ticket-12"));
+    }
+
+    #[test]
+    fn only_a_new_channel_is_worth_looking_up() {
+        let channel = ChannelId::new(1_310_000_000_000_000_000);
+        let created = channel.created_at().unix_timestamp();
+        assert!(channel_is_new(channel, created + 60));
+        assert!(channel_is_new(channel, created + 30 * 60));
+        assert!(!channel_is_new(channel, created + 30 * 60 + 1));
     }
 
     #[test]

@@ -187,7 +187,7 @@ async fn run_delete(
 
     let message = match tags.remove_tag(value) {
         TagRemoveResult::Empty => "Failed to delete moderation tag: there are no moderation tags".to_string(),
-        TagRemoveResult::NotFound => format!("Failed to add the tag: the tag `{value}` does not exist"),
+        TagRemoveResult::NotFound => format!("Failed to delete moderation tag: `{value}` does not exist"),
         TagRemoveResult::Removed => format!("Deleted moderation tag `{value}`"),
     };
 

@@ -15,7 +15,24 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-pub async fn download_public(mut url: reqwest::Url, limit: usize) -> Result<Vec<u8>, String> {
+/// How long one download may take in all, redirects included. Without it a
+/// server sending a byte at a time could hold a download open for good.
+const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub async fn download_public(url: reqwest::Url, limit: usize) -> Result<Vec<u8>, String> {
+    within(DOWNLOAD_TIMEOUT, download(url, limit)).await
+}
+
+async fn within<T>(
+    limit: std::time::Duration,
+    work: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(limit, work)
+        .await
+        .unwrap_or_else(|_| Err(format!("the server took longer than {} seconds", limit.as_secs())))
+}
+
+async fn download(mut url: reqwest::Url, limit: usize) -> Result<Vec<u8>, String> {
     for _ in 0..=5 {
         // The request goes to the address that was checked, never to a
         // second lookup of the name. Checking one lookup and connecting by
@@ -110,6 +127,7 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         || ip.is_unspecified()
         || ip.is_documentation()
         || octets[0] == 0
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
         || (octets[0] == 100 && (64..=127).contains(&octets[1]))
         || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
         || octets[0] >= 240)
@@ -120,11 +138,31 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         return is_public_v4(ip);
     }
     let segments = ip.segments();
+    let embedded = |high: u16, low: u16| {
+        Ipv4Addr::new((high >> 8) as u8, high as u8, (low >> 8) as u8, low as u8)
+    };
+    // Addresses that carry an IPv4 one, which is where the traffic ends up:
+    // NAT64 (how an IPv6-only network reaches ordinary sites, so it has to
+    // keep working for public ones) and 6to4.
+    if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return is_public_v4(embedded(segments[6], segments[7]));
+    }
+    if segments[0] == 0x2002 {
+        return is_public_v4(embedded(segments[1], segments[2]));
+    }
     !(ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
         || (segments[0] & 0xfe00) == 0xfc00
         || (segments[0] & 0xffc0) == 0xfe80
+        // The old site-local range.
+        || (segments[0] & 0xffc0) == 0xfec0
+        // `::a.b.c.d`, the old way to write an IPv4 address.
+        || segments[..6] == [0; 6]
+        // Locally used NAT64, Teredo, and the discard range.
+        || (segments[0] == 0x64 && segments[1] == 0xff9b && segments[2] == 1)
+        || (segments[0] == 0x2001 && segments[1] == 0)
+        || segments[..4] == [0x100, 0, 0, 0]
         || (segments[0] == 0x2001 && segments[1] == 0x0db8))
 }
 
@@ -157,10 +195,30 @@ mod tests {
             "::ffff:10.0.0.1",
             "fc00::1",
             "fe80::1",
+            "fec0::1",
+            "::127.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::192.168.0.1",
+            "64:ff9b:1::1",
+            "2002:7f00:1::",
+            "2002:c0a8:1::1",
+            "2001::1",
+            "192.0.0.1",
         ] {
             assert!(!is_public_ip(address.parse().unwrap()), "{address}");
         }
         assert!(is_public_ip("1.1.1.1".parse().unwrap()));
         assert!(is_public_ip("2606:4700:4700::1111".parse().unwrap()));
+        // An IPv6-only network reaching an ordinary site.
+        assert!(is_public_ip("64:ff9b::1.1.1.1".parse().unwrap()));
+        assert!(is_public_ip("2001:4860:4860::8888".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_download_that_never_finishes_is_given_up() {
+        let short = std::time::Duration::from_millis(20);
+        let stuck = within(short, std::future::pending::<Result<(), String>>()).await;
+        assert!(stuck.unwrap_err().contains("took longer"));
+        assert_eq!(within(DOWNLOAD_TIMEOUT, async { Ok(7) }).await, Ok(7));
     }
 }

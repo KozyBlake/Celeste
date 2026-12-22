@@ -180,7 +180,6 @@ pub struct ClientLogSession {
     pub user_id: String,
     pub display_name: String,
     pub location: Option<String>,
-    pub recently_active: bool,
     pub clean_quit: bool,
 }
 
@@ -200,66 +199,84 @@ pub fn discover_log_sessions(directory: &Path) -> Vec<ClientLogSession> {
         .collect::<Vec<_>>();
     files.sort();
     files.reverse();
+    // A running client writes to its log all the time, so one untouched for
+    // two minutes belongs to a client that is gone.
+    files.retain(|file| {
+        std::fs::metadata(file)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age <= std::time::Duration::from_secs(120)))
+    });
     files.truncate(64);
     files.into_iter().filter_map(|file| inspect_log(&file)).collect()
 }
 
 fn inspect_log(path: &Path) -> Option<ClientLogSession> {
     const HEAD_BYTES: u64 = 4 * 1024 * 1024;
-    const TAIL_BYTES: u64 = 8 * 1024 * 1024;
-    let metadata = std::fs::metadata(path).ok()?;
-    let recently_active = metadata.modified().ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age <= std::time::Duration::from_secs(120));
-    let mut user = None;
-    let mut location = None;
-    let mut clean_quit = false;
-
+    const WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_WINDOWS: usize = 16;
+    // Who signed in is near the start. Where they are now is wherever the
+    // last join or leave is, which verbose logging can push far back.
+    let mut signed_in = LogFacts::default();
     let file = std::fs::File::open(path).ok()?;
     for line in BufReader::new(file.take(HEAD_BYTES)).lines().map_while(Result::ok) {
-        inspect_line(&line, &mut user, &mut location, &mut clean_quit);
-        if user.is_some() && location.is_some() {
+        signed_in.read(&line);
+        if signed_in.user.is_some() {
             break;
         }
     }
-    let mut file = std::fs::File::open(path).ok()?;
-    let start = metadata.len().saturating_sub(TAIL_BYTES);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut lines = BufReader::new(file).lines();
-    if start > 0 {
-        let _ = lines.next(); // discard the partial first line
+    let mut end = std::fs::metadata(path).ok()?.len();
+    let mut facts = LogFacts::default();
+    for _ in 0..MAX_WINDOWS {
+        let start = end.saturating_sub(WINDOW_BYTES);
+        let mut file = std::fs::File::open(path).ok()?;
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut lines = BufReader::new(file.take(end - start)).lines();
+        if start > 0 {
+            let _ = lines.next(); // most likely part of a line
+        }
+        let mut window = LogFacts::default();
+        for line in lines.map_while(Result::ok) {
+            window.read(&line);
+        }
+        facts.clean_quit |= window.clean_quit;
+        facts.user = facts.user.or(window.user);
+        facts.location = window.location;
+        if facts.location.is_some() || start == 0 {
+            break;
+        }
+        // Overlapped, so the line split here is whole in the next window.
+        end = start + 64 * 1024;
     }
-    for line in lines.map_while(Result::ok) {
-        inspect_line(&line, &mut user, &mut location, &mut clean_quit);
-    }
-    let (display_name, user_id) = user?;
+    let (display_name, user_id) = facts.user.or(signed_in.user)?;
     Some(ClientLogSession {
         file: path.to_path_buf(),
         user_id,
         display_name,
-        location,
-        recently_active,
-        clean_quit,
+        // Not found within the limit means not known, never a guess.
+        location: facts.location.flatten(),
+        clean_quit: facts.clean_quit,
     })
 }
 
-fn inspect_line(
-    line: &str,
-    user: &mut Option<(String, String)>,
-    location: &mut Option<String>,
-    clean_quit: &mut bool,
-) {
-    let Some((_timestamp, _level, text)) = crate::log_tail::parse_log_line(line) else { return };
-    match crate::log_tail::parse_entry_text(text) {
-        Some(crate::log_tail::LogEventKind::UserAuthenticated { display_name, user_id }) => {
-            *user = Some((display_name, user_id));
+#[derive(Default)]
+struct LogFacts {
+    user: Option<(String, String)>,
+    /// The last join or leave seen: `Some(None)` is "left, not in one".
+    location: Option<Option<String>>,
+    clean_quit: bool,
+}
+
+impl LogFacts {
+    fn read(&mut self, line: &str) {
+        use crate::log_tail::LogEventKind;
+        let Some((_timestamp, _level, text)) = crate::log_tail::parse_log_line(line) else { return };
+        match crate::log_tail::parse_entry_text(text) {
+            Some(LogEventKind::UserAuthenticated { display_name, user_id }) => self.user = Some((display_name, user_id)),
+            Some(LogEventKind::UserJoined { location }) => self.location = Some(Some(location)),
+            Some(LogEventKind::UserLeft) => self.location = Some(None),
+            Some(LogEventKind::UserQuit { .. }) => self.clean_quit = true,
+            _ => {}
         }
-        Some(crate::log_tail::LogEventKind::UserJoined { location: joined }) => {
-            *location = Some(joined);
-        }
-        Some(crate::log_tail::LogEventKind::UserLeft) => *location = None,
-        Some(crate::log_tail::LogEventKind::UserQuit { .. }) => *clean_quit = true,
-        _ => {}
     }
 }
 
@@ -271,9 +288,7 @@ pub struct ManagedClientStore {
 impl ManagedClientStore {
     pub fn open(data_dir: &Path) -> Self {
         let path = data_dir.join(FILE_NAME);
-        let slots = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+        let slots = celeste_core::file_backups::read_or_recover(&path, |text| serde_json::from_str(text).ok())
             .unwrap_or_default();
         Self { path, slots: Mutex::new(slots) }
     }
@@ -295,13 +310,13 @@ impl ManagedClientStore {
         } else {
             slots.push(slot);
         }
-        save(&self.path, &slots)
+        save(&self.path, &slots, celeste_core::file_backups::DEFAULT_KEEP)
     }
 
     pub fn remove(&self, id: &str) -> Result<()> {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         slots.retain(|slot| slot.id != id);
-        save(&self.path, &slots)
+        save(&self.path, &slots, celeste_core::file_backups::DEFAULT_KEEP)
     }
 
     pub fn update_runtime(
@@ -333,19 +348,15 @@ impl ManagedClientStore {
         if !changed {
             return Ok(());
         }
-        save(&self.path, &slots)
+        save(&self.path, &slots, 0)
     }
 }
 
-fn save(path: &Path, slots: &[ManagedClientSlot]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, serde_json::to_vec_pretty(slots)?)?;
-    std::fs::rename(&temporary, path)
-        .with_context(|| format!("saving managed clients to {}", path.display()))?;
-    Ok(())
+/// `keep` is how many backups to hold; status updates keep none, or they
+/// would push out the backups of what the user actually set up.
+fn save(path: &Path, slots: &[ManagedClientSlot], keep: usize) -> Result<()> {
+    celeste_core::file_backups::write_keep(path, &serde_json::to_string_pretty(slots)?, keep)
+        .with_context(|| format!("saving managed clients to {}", path.display()))
 }
 
 #[cfg(test)]
@@ -420,6 +431,23 @@ mod tests {
             session.user_id == "usr_second"
                 && session.location.as_deref() == Some("wrld_two:2~group(grp_1)")
         }));
+    }
+
+    #[test]
+    fn a_long_quiet_stay_is_not_mistaken_for_the_first_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamp = "2026.12.21 20:00:00 Debug      -  ";
+        let mut log = format!(
+            "{stamp}User Authenticated: M (usr_m)\n{stamp}[Behaviour] Joining wrld_a:1\n{stamp}[Behaviour] OnLeftRoom\n{stamp}[Behaviour] Joining wrld_b:2\n"
+        );
+        while log.len() < 20 * 1024 * 1024 {
+            log.push_str(stamp);
+            log.push_str("[UdonBehaviour] something a world prints over and over again\n");
+        }
+        std::fs::write(dir.path().join("output_log_2026-12-21_20-00-00.txt"), log).unwrap();
+        let sessions = discover_log_sessions(dir.path());
+        assert_eq!(sessions[0].user_id, "usr_m");
+        assert_eq!(sessions[0].location.as_deref(), Some("wrld_b:2"));
     }
 
     /// Profile zero is contested ground: the legacy instance follow

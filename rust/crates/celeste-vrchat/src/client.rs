@@ -64,6 +64,7 @@ pub const GROUP_ID_KEY: &str = "vrchat_group_id";
 /// easy wrong guess).
 pub const PERMISSION_ALL: &str = "*";
 pub const PERMISSION_GROUP_BANS_MANAGE: &str = "group-bans-manage";
+pub const PERMISSION_GROUP_ROLES_ASSIGN: &str = "group-roles-assign";
 pub const PERMISSION_GROUP_AUDIT_VIEW: &str = "group-audit-view";
 pub const PERMISSION_GROUP_MEMBERS_VIEWALL: &str = "group-members-viewall";
 pub const PERMISSION_GROUP_INVITES_MANAGE: &str = "group-invites-manage";
@@ -653,23 +654,6 @@ impl VrChatClient {
         result
     }
 
-    /// Port of `getUserFresh(String userId)`: bypasses the cache read,
-    /// refreshes the entry and clears any stale 404.
-    pub async fn get_user_fresh(&self, user_id: &str) -> Result<crate::models::User, VrChatError> {
-        let cache = self.caches.as_ref().map(|caches| &caches.users);
-        let result = async {
-            let response = self
-                .http
-                .get(self.url(&format!("/users/{user_id}"))?)
-                .send_limited(&self.limiter)
-                .await?;
-            Self::parse_response(response).await
-        }
-        .await;
-        crate::entity_cache::record(cache, user_id, &result);
-        result
-    }
-
     /// The error a known-404 short-circuit produces. Java returns `null`
     /// here; the port's getters are `Result`, and every caller already
     /// treats an error as "no such entity", so this keeps the shape without
@@ -866,6 +850,37 @@ impl VrChatClient {
             .await
             .ok()
             .and_then(|group| group.owner_id)
+    }
+
+    /// The names of a user, a group and an avatar if already known, without
+    /// asking VRChat. For autocomplete, where Discord waits three seconds
+    /// and a long list can't be looked up in time. `Some(None)` is one VRChat
+    /// has already said doesn't exist.
+    pub fn known_user_name(&self, id: &str) -> Option<Option<String>> {
+        let cache = self.caches.as_ref().map(|caches| &caches.users);
+        match crate::entity_cache::decide(cache, id, crate::entity_cache::ALWAYS_PREFER_CACHED) {
+            crate::entity_cache::CacheDecision::Hit(user) => Some(user.display_name),
+            crate::entity_cache::CacheDecision::Known404 => Some(None),
+            crate::entity_cache::CacheDecision::Miss => None,
+        }
+    }
+
+    pub fn known_group_name(&self, id: &str) -> Option<Option<String>> {
+        let cache = self.caches.as_ref().map(|caches| &caches.groups);
+        match crate::entity_cache::decide(cache, id, crate::entity_cache::ALWAYS_PREFER_CACHED) {
+            crate::entity_cache::CacheDecision::Hit(group) => Some(Some(group.name)),
+            crate::entity_cache::CacheDecision::Known404 => Some(None),
+            crate::entity_cache::CacheDecision::Miss => None,
+        }
+    }
+
+    pub fn known_avatar_name(&self, id: &str) -> Option<Option<String>> {
+        let cache = self.caches.as_ref().map(|caches| &caches.avatars);
+        match crate::entity_cache::decide(cache, id, crate::entity_cache::ALWAYS_PREFER_CACHED) {
+            crate::entity_cache::CacheDecision::Hit(avatar) => Some(Some(avatar.name)),
+            crate::entity_cache::CacheDecision::Known404 => Some(None),
+            crate::entity_cache::CacheDecision::Miss => None,
+        }
     }
 
     /// Port of `getGroup(String groupId, Boolean includeRoles, long minEpoch)`.
@@ -1373,6 +1388,18 @@ impl VrChatClient {
 
     // ---- worlds / avatars / instances ----
 
+    /// Whether VRChat, asked about this one instance, says it is still
+    /// open. The list of a group's instances can come back short, so an
+    /// instance missing from it is asked about before being given up on. An
+    /// answer that never came counts as open.
+    pub async fn instance_still_open(&self, location: &str) -> bool {
+        let Some((world_id, instance_id)) = crate::managed_clients::split_location(location) else { return false };
+        match self.get_instance(world_id, instance_id).await {
+            Ok(instance) => instance.closed_at.is_none(),
+            Err(error) => !crate::entity_cache::is_not_found(&error),
+        }
+    }
+
     /// Java `GroupsApi.getGroupInstances`: `GET /groups/{groupId}/instances`.
     /// Kept as JSON because the lifecycle worker only needs the location,
     /// instance id, and nested world identity from VRChat's much larger
@@ -1768,6 +1795,21 @@ pub enum StoredLogin {
     /// No credentials stored, or VRChat rejected them (in which case they
     /// have been cleared).
     Unavailable,
+    /// VRChat could not be asked: no internet, VRChat down, or too many
+    /// requests. Everything saved was kept, and trying again may work.
+    TryLater,
+}
+
+/// Whether the user signed out, or reset the login, in this run. The
+/// watchdog brings back a session that was lost, not one that was ended.
+static SIGNED_OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_signed_out(signed_out: bool) {
+    SIGNED_OUT.store(signed_out, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn signed_out() -> bool {
+    SIGNED_OUT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Unattended login that reports the two-factor case instead of swallowing
@@ -1844,8 +1886,9 @@ async fn verify_with_stored_totp(
 }
 
 /// Builds a client from the saved session, or `None` if nothing is saved.
-pub fn client_from_saved_session(
+fn client_from_saved_session(
     settings: &celeste_core::settings::Settings,
+    base_url: &str,
 ) -> Option<VrChatClient> {
     use celeste_core::settings::registry::registry_string_encrypted;
     let saved =
@@ -1853,7 +1896,7 @@ pub fn client_from_saved_session(
     if saved.trim().is_empty() {
         return None;
     }
-    match VrChatClient::with_cookies(Some(&saved)) {
+    match VrChatClient::with_base_url_and_cookies(base_url, Some(&saved)) {
         Ok(client) if client.has_session_cookie() => Some(client),
         Ok(_) => None,
         Err(err) => {
@@ -1886,6 +1929,43 @@ pub fn clear_session(settings: &celeste_core::settings::Settings) {
 pub async fn login_with_stored_credentials_detailed(
     settings: &celeste_core::settings::Settings,
 ) -> StoredLogin {
+    let base_url = celeste_core::identity::api_base(celeste_core::identity::API_HOST_2);
+    login_with_stored_credentials_at(settings, &base_url).await
+}
+
+/// How long to wait before each further try at signing in on startup; the
+/// last one repeats.
+const LOGIN_RETRY_SECONDS: [u64; 5] = [15, 30, 60, 120, 300];
+
+/// Signs in with what is saved, trying again for as long as VRChat can't be
+/// reached. A computer that starts Celeste before its network is up used
+/// to stay signed out until the next restart. Stops early, with
+/// [`StoredLogin::Unavailable`], once `slot` holds a session from elsewhere
+/// or the user signs out.
+pub async fn login_until_answered(
+    settings: &celeste_core::settings::Settings,
+    slot: &tokio::sync::RwLock<Option<Arc<VrChatClient>>>,
+) -> StoredLogin {
+    let mut attempt = 0;
+    loop {
+        match login_with_stored_credentials_detailed(settings).await {
+            StoredLogin::TryLater => {}
+            answered => return answered,
+        }
+        let seconds = LOGIN_RETRY_SECONDS[attempt.min(LOGIN_RETRY_SECONDS.len() - 1)];
+        attempt += 1;
+        tracing::warn!("Could not reach VRChat to sign in; trying again in {seconds} seconds");
+        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+        if signed_out() || slot.read().await.is_some() {
+            return StoredLogin::Unavailable;
+        }
+    }
+}
+
+async fn login_with_stored_credentials_at(
+    settings: &celeste_core::settings::Settings,
+    base_url: &str,
+) -> StoredLogin {
     use celeste_core::settings::registry::registry_string_encrypted;
 
     let username_reg = registry_string_encrypted(settings.encrypted.clone(), USERNAME_KEY);
@@ -1893,7 +1973,7 @@ pub async fn login_with_stored_credentials_detailed(
     // The saved cookie jar first: if the session is still good this needs
     // no credentials and no two-factor code at all, which is how Java
     // behaves and what makes a restart free.
-    if let Some(client) = client_from_saved_session(settings) {
+    if let Some(client) = client_from_saved_session(settings, base_url) {
         match client.get_current_user().await {
             Ok(user) => {
                 tracing::info!(
@@ -1904,9 +1984,16 @@ pub async fn login_with_stored_credentials_detailed(
                 save_session(settings, &client);
                 return StoredLogin::LoggedIn(client);
             }
-            Err(err) => {
+            Err(err) if err.is_unauthorized() => {
                 tracing::info!("Saved VRChat session is no longer valid ({err}); signing in again");
                 clear_session(settings);
+            }
+            // Only a 401 says the session is dead. Anything else says
+            // nothing about it, and dropping it would cost a two-factor
+            // code for having started Celeste while offline.
+            Err(err) => {
+                tracing::warn!("Could not check the saved VRChat session ({err}); keeping it");
+                return StoredLogin::TryLater;
             }
         }
     }
@@ -1916,7 +2003,7 @@ pub async fn login_with_stored_credentials_detailed(
         return StoredLogin::Unavailable;
     };
 
-    let client = match VrChatClient::with_cookies(None) {
+    let client = match VrChatClient::with_base_url_and_cookies(base_url, None) {
         Ok(client) => client,
         Err(err) => {
             tracing::error!(
@@ -1958,73 +2045,16 @@ pub async fn login_with_stored_credentials_detailed(
         }
         Err(err) => {
             tracing::error!("VRChat unattended login failed: {}", err);
-            // Port of `ScarletVRChat.login()`'s `catch (ApiException)`: only
-            // VRChat actually rejecting the credentials clears them, not a
-            // transient network error.
-            if matches!(err, VrChatError::Api { .. }) {
+            // Only VRChat saying the credentials are wrong clears them, so
+            // the setup wizard asks again. An outage or a rate limit is an
+            // answer too, but not about the password.
+            if err.is_unauthorized() {
                 username_reg.clear();
                 password_reg.clear();
+                StoredLogin::Unavailable
+            } else {
+                StoredLogin::TryLater
             }
-            StoredLogin::Unavailable
-        }
-    }
-}
-
-pub async fn login_with_stored_credentials(
-    settings: &celeste_core::settings::Settings,
-) -> Option<VrChatClient> {
-    match login_with_stored_credentials_detailed(settings).await {
-        StoredLogin::LoggedIn(client) => Some(client),
-        StoredLogin::RequiresTwoFactor { methods, .. } => {
-            tracing::warn!("VRChat unattended login requires two-factor ({:?}); run Celeste with its UI to log in", methods);
-            None
-        }
-        StoredLogin::Unavailable => None,
-    }
-}
-
-/// The actual login-then-clear-on-rejection logic, split out from
-/// [`login_with_stored_credentials`] so it can be exercised against a mock
-/// server in tests (the public function always builds a [`VrChatClient`]
-/// pointed at the real VRChat API, with no test seam of its own).
-#[cfg(test)]
-async fn attempt_login_clearing_stored_credentials_on_rejection(
-    client: VrChatClient,
-    username: &str,
-    password: &str,
-    username_reg: &celeste_core::settings::registry::RegistryStringValued<String>,
-    password_reg: &celeste_core::settings::registry::RegistryStringValued<String>,
-) -> Option<VrChatClient> {
-    match client.login_with_credentials(username, password).await {
-        Ok(LoginOutcome::LoggedIn(user)) => {
-            tracing::info!(
-                "VRChat unattended login succeeded as {}",
-                user.display_name.as_deref().unwrap_or(&user.id)
-            );
-            Some(client)
-        }
-        Ok(LoginOutcome::RequiresTwoFactor(methods)) => {
-            tracing::warn!(
-                "VRChat unattended login requires two-factor ({:?}); run the setup wizard interactively to log in",
-                methods
-            );
-            None
-        }
-        Err(err) => {
-            tracing::error!("VRChat unattended login failed: {}", err);
-            // Port of `ScarletVRChat.login()`'s `catch (ApiException) {
-            // this.username.set(null); this.password.set(null); ... }` --
-            // VRChat itself rejecting the stored credentials (not a
-            // transient network/parse error) must clear them, or every
-            // future launch keeps silently retrying the same bad
-            // credentials forever with no way for the setup wizard to
-            // notice and re-prompt (its own gate only checks "is something
-            // stored", not "does it actually work").
-            if matches!(err, VrChatError::Api { .. }) {
-                username_reg.clear();
-                password_reg.clear();
-            }
-            None
         }
     }
 }
@@ -2216,12 +2246,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Java's `cachedUsers.add404` / `is404`: a 404 is remembered and the
-    /// id is never re-fetched, even through the always-fetch getter. That
-    /// is what stops a watch list full of deleted users from generating
-    /// traffic forever.
+    /// Java's `cachedUsers.add404` / `is404`: a 404 is remembered, which is
+    /// what stops a watch list full of deleted users from generating
+    /// traffic forever. Only a caller asking for the current answer (see
+    /// `one_wrong_404_does_not_stick`) asks VRChat again.
     #[tokio::test]
-    async fn a_404_is_remembered_and_never_refetched() {
+    async fn a_404_is_remembered_by_lookups_that_accept_a_cached_answer() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/users/usr_gone"))
@@ -2235,7 +2265,7 @@ mod tests {
             .unwrap()
             .with_entity_caches(&root);
         for _ in 0..5 {
-            assert!(client.get_user("usr_gone").await.is_err());
+            assert!(client.get_user_cached("usr_gone", crate::entity_cache::within_1_day()).await.is_err());
         }
         drop(server);
         let _ = std::fs::remove_dir_all(&root);
@@ -2362,6 +2392,42 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_known_name_costs_no_request_and_a_missing_one_is_remembered() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/groups/grp_1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "grp_1", "name": "Mine"})))
+            .expect(1).mount(&server).await;
+        Mock::given(method("GET")).and(path("/groups/grp_gone"))
+            .respond_with(ResponseTemplate::new(404)).expect(1).mount(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = VrChatClient::with_base_url(&server.uri()).unwrap();
+        client.caches = Some(Arc::new(crate::entity_cache::EntityCaches::new(dir.path())));
+        assert_eq!(client.known_group_name("grp_1"), None);
+        for id in ["grp_1", "grp_gone"] {
+            let _ = client.get_group_cached(id, false, crate::entity_cache::ALWAYS_PREFER_CACHED).await;
+        }
+        assert_eq!(client.known_group_name("grp_1"), Some(Some("Mine".to_string())));
+        assert_eq!(client.known_group_name("grp_gone"), Some(None));
+    }
+
+    #[tokio::test]
+    async fn one_wrong_404_does_not_stick() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/groups/grp_1"))
+            .respond_with(ResponseTemplate::new(404)).up_to_n_times(1).mount(&server).await;
+        Mock::given(method("GET")).and(path("/groups/grp_1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "grp_1", "name": "Mine"})))
+            .mount(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = VrChatClient::with_base_url(&server.uri()).unwrap();
+        client.caches = Some(Arc::new(crate::entity_cache::EntityCaches::new(dir.path())));
+        assert!(client.get_group("grp_1", true).await.is_err());
+        assert_eq!(client.known_group_name("grp_1"), Some(None));
+        assert_eq!(client.get_group("grp_1", true).await.unwrap().name, "Mine");
+        assert_eq!(client.known_group_name("grp_1"), Some(Some("Mine".to_string())));
+    }
+
     #[test]
     fn production_client_uses_canonical_vrchat_api_host() {
         let client = VrChatClient::new().unwrap();
@@ -2369,100 +2435,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_with_stored_credentials_returns_none_when_nothing_is_stored() {
+    async fn nothing_stored_means_no_login_attempt() {
         let dir = tempfile::tempdir().unwrap();
         let settings = celeste_core::settings::Settings::open(dir.path());
         // No network call should happen at all -- if this test hangs or
         // times out, that's a regression (it means a real request is being
         // attempted against the credential-less path).
-        assert!(login_with_stored_credentials(&settings).await.is_none());
+        assert!(matches!(
+            login_with_stored_credentials_detailed(&settings).await,
+            StoredLogin::Unavailable
+        ));
+    }
+
+    /// What is left stored after an unattended login against `base_url`,
+    /// as (session, password), and how it ended.
+    async fn stored_after_login(base_url: &str, with_session: bool) -> (bool, bool, StoredLogin) {
+        use celeste_core::settings::registry::registry_string_encrypted;
+        let dir = tempfile::tempdir().unwrap();
+        let settings = celeste_core::settings::Settings::open(dir.path());
+        let stored = |key: &str| registry_string_encrypted(settings.encrypted.clone(), key);
+        stored(USERNAME_KEY).set(Some("someone".to_string()));
+        stored(PASSWORD_KEY).set(Some("password".to_string()));
+        if with_session {
+            stored(COOKIE_STORE_KEY).set(Some("auth=authcookie_x; Path=/; Max-Age=99999".to_string()));
+        }
+        let outcome = login_with_stored_credentials_at(&settings, base_url).await;
+        let left = |key: &str| stored(key).get_or_null().is_some();
+        assert_eq!(left(USERNAME_KEY), left(PASSWORD_KEY));
+        (left(COOKIE_STORE_KEY), left(PASSWORD_KEY), outcome)
     }
 
     #[tokio::test]
-    async fn a_rejected_unattended_login_clears_the_stored_credentials() {
-        use celeste_core::settings::registry::registry_string_encrypted;
+    async fn only_a_401_costs_the_saved_login() {
+        for status in [403, 429, 500, 503] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET")).and(path("/auth/user"))
+                .respond_with(ResponseTemplate::new(status)).mount(&server).await;
+            for with_session in [true, false] {
+                let (session, password, outcome) = stored_after_login(&server.uri(), with_session).await;
+                assert_eq!((session, password), (with_session, true), "HTTP {status}");
+                assert!(matches!(outcome, StoredLogin::TryLater), "HTTP {status}");
+            }
+        }
 
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/auth/user"))
-            .respond_with(
-                ResponseTemplate::new(401).set_body_json(
-                    serde_json::json!({"error": {"message": "Invalid credentials"}}),
-                ),
-            )
-            .mount(&server)
-            .await;
-
-        let dir = tempfile::tempdir().unwrap();
-        let settings = celeste_core::settings::Settings::open(dir.path());
-        let username_reg = registry_string_encrypted(settings.encrypted.clone(), USERNAME_KEY);
-        let password_reg = registry_string_encrypted(settings.encrypted.clone(), PASSWORD_KEY);
-        username_reg.set(Some("someone".to_string()));
-        password_reg.set(Some("wrong-password".to_string()));
-
-        let client = VrChatClient::with_base_url(&server.uri()).unwrap();
-        let result = attempt_login_clearing_stored_credentials_on_rejection(
-            client,
-            "someone",
-            "wrong-password",
-            &username_reg,
-            &password_reg,
-        )
-        .await;
-
-        assert!(result.is_none());
-        assert_eq!(
-            username_reg.get_or_null(),
-            None,
-            "a rejected login must not leave stale credentials stored"
-        );
-        assert_eq!(
-            password_reg.get_or_null(),
-            None,
-            "a rejected login must not leave stale credentials stored"
-        );
+        Mock::given(method("GET")).and(path("/auth/user"))
+            .respond_with(ResponseTemplate::new(401)).mount(&server).await;
+        let (session, password, outcome) = stored_after_login(&server.uri(), true).await;
+        assert_eq!((session, password), (false, false));
+        assert!(matches!(outcome, StoredLogin::Unavailable));
     }
 
     #[tokio::test]
-    async fn a_network_error_during_unattended_login_leaves_stored_credentials_alone() {
-        use celeste_core::settings::registry::registry_string_encrypted;
-
-        // Port 1 ("tcpmux") is essentially never open on a test/CI host, so
-        // this fails at the transport level (connection refused) -- a
-        // network hiccup, not VRChat actively rejecting the credentials.
-        // (A `MockServer` that's `drop`ped but never mocked isn't a
-        // reliable stand-in: an in-flight request can still race the async
-        // shutdown and land on its default "no matching mock" response,
-        // which is itself a `VrChatError::Api`, not a transport error.)
-        let unreachable_url = "http://127.0.0.1:1".to_string();
-
-        let dir = tempfile::tempdir().unwrap();
-        let settings = celeste_core::settings::Settings::open(dir.path());
-        let username_reg = registry_string_encrypted(settings.encrypted.clone(), USERNAME_KEY);
-        let password_reg = registry_string_encrypted(settings.encrypted.clone(), PASSWORD_KEY);
-        username_reg.set(Some("someone".to_string()));
-        password_reg.set(Some("correct-password".to_string()));
-
-        let client = VrChatClient::with_base_url(&unreachable_url).unwrap();
-        let result = attempt_login_clearing_stored_credentials_on_rejection(
-            client,
-            "someone",
-            "correct-password",
-            &username_reg,
-            &password_reg,
-        )
-        .await;
-
-        assert!(result.is_none());
-        assert_eq!(
-            username_reg.get_or_null().as_deref(),
-            Some("someone"),
-            "a transient network error must not clear good credentials"
-        );
-        assert_eq!(
-            password_reg.get_or_null().as_deref(),
-            Some("correct-password")
-        );
+    async fn starting_offline_keeps_the_saved_login() {
+        // Port 1 is essentially never open, so this fails before any answer.
+        for with_session in [true, false] {
+            let (session, password, outcome) = stored_after_login("http://127.0.0.1:1", with_session).await;
+            assert_eq!((session, password), (with_session, true));
+            assert!(matches!(outcome, StoredLogin::TryLater));
+        }
     }
 
     #[tokio::test]
@@ -3004,6 +3035,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_instance_is_open_until_vrchat_says_otherwise() {
+        for (status, body, open) in [
+            (200, serde_json::json!({"closedAt": null}), true),
+            (200, serde_json::json!({"closedAt": "2026-12-22T02:50:44.461Z"}), false),
+            (404, serde_json::json!({"error": {"message": "not found", "status_code": 404}}), false),
+            (500, serde_json::json!({}), true),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .mount(&server)
+                .await;
+            let client = VrChatClient::with_base_url(&server.uri()).unwrap();
+            assert_eq!(client.instance_still_open("wrld_1:12345").await, open, "{status}");
+        }
+    }
+
+    #[tokio::test]
     async fn get_and_close_instance_hit_the_colon_delimited_path() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -3016,7 +3065,7 @@ mod tests {
         Mock::given(method("DELETE"))
             .and(path("/instances/wrld_1:12345"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "worldId": "wrld_1", "instanceId": "12345", "closed": true
+                "worldId": "wrld_1", "instanceId": "12345", "closedAt": "2026-12-22T02:50:44.461Z"
             })))
             .mount(&server)
             .await;
@@ -3060,7 +3109,7 @@ mod tests {
             .and(path("/instances/wrld_1:12345"))
             .and(query_param("hardClose", "true"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "worldId": "wrld_1", "instanceId": "12345", "closed": true
+                "worldId": "wrld_1", "instanceId": "12345", "closedAt": "2026-12-22T02:50:44.461Z"
             })))
             .mount(&server)
             .await;

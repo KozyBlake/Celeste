@@ -15,11 +15,27 @@ const ACTION_COOLDOWN: Duration = Duration::from_secs(90);
 const CREATE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const RESTART_WINDOW: Duration = Duration::from_secs(15 * 60);
 const MAX_RESTARTS: usize = 3;
+/// How many checks in a row must miss an instance before it is replaced.
+const MISSING_CHECKS: u32 = 3;
+const CREATE_WINDOW: Duration = Duration::from_secs(60 * 60);
+const MAX_CREATIONS: usize = 3;
 
 #[derive(Default)]
 struct SlotRuntime {
     next_action: Option<Instant>,
     launches: VecDeque<Instant>,
+    creations: VecDeque<Instant>,
+    /// Checks in a row that found the assigned instance gone.
+    missing: u32,
+}
+
+/// Forgets what happened longer than `window` ago, and says whether there
+/// have been fewer than `limit` since.
+fn under_limit(times: &mut VecDeque<Instant>, now: Instant, window: Duration, limit: usize) -> bool {
+    while times.front().is_some_and(|time| now.duration_since(*time) > window) {
+        times.pop_front();
+    }
+    times.len() < limit
 }
 
 pub fn spawn(
@@ -80,9 +96,11 @@ async fn run(
             .iter()
             .filter_map(|instance| instance.get("location").and_then(|value| value.as_str()))
             .collect::<HashSet<_>>();
-        let log_sessions = discover_log_sessions(
-            &celeste_vrchat::log_tail::resolve_vrc_app_data_dir(),
-        );
+        let log_sessions = tokio::task::spawn_blocking(|| {
+            discover_log_sessions(&celeste_vrchat::log_tail::resolve_vrc_app_data_dir())
+        })
+        .await
+        .unwrap_or_default();
 
         for slot in enabled {
             let state = runtime.entry(slot.id.clone()).or_default();
@@ -126,8 +144,23 @@ async fn reconcile_slot(
 ) -> anyhow::Result<()> {
     let location_active = !slot.desired_location.is_empty() && active.contains(slot.desired_location.as_str());
     let location = if location_active {
+        state.missing = 0;
         slot.desired_location.clone()
     } else if slot.auto_recreate_instance {
+        // The list VRChat gives can come back short, or empty. Replacing an
+        // instance people are in is worse than waiting to be sure.
+        if !slot.desired_location.is_empty() {
+            state.missing += 1;
+            if state.missing < MISSING_CHECKS || client.instance_still_open(&slot.desired_location).await {
+                update(store, &slot.id, None, "Checking whether the assigned instance has closed", "");
+                return Ok(());
+            }
+        }
+        let now = Instant::now();
+        anyhow::ensure!(
+            under_limit(&mut state.creations, now, CREATE_WINDOW, MAX_CREATIONS),
+            "created {MAX_CREATIONS} replacement instances within an hour, so no more for now"
+        );
         let current = client.get_current_user().await?;
         let permission = match slot.template.group_access_type.as_str() {
             "plus" => celeste_vrchat::client::PERMISSION_GROUP_INSTANCE_PLUS_CREATE,
@@ -151,7 +184,9 @@ async fn reconcile_slot(
             );
         }
         update(store, &slot.id, None, "Creating replacement instance", "");
+        state.creations.push_back(now);
         let instance = client.create_instance(&slot.creation_request(group_id)).await?;
+        state.missing = 0;
         let location = location_from_instance(&instance, &slot.template.world_id)
             .ok_or_else(|| anyhow::anyhow!("VRChat created an instance but returned no instance ID"))?;
         update(store, &slot.id, Some(location.clone()), "Replacement created", "");
@@ -183,7 +218,6 @@ async fn reconcile_slot(
         }
         let session = log_sessions.iter().find(|session| {
             session.user_id == slot.expected_user_id
-                && session.recently_active
                 && !session.clean_quit
         });
         match session.and_then(|session| session.location.as_deref()) {
@@ -244,11 +278,8 @@ async fn reconcile_slot(
     }
 
     let now = Instant::now();
-    while state.launches.front().is_some_and(|time| now.duration_since(*time) > RESTART_WINDOW) {
-        state.launches.pop_front();
-    }
     anyhow::ensure!(
-        state.launches.len() < MAX_RESTARTS,
+        under_limit(&mut state.launches, now, RESTART_WINDOW, MAX_RESTARTS),
         "restart protection stopped this slot after {MAX_RESTARTS} launches in 15 minutes"
     );
     let (world_id, instance_id) = split_location(&location)
@@ -266,6 +297,9 @@ async fn reconcile_slot(
             })
         }
     };
+    // Counted whether or not it works: a launch that keeps failing would
+    // otherwise be tried for ever, taking Steam to the front each time.
+    state.launches.push_back(now);
     let profile = slot.profile;
     let launch_location = location.clone();
     tokio::task::spawn_blocking(move || {
@@ -273,7 +307,6 @@ async fn reconcile_slot(
     })
     .await
     .map_err(|error| anyhow::anyhow!(error.to_string()))??;
-    state.launches.push_back(now);
     state.next_action = Some(now + ACTION_COOLDOWN);
     update(store, &slot.id, None, "Launch requested through Steam/EAC", "");
     Ok(())
@@ -331,12 +364,10 @@ mod tests {
     #[test]
     fn restart_window_keeps_only_recent_launches() {
         let now = Instant::now();
-        let mut state = SlotRuntime::default();
-        state.launches.push_back(now - RESTART_WINDOW - Duration::from_secs(1));
-        state.launches.push_back(now);
-        while state.launches.front().is_some_and(|time| now.duration_since(*time) > RESTART_WINDOW) {
-            state.launches.pop_front();
-        }
-        assert_eq!(state.launches.len(), 1);
+        let mut times = VecDeque::from([now - RESTART_WINDOW - Duration::from_secs(1), now, now]);
+        assert!(under_limit(&mut times, now, RESTART_WINDOW, MAX_RESTARTS));
+        assert_eq!(times.len(), 2);
+        times.push_back(now);
+        assert!(!under_limit(&mut times, now, RESTART_WINDOW, MAX_RESTARTS));
     }
 }

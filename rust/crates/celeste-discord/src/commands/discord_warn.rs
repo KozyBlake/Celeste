@@ -31,7 +31,7 @@ pub fn register() -> CreateCommand {
             CommandOptionType::String,
             "reason",
             "Reason shown to the member",
-        ))
+        ).max_length(1000))
 }
 
 pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {

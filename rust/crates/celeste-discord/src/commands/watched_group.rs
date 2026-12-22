@@ -31,9 +31,9 @@ use crate::data::WatchedGroupsKey;
 pub const NAME: &str = "watched-group";
 
 /// Java's watched-group completer only offers groups already on the watch
-/// list (plus an explicitly typed group id). Resolving labels uses
-/// `ALWAYS_PREFER_CACHED`, so autocomplete and remove-menu do not refetch
-/// every watched group on every interaction.
+/// list (plus an explicitly typed group id). Only names already known are
+/// shown: looking up a list of hundreds takes far longer than the three
+/// seconds Discord allows. Missing ones are looked up afterwards.
 pub async fn autocomplete(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
     let query = command
         .data
@@ -50,21 +50,14 @@ pub async fn autocomplete(ctx: &Context, command: &CommandInteraction) -> sereni
     };
     let mut response = CreateAutocompleteResponse::new();
     let mut choices = Vec::new();
+    let mut unnamed = Vec::new();
     if let Some(watched) = watched {
         for group in watched.get_all() {
-            let name = match &client {
-                Some(client) => client
-                    .get_group_cached(
-                        &group.id,
-                        false,
-                        celeste_vrchat::entity_cache::ALWAYS_PREFER_CACHED,
-                    )
-                    .await
-                    .ok()
-                    .map(|group| group.name),
-                None => None,
+            let known = client.as_ref().and_then(|client| client.known_group_name(&group.id));
+            if known.is_none() {
+                unnamed.push(group.id.clone());
             }
-            .unwrap_or_else(|| group.id.clone());
+            let name = known.flatten().unwrap_or_else(|| group.id.clone());
             if query.is_empty()
                 || group.id.to_lowercase().contains(&query)
                 || name.to_lowercase().contains(&query)
@@ -72,6 +65,14 @@ pub async fn autocomplete(ctx: &Context, command: &CommandInteraction) -> sereni
                 choices.push((group.id, name));
             }
         }
+    }
+    if let Some(client) = client.clone() {
+        super::learn_names(unnamed, move |id| {
+            let client = client.clone();
+            async move {
+                let _ = client.get_group_cached(&id, false, celeste_vrchat::entity_cache::ALWAYS_PREFER_CACHED).await;
+            }
+        });
     }
     // An id pasted for a not-yet-watched group is still useful to `add`.
     if query.starts_with("grp_") && !choices.iter().any(|(id, _)| id == &query) {
@@ -440,6 +441,7 @@ async fn run_export(
                     &ctx.http,
                     CreateInteractionResponseFollowup::new()
                         .content("Exported watched groups.")
+                        .ephemeral(true)
                         .add_file(CreateAttachment::bytes(json, "watched_groups.json")),
                 )
                 .await?;
@@ -490,14 +492,14 @@ pub(crate) fn import_attachment(
 ) -> String {
     let lower = filename.to_lowercase();
     let result = if lower.ends_with(".csv") {
-        watched.import_legacy_csv(bytes, true).map(|count| (count, "legacy CSV"))
+        watched.import_legacy_csv(bytes).map(|count| (count, "legacy CSV"))
     } else if lower.ends_with(".json") {
-        watched.import_json(bytes, true).map(|count| (count, "JSON"))
+        watched.import_json(bytes).map(|count| (count, "JSON"))
     } else {
         return format!("File `{filename}` is not importable; use `.json` or `.csv`.");
     };
     match result {
-        Ok((count, format)) => format!("Successfully imported watched groups {format} ({count} valid entries)."),
+        Ok((count, format)) => format!("Imported watched groups from {format}: {count}."),
         Err(error) => format!("Exception while importing `{filename}`: {error}"),
     }
 }
@@ -1097,7 +1099,7 @@ mod tests {
             "watched_groups.json",
         );
         let result = import_attachment(&watched, "groups.json", br#"[{"id":"grp_one"}]"#);
-        assert!(result.contains("Successfully imported watched groups JSON (1 valid entries)"));
+        assert!(result.contains("Imported watched groups from JSON: 1 added."));
         assert!(watched.get_watched_group("grp_one").is_some());
         assert!(import_attachment(&watched, "groups.txt", b"ignored").contains("not importable"));
     }

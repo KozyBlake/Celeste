@@ -33,9 +33,7 @@ pub struct RegistryStore {
 impl RegistryStore {
     pub fn open(data_dir: &Path) -> Self {
         let path = data_dir.join("registry.json");
-        let map = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+        let map = crate::file_backups::read_or_recover(&path, |text| serde_json::from_str(text).ok())
             .unwrap_or_default();
         RegistryStore { path, map: Mutex::new(map) }
     }

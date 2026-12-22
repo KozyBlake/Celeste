@@ -61,6 +61,9 @@ pub struct ResolvedDataDir {
     /// there is more than one rather than silently picking; the caller can
     /// surface these the same way.
     pub other_candidates: Vec<PathBuf>,
+    /// The folder Celeste was last told to use, when it isn't there: a drive
+    /// that isn't connected, say. `path` is then only the next best guess.
+    pub missing_remembered: Option<PathBuf>,
 }
 
 /// Port of `defaultDataDir`.
@@ -215,8 +218,68 @@ pub fn forget_data_dir() -> std::io::Result<()> {
 ///
 /// This is shared by first-run Scarlet migration and Settings' **Move data
 /// folder** action so both paths preserve exactly the same files.
+///
+/// `to` may be inside `from`; it is not copied into itself.
 pub fn copy_data_dir(from: &Path, to: &Path) -> std::io::Result<usize> {
-    const SKIP: [&str; 3] = ["logs", "caches", "backups"];
+    std::fs::create_dir_all(to)?;
+    let destination_root = std::fs::canonicalize(to)?;
+    copy_tree(from, to, &destination_root)
+}
+
+static QUEUED_MOVE: std::sync::Mutex<Option<(PathBuf, PathBuf)>> = std::sync::Mutex::new(None);
+
+/// Asks for the data in `from` to be moved to `to` once everything has been
+/// saved for the last time. Copying while Celeste runs leaves whatever is
+/// recorded afterwards behind in the old folder.
+pub fn queue_move(from: &Path, to: &Path) {
+    *QUEUED_MOVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((from.to_path_buf(), to.to_path_buf()));
+}
+
+/// Does the move asked for with [`queue_move`], if there is one. The next
+/// Celeste uses the new folder only if every file was copied.
+pub fn run_queued_move() -> Option<std::io::Result<usize>> {
+    let (from, to) = QUEUED_MOVE.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    Some(copy_data_dir(&from, &to).and_then(|copied| remember_data_dir(&to).map(|()| copied)))
+}
+
+/// Why `to` can't be the new home of the data in `from`, or `None` when it
+/// can. Moving copies files over whatever has the same name, so a folder
+/// that already holds Celeste data is refused rather than overwritten.
+pub fn move_target_problem(from: &Path, to: &Path) -> Option<String> {
+    const CELESTE_DATA: [&str; 9] = [
+        "settings.json",
+        "secure-prefs.json",
+        "global.json",
+        "registry.json",
+        "discord_bot.json",
+        "staff_list.json",
+        "usr",
+        "gaud",
+        "ex",
+    ];
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let (from, target) = (real(from), real(to));
+    if target == from {
+        return Some("That is already the data folder; nothing was moved.".to_string());
+    }
+    if target.starts_with(&from) {
+        return Some(format!(
+            "{} is inside the current data folder. Choose a folder outside it; nothing was moved.",
+            to.display()
+        ));
+    }
+    if CELESTE_DATA.iter().any(|name| target.join(name).exists()) {
+        return Some(format!(
+            "{} already has Celeste data in it, which moving would overwrite. Choose an empty folder; nothing was moved.",
+            to.display()
+        ));
+    }
+    None
+}
+
+fn copy_tree(from: &Path, to: &Path, destination_root: &Path) -> std::io::Result<usize> {
+    // The last two belong to the Celeste running now, not to the data.
+    const SKIP: [&str; 5] = ["logs", "caches", "backups", crate::run_lock::LOCK_FILE, "running-run.json"];
     std::fs::create_dir_all(to)?;
     let mut copied = 0usize;
     for entry in std::fs::read_dir(from)? {
@@ -228,7 +291,10 @@ pub fn copy_data_dir(from: &Path, to: &Path) -> std::io::Result<usize> {
         let source = entry.path();
         let destination = to.join(&name);
         if entry.file_type()?.is_dir() {
-            copied += copy_data_dir(&source, &destination)?;
+            if std::fs::canonicalize(&source).is_ok_and(|source| source == destination_root) {
+                continue;
+            }
+            copied += copy_tree(&source, &destination, destination_root)?;
         } else {
             std::fs::copy(&source, &destination)?;
             copied += 1;
@@ -240,6 +306,22 @@ pub fn copy_data_dir(from: &Path, to: &Path) -> std::io::Result<usize> {
 /// Resolves the data directory. Creates nothing — the caller decides
 /// whether to create it or to ask first (see [`DataDirSource::FirstRun`]).
 pub fn resolve_data_dir() -> ResolvedDataDir {
+    let mut resolved = resolve_present_data_dir();
+    if !matches!(resolved.source, DataDirSource::Explicit | DataDirSource::Remembered) {
+        resolved.missing_remembered = remembered_data_dir().filter(|dir| *dir != resolved.path);
+    }
+    resolved
+}
+
+/// Whether Celeste has used `dir` before, even if its settings are damaged
+/// or were never saved. An empty folder where a drive should be hasn't.
+fn has_been_used(dir: &Path) -> bool {
+    settings_file_usable(dir)
+        || dir.join(crate::run_lock::LOCK_FILE).is_file()
+        || !crate::file_backups::backups_newest_first(&dir.join("settings.json")).is_empty()
+}
+
+fn resolve_present_data_dir() -> ResolvedDataDir {
     // `CELESTE_HOME` is the current name; `SCARLET_HOME` keeps working, so
     // existing launch scripts and shortcuts don't break on the rename.
     if let Some(home) = non_empty_env("CELESTE_HOME").or_else(|| non_empty_env("SCARLET_HOME")) {
@@ -250,6 +332,7 @@ pub fn resolve_data_dir() -> ResolvedDataDir {
                     path: exe_dir,
                     source: DataDirSource::Explicit,
                     other_candidates: Vec::new(),
+                    missing_remembered: None,
                 };
             }
         } else {
@@ -259,20 +342,22 @@ pub fn resolve_data_dir() -> ResolvedDataDir {
                 path,
                 source: DataDirSource::Explicit,
                 other_candidates: Vec::new(),
+                missing_remembered: None,
             };
         }
     }
 
     if let Some(remembered) = remembered_data_dir() {
         // A moved/deleted drive must not strand Celeste in a new blank
-        // folder forever. Ignore stale pointers and continue through normal
-        // legacy discovery so the operator can choose again.
-        if settings_file_usable(&remembered) {
+        // folder forever. Carry on through normal discovery, and let
+        // `missing_remembered` tell the operator so they can choose.
+        if has_been_used(&remembered) {
             let others = find_all_usable_data_dirs(&remembered);
             return ResolvedDataDir {
                 path: remembered,
                 source: DataDirSource::Remembered,
                 other_candidates: others,
+                missing_remembered: None,
             };
         }
     }
@@ -284,6 +369,7 @@ pub fn resolve_data_dir() -> ResolvedDataDir {
             path: default,
             source: DataDirSource::PlatformDefault,
             other_candidates: others,
+            missing_remembered: None,
         };
     }
 
@@ -294,6 +380,7 @@ pub fn resolve_data_dir() -> ResolvedDataDir {
             path: chosen,
             source: DataDirSource::Discovered,
             other_candidates: discovered,
+            missing_remembered: None,
         };
     }
 
@@ -301,6 +388,7 @@ pub fn resolve_data_dir() -> ResolvedDataDir {
         path: default,
         source: DataDirSource::FirstRun,
         other_candidates: Vec::new(),
+        missing_remembered: None,
     }
 }
 
@@ -339,6 +427,20 @@ fn canonical_key(path: &Path) -> String {
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .to_string()
+}
+
+/// Where a sound is put for the moment between one program writing it and
+/// it being read. On Linux that is a folder kept in memory, and the user's
+/// own where there is one, so nothing is written to the disk.
+pub fn sound_scratch_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        let own = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        if let Some(folder) = own.into_iter().chain([PathBuf::from("/dev/shm")]).find(|folder| folder.is_dir()) {
+            return folder;
+        }
+    }
+    std::env::temp_dir()
 }
 
 #[cfg(test)]
@@ -508,6 +610,28 @@ mod tests {
     }
 
     #[test]
+    fn a_move_never_overwrites_another_setup_or_copies_into_itself() {
+        let root = tempfile::tempdir().unwrap();
+        let (mine, other, empty) = (root.path().join("mine"), root.path().join("other"), root.path().join("empty"));
+        for dir in [&mine, &other, &empty] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(mine.join("settings.json"), "{}").unwrap();
+        std::fs::write(mine.join(crate::run_lock::LOCK_FILE), "").unwrap();
+        std::fs::write(other.join("staff_list.json"), "[]").unwrap();
+
+        assert!(move_target_problem(&mine, &other).unwrap().contains("already has Celeste data"));
+        assert!(move_target_problem(&mine, &mine).unwrap().contains("already the data folder"));
+        assert!(move_target_problem(&mine, &mine.join("new")).unwrap().contains("inside the current"));
+        assert_eq!(move_target_problem(&mine, &empty), None);
+
+        let inside = mine.join("new");
+        assert_eq!(copy_data_dir(&mine, &inside).unwrap(), 1, "settings only, not the lock");
+        assert!(inside.join("settings.json").is_file());
+        assert!(!inside.join("new").exists());
+    }
+
+    #[test]
     fn migration_copy_keeps_durable_data_and_leaves_the_source_untouched() {
         let source = tempfile::tempdir().unwrap();
         let destination = tempfile::tempdir().unwrap();
@@ -544,6 +668,30 @@ mod tests {
         assert_eq!(resolved.path, fake_home.path().join(GROUP).join(NAME));
         assert_ne!(resolved.path, std::env::current_dir().unwrap());
 
+    }
+
+    #[test]
+    fn a_queued_move_takes_what_was_recorded_after_it_was_asked_for() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fake_home = tempfile::tempdir().unwrap();
+        let _environment = TestEnvironment::isolated(fake_home.path());
+        let (from, to) = (fake_home.path().join("old"), fake_home.path().join("new"));
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join("settings.json"), r#"{"a":1}"#).unwrap();
+
+        assert!(run_queued_move().is_none());
+        queue_move(&from, &to);
+        std::fs::write(from.join("late.json"), "1").unwrap();
+        assert_eq!(run_queued_move().unwrap().unwrap(), 2);
+        assert!(to.join("late.json").is_file());
+        let resolved = resolve_data_dir();
+        assert_eq!((resolved.path, resolved.missing_remembered), (to.clone(), None));
+
+        // Its drive isn't connected next time.
+        std::fs::rename(&to, fake_home.path().join("elsewhere")).unwrap();
+        assert_eq!(resolve_data_dir().missing_remembered, Some(to));
     }
 
     #[test]

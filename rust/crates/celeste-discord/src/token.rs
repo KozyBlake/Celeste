@@ -12,7 +12,9 @@ pub fn normalize_discord_bot_token(token: Option<&str>) -> Option<String> {
     let mut normalized =
         token.replace(['\u{FEFF}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\r', '\n'], "");
     normalized = normalized.trim().to_string();
-    if normalized.len() >= 4 && normalized[..4].eq_ignore_ascii_case("Bot ") {
+    // `get`, not a slice: pasted text can have a character straddling the
+    // fourth byte, and slicing there panics.
+    if normalized.get(..4).is_some_and(|start| start.eq_ignore_ascii_case("Bot ")) {
         normalized = normalized[4..].trim().to_string();
     }
     let is_quoted = (normalized.starts_with('"') && normalized.ends_with('"'))
@@ -43,6 +45,13 @@ pub fn fingerprint_discord_token(token: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_that_is_not_a_token_does_not_panic() {
+        for pasted in ["ab€cd", "日本語", "é", "\"", "Bot "] {
+            let _ = normalize_discord_bot_token(Some(pasted));
+        }
+    }
 
     #[test]
     fn strips_bot_prefix_and_quotes() {

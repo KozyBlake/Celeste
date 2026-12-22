@@ -93,6 +93,7 @@ pub async fn run_summary(ctx: &Context, command: &CommandInteraction) -> serenit
                 "Spanning <t:{}:f> through <t:{}:f>\nFailed to generate mod summary: could not query audit events",
                 start.timestamp(), end.timestamp()
             ));
+            super::publish(ctx, command).await;
             command
                 .create_followup(
                     &ctx.http,
@@ -217,6 +218,7 @@ pub async fn run_summary(ctx: &Context, command: &CommandInteraction) -> serenit
         totals[0], totals[1], totals[2], totals[3], totals[4]
     ));
 
+    super::publish(ctx, command).await;
     command
         .create_followup(
             &ctx.http,
@@ -260,13 +262,7 @@ pub async fn run_outstanding(ctx: &Context, command: &CommandInteraction) -> ser
 
     let watched = outstanding_types(&settings);
     if watched.is_empty() {
-        return command
-            .create_followup(
-                &ctx.http,
-                CreateInteractionResponseFollowup::new().content("No moderation events watched"),
-            )
-            .await
-            .map(|_| ());
+        return super::reply_ephemeral(ctx, command, "No moderation events watched").await;
     }
     let end = Utc::now();
     let start = end - Duration::hours(hours_back(command));
@@ -340,6 +336,7 @@ pub async fn run_outstanding(ctx: &Context, command: &CommandInteraction) -> ser
             .push((description, url));
     }
 
+    super::publish(ctx, command).await;
     let header = command
         .create_followup(
             &ctx.http,

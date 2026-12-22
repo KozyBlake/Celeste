@@ -58,9 +58,9 @@ pub async fn run(
         };
 
         if check_inactive {
-            reconcile_inactive(&instances, &data, &emitter).await;
+            reconcile_inactive(&instances, &client, &data, &emitter).await;
         }
-        enforce_instances(&instances, &client, &settings, &emitter).await;
+        enforce_instances(&instances, &client, &settings, &emitter, ui.as_ref()).await;
     }
 }
 
@@ -73,7 +73,8 @@ pub async fn run_fast_follow(
     ui: Arc<dyn CelesteUi>,
 ) {
     let mut known_locations = HashSet::new();
-    let mut baseline_seeded = false;
+    // Two answers make the baseline, in case the first one was short.
+    let mut baseline_answers = 0;
     loop {
         if !settings.vrchat_client_launch_on_instance_create.get() {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -109,13 +110,15 @@ pub async fn run_fast_follow(
             .filter_map(instance_location)
             .map(str::to_string)
             .collect();
-        if !baseline_seeded {
-            known_locations = current;
-            baseline_seeded = true;
+        if baseline_answers < 2 {
+            known_locations.extend(current);
+            baseline_answers += 1;
         } else {
             let bot_location = ui.current_instance().map(|instance| instance.location);
             let new_location = newly_opened_location(&current, &known_locations, bot_location.as_deref());
-            known_locations = current;
+            // Added to, never replaced: an instance missing from one answer
+            // must not look new in the next.
+            known_locations.extend(current);
             if let Some(location) = new_location {
                 tracing::info!(%location, "Fast instance detection found a new group instance; following");
                 launch_client_into_instance_if_enabled(&client, &settings, &location).await;
@@ -319,12 +322,18 @@ fn concrete_location_parts(location: &str) -> Option<(&str, &str)> {
 
 async fn reconcile_inactive(
     instances: &[Value],
+    client: &celeste_vrchat::client::VrChatClient,
     data: &celeste_core::data::CelesteData,
     emitter: &DiscordAuditEmitter,
 ) {
     let active: HashSet<&str> = instances.iter().filter_map(instance_location).collect();
     for location in data.live_instances_get_locations() {
         if active.contains(location.as_str()) {
+            continue;
+        }
+        // The list can come back short. Giving up an instance that is still
+        // open sends everything else about it to the wrong place.
+        if client.instance_still_open(&location).await {
             continue;
         }
         // Java removes both durable routing records before emitting the
@@ -341,13 +350,22 @@ async fn enforce_instances(
     client: &celeste_vrchat::client::VrChatClient,
     settings: &Settings,
     emitter: &DiscordAuditEmitter,
+    ui: &dyn CelesteUi,
 ) {
     let age_state = settings.enforce_instances_18_plus.get();
     let list_state = settings.enforce_instances_worlds.get();
     if age_state == EnforcementAgeState::Disabled && list_state == EnforcementListState::Disabled {
         return;
     }
-    let world_list = settings.enforce_instances_world_list.get();
+    let mut world_list = settings.enforce_instances_world_list.get();
+    world_list.retain(|world| !world.trim().is_empty());
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let empty = list_state == EnforcementListState::EnabledWhitelist && world_list.is_empty();
+    if empty != WARNED.swap(empty, std::sync::atomic::Ordering::Relaxed) && empty {
+        let message = "The world whitelist is on but has no worlds in it, which would close every group instance. Nothing is being closed for its world until you add one.";
+        tracing::warn!("{message}");
+        ui.append_cli_output(message);
+    }
     for instance in instances {
         let Some(location) = instance_location(instance) else { continue };
         let Some(world_id) = instance.pointer("/world/id").and_then(Value::as_str) else { continue };
@@ -383,7 +401,8 @@ fn enforcement_reason(
 ) -> Option<&'static str> {
     let listed = world_list.iter().any(|listed| listed == world_id);
     match list_state {
-        EnforcementListState::EnabledWhitelist if !listed => return Some("World not whitelisted"),
+        // An empty whitelist is one nobody has filled in yet.
+        EnforcementListState::EnabledWhitelist if !listed && !world_list.is_empty() => return Some("World not whitelisted"),
         EnforcementListState::EnabledBlacklist if listed => return Some("World blacklisted"),
         _ => {}
     }
@@ -420,6 +439,12 @@ mod tests {
             ),
             Some("World not whitelisted")
         );
+    }
+
+    #[test]
+    fn an_empty_whitelist_closes_nothing() {
+        let (age, list) = (EnforcementAgeState::Disabled, EnforcementListState::EnabledWhitelist);
+        assert_eq!(enforcement_reason("wrld_1:1", "wrld_1", age, list, &[]), None);
     }
 
     #[test]

@@ -80,10 +80,9 @@ pub struct PendingModeration {
 impl PendingModeration {
     pub fn open(data_dir: &Path) -> Self {
         let file = data_dir.join("pending_moderation_actions.json");
-        let value = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .filter(serde_json::Value::is_object)
+        let value = celeste_core::file_backups::read_or_recover(&file, |text| {
+            serde_json::from_str(text).ok().filter(serde_json::Value::is_object)
+        })
             .unwrap_or_else(|| serde_json::json!({}));
         Self { file, value: Mutex::new(value) }
     }

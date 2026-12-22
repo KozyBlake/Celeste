@@ -94,15 +94,20 @@ pub fn profile_pids_for(profiles: &[u32]) -> HashMap<u32, Vec<u32>> {
         }
     };
     system.refresh_processes(ProcessesToUpdate::All, true);
-    let mut all = Vec::new();
+    let mut all = 0usize;
+    let mut unnamed = Vec::new();
     for (pid, process) in system.processes() {
-        let name = process.name().to_string_lossy().to_ascii_lowercase();
-        if name != "vrchat.exe" && name != "vrchat" {
+        if !is_vrchat(process) {
             continue;
         }
         let pid = pid.as_u32();
-        all.push(pid);
         let args = process.cmd().iter().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>();
+        // One started by hand names no profile; a managed one always does,
+        // and must not be taken for it when it is the only one running.
+        if !args.iter().any(|arg| arg == "--profile" || arg.starts_with("--profile=")) {
+            unnamed.push(pid);
+        }
+        all += 1;
         for (profile, pids) in &mut matches {
             let inline = format!("--profile={profile}");
             let paired = args
@@ -114,14 +119,26 @@ pub fn profile_pids_for(profiles: &[u32]) -> HashMap<u32, Vec<u32>> {
         }
     }
 
-    if all.len() == 1 {
+    if all == 1 {
         if let Some(profile_zero) = matches.get_mut(&0) {
             if profile_zero.is_empty() {
-                *profile_zero = all;
+                *profile_zero = unnamed;
             }
         }
     }
     matches
+}
+
+/// Whether any VRChat client is running on this computer.
+pub fn any_client_running() -> bool {
+    let Ok(mut system) = System::new() else { return false };
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    system.processes().values().any(is_vrchat)
+}
+
+fn is_vrchat(process: &sysinfo::Process) -> bool {
+    let name = process.name().to_string_lossy();
+    name.eq_ignore_ascii_case("vrchat.exe") || name.eq_ignore_ascii_case("vrchat")
 }
 
 pub fn profile_is_running(profile: u32) -> bool {

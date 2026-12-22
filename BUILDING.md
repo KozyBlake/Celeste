@@ -7,11 +7,12 @@
 | Rust | 1.95 or newer, 2021 edition (install via [rustup](https://rustup.rs); `rustup update` if older) |
 | C toolchain | a working `cc` and `pkg-config` |
 | OpenSSL | development headers (`openssl` on Arch, `libssl-dev` on Debian/Ubuntu) |
+| ALSA (Linux) | development headers (`alsa-lib` on Arch, `libasound2-dev` on Debian/Ubuntu) |
 | Network | required — dependencies come from crates.io |
 
 The desktop UI loads its GL and X11/Wayland libraries at runtime rather than
 linking them, so the finished binary pulls in nothing beyond libc except
-`libssl` and `libcrypto`. Any normal desktop install already has what it needs
+`libssl`, `libcrypto` and, on Linux, `libasound`. Any normal desktop install already has what it needs
 to run it.
 
 ## Build
@@ -68,7 +69,7 @@ rust/
     celeste-discord/   bot, slash commands, components, voice/TTS
     celeste-ui/        egui desktop application
     celeste-events/    VRChat log tailer and event pipeline
-    celeste-gif/       GIF encode/decode for animated emoji
+    celeste-gif/       GIF to animated-emoji sprite sheet
     celeste/           the binary
 ```
 

@@ -138,7 +138,7 @@ fn redacted_webhook(url: &str) -> String {
 pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
     // Private throughout: `add` takes a webhook URL as input, and every
     // reply concerns the server's webhook configuration.
-    super::defer_private(ctx, command).await?;
+    super::defer(ctx, command).await?;
     let options = command.data.options();
     let Some(subcommand) = options.first() else {
         return super::reply_ephemeral(ctx, command, "A subcommand is required.").await;

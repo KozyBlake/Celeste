@@ -59,6 +59,9 @@ const DEFAULT_LOG_FILTER: &str = concat!(
     ",h2=warn",
     ",reqwest=warn",
     ",rustls=warn",
+    // Calls it an error each time Celeste hangs up after a clip. A real
+    // failure also reaches `celeste_ui::tts`, which reports it.
+    ",pulseaudio=off",
     // The graphics stack logs per *frame*, not per event, so it outweighs
     // everything else combined. `wgpu_core` reports each acquired and
     // released swapchain texture at debug and - the reason a global

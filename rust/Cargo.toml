@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.43.1"
+version = "0.43.2-prerelease"
 edition = "2021"
 # eframe/egui 0.38 need it; an older toolchain gets this message instead of
 # a wall of compile errors from inside egui.
@@ -55,7 +55,7 @@ rand = "0.8"
 base64 = "0.22"
 regex = "1"
 csv = "1"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "gif"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2", "bzip2", "lzma", "xz", "zstd"] }
 sevenz-rust = { version = "0.6.1", default-features = false, features = ["bzip2", "zstd"] }

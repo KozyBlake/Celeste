@@ -89,9 +89,7 @@ pub enum PermissionTarget {
 impl DiscordPermissions {
     pub fn open(data_dir: &Path) -> Self {
         let file = data_dir.join("discord_perms.json");
-        let sets = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|contents| serde_json::from_str(&contents).ok())
+        let sets = celeste_core::file_backups::read_or_recover(&file, |text| serde_json::from_str(text).ok())
             .unwrap_or_default();
         Self {
             file,

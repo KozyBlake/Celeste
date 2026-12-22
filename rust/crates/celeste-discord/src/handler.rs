@@ -226,6 +226,24 @@ async fn command_permitted(ctx: &Context, command: &CommandInteraction) -> bool 
     permissions.check_slash(member, &command.data.name, group, subcommand)
 }
 
+/// Whether `member` may run `/name subcommand`. For what a command puts on
+/// screen and someone uses later: having it in front of them doesn't mean
+/// they were allowed to run the command that made it.
+pub(crate) async fn may_run_slash(
+    ctx: &Context,
+    guild_id: Option<GuildId>,
+    member: Option<&serenity::model::guild::Member>,
+    name: &str,
+    subcommand: &str,
+) -> bool {
+    let Some(member) = member else { return false };
+    if member_is_owner_or_admin(ctx, guild_id, member).await {
+        return true;
+    }
+    let permissions = { ctx.data.read().await.get::<crate::data::DiscordPermissionsKey>().cloned() };
+    permissions.is_some_and(|permissions| permissions.check_slash(member, name, None, Some(subcommand)))
+}
+
 pub(crate) async fn member_is_owner_or_admin(
     ctx: &Context,
     guild_id: Option<GuildId>,

@@ -36,33 +36,23 @@ impl AutoBanGroup {
 pub struct AutoBanGroups {
     file: PathBuf,
     groups: Mutex<HashMap<String, AutoBanGroup>>,
+    /// Entries this version can't read, written back with the rest.
+    unknown: Vec<serde_json::Value>,
 }
 
 impl AutoBanGroups {
     pub fn open(dir: &Path) -> Self {
         let file = dir.join("auto_ban_groups.json");
-        let groups = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|contents| {
-                serde_json::from_str::<Vec<Option<AutoBanGroup>>>(&contents)
-                    .map_err(|error| {
-                        tracing::error!(
-                            path = %file.display(),
-                            %error,
-                            "Could not load automatic-ban groups"
-                        );
-                    })
-                    .ok()
-            })
-            .unwrap_or_default()
+        let (loaded, unknown) = crate::file_backups::read_list::<AutoBanGroup>(&file);
+        let groups = loaded
             .into_iter()
-            .flatten()
             .filter(|group| valid_group_id(&group.id))
             .map(|group| (group.id.clone(), group))
             .collect();
         let store = Self {
             file,
             groups: Mutex::new(groups),
+            unknown,
         };
         if !store.file.is_file() {
             store.save();
@@ -175,7 +165,7 @@ impl AutoBanGroups {
             .cloned()
             .collect();
         groups.sort_by(|left, right| left.id.cmp(&right.id));
-        match serde_json::to_string_pretty(&groups) {
+        match crate::file_backups::list_json(&groups, &self.unknown) {
             Ok(json) => {
                 if let Err(error) = crate::file_backups::write(&self.file, &json) {
                     tracing::error!(

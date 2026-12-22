@@ -167,7 +167,18 @@ async fn send_sheet(
     name: String,
     bytes: Vec<u8>,
 ) -> serenity::Result<()> {
-    let sheet = match celeste_gif::VrcSpriteSheet::from_gif(&name, &bytes) {
+    // One at a time and off the async threads: unpacking a GIF can take
+    // seconds and up to 256 MB, and doing it inline held up everything else
+    // the Discord connection had to do meanwhile.
+    static ONE_AT_A_TIME: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = ONE_AT_A_TIME.acquire().await;
+    let made = tokio::task::spawn_blocking(move || {
+        celeste_gif::VrcSpriteSheet::from_gif(&name, &bytes).map_err(|err| err.to_string())
+    })
+    .await
+    .unwrap_or_else(|_| Err("the GIF could not be read".to_string()));
+    drop(permit);
+    let sheet = match made {
         Ok(sheet) => sheet,
         Err(err) => {
             return super::reply_ephemeral(
@@ -180,6 +191,7 @@ async fn send_sheet(
     };
     let info = sheet.info();
     let file_name = sheet.file_name();
+    super::publish(ctx, command).await;
     command
         .create_followup(
             &ctx.http,

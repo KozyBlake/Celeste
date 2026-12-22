@@ -388,7 +388,10 @@ impl AuditPoller {
                 .is_some_and(|audit_id| audit_id == entry.id);
             if !already_opened {
                 self.create_instance_monitor(&entry, client.as_deref()).await;
-                if let (Some(client), Some(location)) = (client.as_deref(), entry.target_id.as_deref()) {
+                // An entry read late, after Celeste was closed for a while,
+                // is about an instance that is probably over.
+                let recent = Utc::now() - entry.created_at < Duration::minutes(10);
+                if let (true, Some(client), Some(location)) = (recent, client.as_deref(), entry.target_id.as_deref()) {
                     super::instance_lifecycle::launch_client_into_instance_if_enabled(
                         client,
                         &self.settings,
@@ -584,13 +587,13 @@ impl AuditPoller {
         let embed = extended_embed("Suggested Moderation", 0xFF007F)
             .title(display_name)
             .url(format!("https://vrchat.com/home/user/{}", target.id))
-            // Java's visible sentence uses `kickThreshold * 24`, even though
-            // the query window uses `heuristicPeriodDays`; preserve it.
+            // Java says "the last (threshold x 24) hours" here, which is not
+            // the period it looked at.
             .description(format!(
-                "{} has been kicked from group instances {kicks} time{} in the last {} hours",
+                "{} has been kicked from group instances {kicks} time{} in the last {period_days} day{}",
                 crate::events::audit_emitter::escape_markdown(display_name),
                 if kicks == 1 { "" } else { "s" },
-                threshold * 24,
+                if period_days == 1 { "" } else { "s" },
             ))
             .field("User ID", format!("`{}`", target.id), false);
         self.emit_extended("groupex.heuristic.mod", embed, &target.id).await;

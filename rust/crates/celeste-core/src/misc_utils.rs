@@ -51,8 +51,36 @@ pub fn is_encrypted_or_local_url(url: &str) -> bool {
         || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// A time from VRChat's log, which is written in this computer's own time
+/// zone and doesn't say so.
+///
+/// An hour that happens twice, when the clocks go back, is taken as the one
+/// nearer to now; one that never happens, when they go forward, as if they
+/// hadn't.
+pub fn log_time_to_utc(at: chrono::NaiveDateTime) -> chrono::DateTime<chrono::Utc> {
+    use chrono::{Local, LocalResult, TimeZone, Utc};
+    match Local.from_local_datetime(&at) {
+        LocalResult::Single(at) => at.with_timezone(&Utc),
+        LocalResult::Ambiguous(first, second) => {
+            let now = Utc::now();
+            let (first, second) = (first.with_timezone(&Utc), second.with_timezone(&Utc));
+            if (now - first).abs() <= (now - second).abs() { first } else { second }
+        }
+        LocalResult::None => {
+            let hour = chrono::Duration::hours(1);
+            Local.from_local_datetime(&(at - hour)).earliest().map_or_else(|| at.and_utc(), |at| at.with_timezone(&Utc) + hour)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_log_time_is_this_computers_own_time() {
+        let now = chrono::Local::now();
+        assert_eq!(super::log_time_to_utc(now.naive_local()), now);
+    }
+
     #[test]
     fn plain_http_is_only_trusted_to_this_machine() {
         assert!(is_encrypted_or_local_url("https://api.avtrdb.com/v2/avatar/search/vrcx"));

@@ -2047,6 +2047,23 @@ fn describe_graphics(cc: &eframe::CreationContext<'_>, preference: &str) -> Stri
     text
 }
 
+/// Which saved login a reset would erase.
+#[derive(Clone, Copy)]
+enum ResetKind {
+    Discord,
+    VrChat,
+}
+
+/// Whether enough of a window's title bar is on some monitor to be seen and
+/// dragged. Each is (x, y, width, height).
+fn title_bar_is_reachable(window: (i32, i32, i32, i32), monitors: &[(i32, i32, i32, i32)]) -> bool {
+    const GRAB: i32 = 80;
+    monitors.iter().any(|&(x, y, width, height)| {
+        let across = (window.0 + window.2).min(x + width) - window.0.max(x);
+        across >= GRAB.min(window.2) && window.1 + 8 >= y && window.1 + 24 <= y + height
+    })
+}
+
 pub struct CelesteApp {
     state: UiState,
     settings: Option<Arc<Settings>>,
@@ -2067,6 +2084,12 @@ pub struct CelesteApp {
     /// Settings asked to run the full setup wizard; handled where the
     /// wizard can be constructed.
     open_full_setup: bool,
+    reset_confirm: Option<ResetKind>,
+    /// The folder a move was asked for, until it is confirmed.
+    move_confirm: Option<PathBuf>,
+    /// A window size or position not saved yet, and since when.
+    unsaved_window_bounds: Option<(Rectangle, std::time::Instant)>,
+    window_position_checked: bool,
     /// Ignore the setup profile and show every chapter ("Show anyway").
     tutorial_show_all: bool,
     tutorial_layout: TutorialLayout,
@@ -2254,7 +2277,8 @@ pub struct CelesteApp {
     /// The roster revision the font scan last looked at. The scan walks
     /// every character of every row, so it only runs again once the roster
     /// has actually changed.
-    font_fallback_scanned_revision: Option<u64>,
+    font_fallback_scanned: Option<(u64, Option<String>, Option<u64>)>,
+    started: std::time::Instant,
     /// Frame timings for Help → Diagnostics.
     frame_stats: FrameStats,
     /// Renderer, backend and adapter, filled in once the window exists.
@@ -2264,6 +2288,8 @@ pub struct CelesteApp {
     /// second rather than on every frame it is open.
     process_memory: Option<(std::time::Instant, Option<u64>)>,
     managed_client_edit: Option<celeste_vrchat::managed_clients::ManagedClientSlot>,
+    /// The instance the slot had when editing began.
+    managed_client_edit_location: String,
     managed_client_error: Option<String>,
     /// One throttled process-table snapshot shared by every enabled coverage
     /// slot. Disabled slots deliberately do not monitor the machine.
@@ -2349,7 +2375,7 @@ impl CelesteApp {
                 // whatever VRChat credentials are stored, so Discord
                 // commands still get a working client. Matches Java's own
                 // unattended-re-login behavior, minus stored-TOTP-secret
-                // support (see `login_with_stored_credentials`'s docs).
+                // support (see `login_until_answered`'s docs).
                 spawn_unattended_vrchat_login(
                     &runtime_handle,
                     vrchat_slot.clone(),
@@ -2430,6 +2456,10 @@ impl CelesteApp {
             tutorial_step: None,
             tutorial_menu: false,
             open_full_setup: false,
+            reset_confirm: None,
+            move_confirm: None,
+            unsaved_window_bounds: None,
+            window_position_checked: false,
             tutorial_show_all: false,
             tutorial_layout: TutorialLayout::default(),
             tutorial_demo: None,
@@ -2532,11 +2562,13 @@ impl CelesteApp {
             font_fallbacks_installed: false,
             font_fallback_paths: Vec::new(),
             font_fallback_attempted_chars: std::collections::HashSet::new(),
-            font_fallback_scanned_revision: None,
+            font_fallback_scanned: None,
+            started: std::time::Instant::now(),
             frame_stats: FrameStats::new(),
             graphics_info: None,
             process_memory: None,
             managed_client_edit: None,
+            managed_client_edit_location: String::new(),
             managed_client_error: None,
             managed_profile_pids: std::collections::HashMap::new(),
             managed_profile_scan_at: None,
@@ -2625,11 +2657,16 @@ impl CelesteApp {
         // This used to copy and walk the whole roster on every frame. A
         // roster that has not changed cannot need a font it did not need
         // last time, so the walk only happens after a change.
-        let revision = self.state.roster_revision();
-        if self.font_fallback_scanned_revision == Some(revision) {
+        let instance = self.state.instance();
+        // Names on an open watch list arrive one by one as they are looked
+        // up, so an open list is looked at again every other second.
+        let list = (self.watch_list_open.is_some() || self.auto_ban_groups_open)
+            .then(|| self.started.elapsed().as_secs() / 2);
+        let scan = (self.state.roster_revision(), instance.as_ref().map(|instance| instance.location.clone()), list);
+        if self.font_fallback_scanned.as_ref() == Some(&scan) {
             return;
         }
-        self.font_fallback_scanned_revision = Some(revision);
+        self.font_fallback_scanned = Some(scan);
         let players = self.state.ordered_players();
         let mut characters = std::collections::BTreeSet::new();
         for player in &players {
@@ -2645,6 +2682,24 @@ impl CelesteApp {
                 characters.extend(text.chars().filter(|character| !character.is_control()));
             }
         }
+        let mut names: Vec<String> = instance.and_then(|instance| instance.world_name).into_iter().collect();
+        names.extend(self.state.group_name());
+        if self.auto_ban_groups_open {
+            names.extend(self.auto_ban_groups.get_all().into_iter().filter_map(|group| group.last_seen_name));
+        }
+        match self.watch_list_open {
+            Some(WatchListKind::Groups) => {
+                names.extend(self.watched_groups.get_all().into_iter().flat_map(|group| [group.last_seen_name, group.message]).flatten());
+            }
+            Some(WatchListKind::Users) => {
+                names.extend(self.watched_users.get_all().into_iter().flat_map(|user| [user.last_seen_name, user.message]).flatten());
+            }
+            Some(WatchListKind::Avatars) => {
+                names.extend(self.watched_avatars.get_all().into_iter().flat_map(|avatar| [avatar.last_seen_name, avatar.message]).flatten());
+            }
+            None => {}
+        }
+        characters.extend(names.iter().flat_map(|name| name.chars()).filter(|character| !character.is_control()));
         characters.retain(|character| {
             !self.font_fallback_attempted_chars.contains(character)
                 && !ctx.fonts_mut(|fonts| {
@@ -2690,6 +2745,17 @@ impl CelesteApp {
             .stroke(egui::Stroke::new(1.0_f32, crate::theme::RULE))
             .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_PANEL))
             .inner_margin(egui::Margin::same(crate::theme::PANEL_PAD))
+    }
+
+    /// Shows a window as tall as what is in it, scrolling rather than
+    /// running off a small screen (or a large text size) and taking its
+    /// buttons with it.
+    fn show_fitted(ctx: &egui::Context, window: egui::Window<'_>, contents: impl FnOnce(&mut egui::Ui)) {
+        window.show(ctx, |ui| {
+            // The title bar, and a margin above and below.
+            let height = (ctx.content_rect().height() - 110.0).max(120.0);
+            egui::ScrollArea::vertical().max_height(height).show(ui, contents);
+        });
     }
 
     fn primary_button(&self, label: impl Into<egui::WidgetText>) -> egui::Button<'_> {
@@ -2757,9 +2823,53 @@ impl CelesteApp {
         if bounds.width <= 0 || bounds.height <= 0 || self.last_window_bounds == Some(bounds) {
             return;
         }
+        // Dragging changes this many times a second, and a save waits for
+        // the disk. Save once it has stayed put.
+        let since = match self.unsaved_window_bounds {
+            Some((unsaved, since)) if unsaved == bounds => since,
+            _ => std::time::Instant::now(),
+        };
+        self.unsaved_window_bounds = Some((bounds, since));
+        if since.elapsed() >= std::time::Duration::from_secs(1) {
+            self.save_window_bounds();
+        }
+    }
+
+    fn save_window_bounds(&mut self) {
+        let Some((bounds, _)) = self.unsaved_window_bounds.take() else { return };
         if let Some(settings) = &self.settings {
             settings.ui_bounds.set(Some(bounds));
             self.last_window_bounds = Some(bounds);
+        }
+    }
+
+    /// Brings the window back if the monitor it was last on is gone.
+    fn rescue_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.window_position_checked {
+            return;
+        }
+        let Some(window) = frame.winit_window() else { return };
+        // Windows parks minimised windows far off-screen.
+        if window.is_minimized() == Some(true) {
+            return;
+        }
+        self.window_position_checked = true;
+        // Wayland doesn't say, and places windows itself.
+        let Ok(position) = window.outer_position() else { return };
+        let size = window.outer_size();
+        let monitors: Vec<_> = window
+            .available_monitors()
+            .map(|monitor| {
+                let (at, size) = (monitor.position(), monitor.size());
+                (at.x, at.y, size.width as i32, size.height as i32)
+            })
+            .collect();
+        let bounds = (position.x, position.y, size.width as i32, size.height as i32);
+        if let Some(&(x, y, ..)) = monitors.first().filter(|_| !title_bar_is_reachable(bounds, &monitors)) {
+            tracing::info!("The saved window position isn't on any monitor; moving the window back");
+            let scale = ctx.pixels_per_point();
+            let position = egui::pos2((x + 100) as f32 / scale, (y + 100) as f32 / scale);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
         }
     }
 
@@ -3128,11 +3238,10 @@ impl CelesteApp {
         }
         let mut quit = false;
         let mut stay = false;
-        egui::Window::new("Confirm exit")
+        Self::show_fitted(ctx, egui::Window::new("Confirm exit")
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]), |ui| {
                 ui.label("Are you sure you want to quit?");
                 // A session with people still in the instance is the case
                 // this prompt is really for; say so rather than making the
@@ -3171,6 +3280,7 @@ impl CelesteApp {
     /// retain Java's dirty-tracked behavior and require this explicit save.
     fn shutdown(&mut self) {
         self.flush_pending_setting_edits();
+        self.save_window_bounds();
         if self.ui_scale_save_due.take().is_some() {
             self.persist_ui_scale();
         }
@@ -3250,6 +3360,15 @@ impl CelesteApp {
 
     /// Table actions need much less horizontal padding than normal toolbar
     /// buttons, especially after the columns compress with the window.
+    /// A time, short enough to be read in a narrow column: the date only
+    /// when it isn't today's, and all of it on hover.
+    fn time_cell(ui: &mut egui::Ui, at: Option<chrono::NaiveDateTime>) {
+        let Some(at) = at else { return Self::text_cell(ui, "") };
+        let today = at.date() == chrono::Local::now().date_naive();
+        let short = at.format(if today { "%H:%M:%S" } else { "%b %-d %H:%M" }).to_string();
+        ui.add(egui::Label::new(short).truncate()).on_hover_text(at.format("%Y-%m-%d %H:%M:%S").to_string());
+    }
+
     fn table_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         ui.scope(|ui| {
             ui.spacing_mut().button_padding.x = 2.0;
@@ -3339,14 +3458,10 @@ impl CelesteApp {
                 Self::text_cell(ui, &age);
             }
             ColumnId::Joined => {
-                Self::text_cell(ui, &player.joined.format("%Y-%m-%d %H:%M:%S").to_string());
+                Self::time_cell(ui, Some(player.joined));
             }
             ColumnId::Left => {
-                let left = player
-                    .left
-                    .map(|l| l.format("%Y-%m-%d %H:%M:%S").to_string())
-                    .unwrap_or_default();
-                Self::text_cell(ui, &left);
+                Self::time_cell(ui, player.left);
             }
             ColumnId::Advisory => {
                 Self::text_cell(ui, player.advisory.as_deref().unwrap_or(""));
@@ -3524,12 +3639,15 @@ impl CelesteApp {
             .and_then(|target| players.iter().position(|player| player.id == target));
         let (present, left, total) = display_state.status_counts();
         let compact_height = ui.available_height() < 300.0;
+        // Too little room for both: the players are what this tab is for,
+        // and the status bar names the instance and counts them as well.
+        let show_instance_card = ui.available_height() >= 240.0;
         let instance = display_state.instance();
         let instance_name = instance
             .as_ref()
             .and_then(|instance| instance.world_name.clone())
             .unwrap_or_else(|| "Current instance".to_string());
-        let instance_card = Self::card_frame()
+        let instance_card = show_instance_card.then(|| Self::card_frame()
             .inner_margin(if compact_height {
                 egui::Margin::symmetric(12, 7)
             } else {
@@ -3605,9 +3723,11 @@ impl CelesteApp {
                         }
                     });
                 }
-            });
-        self.tutorial_layout.instance_card = Some(instance_card.response.rect);
-        ui.add_space(8.0);
+            }));
+        if let Some(card) = instance_card {
+            self.tutorial_layout.instance_card = Some(card.response.rect);
+            ui.add_space(8.0);
+        }
         let column_order = self.column_order.clone();
         let column_widths = self.column_widths.clone();
         // `ui_left_player_dim_percent` is how much to dim a player who has
@@ -3638,7 +3758,8 @@ impl CelesteApp {
 
         let player_table = Self::card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.set_min_height((player_panel_height - 24.0).max(0.0));
+            // Two margins and two borders.
+            ui.set_min_height((player_panel_height - 26.0).max(0.0));
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new("Player details")
@@ -3746,16 +3867,21 @@ impl CelesteApp {
                 .inner_margin(egui::Margin::same(crate::theme::GAP as i8))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.set_min_height((table_panel_height - 12.0).max(0.0));
+                    ui.set_min_height((table_panel_height - 18.0).max(0.0));
                     let table_view_width = ui.available_width();
-                    let table_view_height = ui.available_height();
-                    // `TableBuilder` places `item_spacing.x` between each pair of
-                    // columns and reserves the scrollbar width separately from the
+                    // The heading row is on top of what the table is given.
+                    // Without taking it off, the last rows ran on beneath
+                    // the status bar, where nothing could scroll to them.
+                    const HEADING_HEIGHT: f32 = 28.0;
+                    let table_view_height =
+                        (table_panel_height - 18.0 - HEADING_HEIGHT - ui.spacing().item_spacing.y).max(27.0);
+                    // `TableBuilder` places `item_spacing.x` after every
+                    // column, the last included, and reserves the scrollbar width separately from the
                     // declared column widths. Budget for both or the last columns
                     // still land outside the panel even when the widths themselves
                     // add up to `table_view_width`.
                     let inter_column_spacing =
-                        ui.spacing().item_spacing.x * column_order.len().saturating_sub(1) as f32;
+                        ui.spacing().item_spacing.x * column_order.len() as f32;
                     let scrollbar_width = ui.spacing().scroll.allocated_width();
                     let content_width =
                         (table_view_width - inter_column_spacing - scrollbar_width).max(0.0);
@@ -3779,7 +3905,7 @@ impl CelesteApp {
                     }
 
                     table
-                        .header(28.0, |mut header| {
+                        .header(HEADING_HEIGHT, |mut header| {
                             for (index, column) in column_order.iter().enumerate() {
                                 header.col(|ui| {
                                     let response = Self::column_heading(
@@ -4050,11 +4176,10 @@ impl CelesteApp {
             return;
         };
         let mut open = true;
-        egui::Window::new(format!("Avatar - {}", view.player_name))
+        Self::show_fitted(ctx, egui::Window::new(format!("Avatar - {}", view.player_name))
             .collapsible(false)
             .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
+            .open(&mut open), |ui| {
                 egui::Grid::new("avatar_stats_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                     ui.label("Player");
                     ui.label(&view.player_name);
@@ -4286,11 +4411,10 @@ impl CelesteApp {
             return;
         };
         let mut open = true;
-        egui::Window::new("VRChat stopped unexpectedly")
+        Self::show_fitted(ctx, egui::Window::new("VRChat stopped unexpectedly")
             .collapsible(false)
             .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
+            .open(&mut open), |ui| {
                 ui.label(
                     egui::RichText::new("VRChat ended without shutting down cleanly.")
                         .strong()
@@ -4441,11 +4565,10 @@ impl CelesteApp {
         } else {
             "from"
         };
-        egui::Window::new(format!("{verb} VRChat group user"))
+        Self::show_fitted(ctx, egui::Window::new(format!("{verb} VRChat group user"))
             .collapsible(false)
             .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
+            .open(&mut open), |ui| {
                 ui.label(format!(
                     "{verb} {display_name} {preposition} the configured VRChat group?"
                 ));
@@ -4610,9 +4733,8 @@ impl CelesteApp {
             let mut submit = false;
             let mut cancel = false;
             let busy = self.create_instance_rx.is_some();
-            egui::Window::new("Create VRChat instance")
-                .collapsible(false).resizable(true).default_width(560.0).open(&mut open)
-                .show(ctx, |ui| {
+            Self::show_fitted(ctx, egui::Window::new("Create VRChat instance")
+                .collapsible(false).resizable(true).default_width(560.0).open(&mut open), |ui| {
                     ui.label("Create an instance owned by the configured group or by the signed-in VRChat account.");
                     ui.add_space(6.0);
                     egui::Grid::new("create_instance_fields").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
@@ -4680,11 +4802,10 @@ impl CelesteApp {
 
         if let Some(created) = self.created_instance.clone() {
             let mut open = true;
-            egui::Window::new("VRChat instance created")
+            Self::show_fitted(ctx, egui::Window::new("VRChat instance created")
                 .collapsible(false)
                 .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
+                .open(&mut open), |ui| {
                     ui.label(&created.message);
                     ui.hyperlink_to("Open instance on VRChat", &created.link);
                     ui.horizontal(|ui| {
@@ -4855,9 +4976,8 @@ impl CelesteApp {
     /// Applies a fetched or read import, whichever format it is.
     fn apply_group_import(&mut self, extension: &str, contents: &[u8], source: &str) {
         let result = match extension {
-            // Java imports with overwrite = true from both paths.
-            "csv" => self.watched_groups.import_legacy_csv(contents, true),
-            "json" => self.watched_groups.import_json(contents, true),
+            "csv" => self.watched_groups.import_legacy_csv(contents),
+            "json" => self.watched_groups.import_json(contents),
             other => {
                 self.state.append_cli_output(format!(
                     "Import groups: unrecognized file type \"{other}\"."
@@ -4868,7 +4988,7 @@ impl CelesteApp {
         match result {
             Ok(count) => self
                 .state
-                .append_cli_output(format!("Imported {count} watched group(s) from {source}.")),
+                .append_cli_output(format!("Imported watched groups from {source}: {count}.")),
             Err(err) => self
                 .state
                 .append_cli_output(format!("Import groups failed ({source}): {err}")),
@@ -4880,11 +5000,10 @@ impl CelesteApp {
         if self.import_groups_url_open {
             let mut open = true;
             let mut submit = false;
-            egui::Window::new("Import watched groups from a URL")
+            Self::show_fitted(ctx, egui::Window::new("Import from a URL")
                 .collapsible(false)
                 .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
+                .open(&mut open), |ui| {
                     ui.label("URL of a CSV or JSON watched-group list:");
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.import_groups_url)
@@ -5199,8 +5318,14 @@ impl CelesteApp {
     }
 
     fn managed_clients_tab(&mut self, ui: &mut egui::Ui) {
+        // The form for a slot is taller than most windows.
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.managed_clients_content(ui));
+    }
+
+    fn managed_clients_content(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
+                ui.set_max_width((ui.available_width() - 180.0).max(120.0));
                 ui.heading("Managed VRChat clients");
                 ui.label(
                     egui::RichText::new(
@@ -5224,6 +5349,7 @@ impl CelesteApp {
                     // client and to the legacy instance follow, and the slot
                     // validator rejects it.
                     let profile = (1..).find(|profile| !used.contains(profile)).unwrap_or(1);
+                    self.managed_client_edit_location.clear();
                     self.managed_client_edit = Some(
                         celeste_vrchat::managed_clients::ManagedClientSlot {
                             profile,
@@ -5382,6 +5508,13 @@ impl CelesteApp {
 
             if save_requested {
                 let mut slot = self.managed_client_edit.clone().expect("edit exists");
+                // Celeste may have replaced the instance while this was
+                // open. Unless it was edited here, keep the newer one.
+                if slot.desired_location == self.managed_client_edit_location {
+                    if let Some(saved) = self.managed_clients.list().into_iter().find(|saved| saved.id == slot.id) {
+                        slot.desired_location = saved.desired_location;
+                    }
+                }
                 if !slot.desired_location.trim().is_empty() {
                     match resolve_instance_location(&slot.desired_location) {
                         Some(location) => slot.desired_location = location,
@@ -5424,6 +5557,7 @@ impl CelesteApp {
             self.managed_profile_pids.clear();
             self.managed_profile_scan_at = None;
             Self::card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.set_min_height(120.0);
                 ui.vertical_centered(|ui| {
                     ui.add_space(24.0);
@@ -5457,118 +5591,117 @@ impl CelesteApp {
         let mut toggle = None;
         let mut stop = None;
         let mut remove = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for slot in slots {
-                Self::card_frame().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(&slot.label)
-                                    .strong()
-                                    .size(crate::theme::TEXT_HEADING),
-                            );
-                            let account = if slot.expected_display_name.trim().is_empty() {
-                                slot.expected_user_id.as_str()
-                            } else {
-                                slot.expected_display_name.as_str()
-                            };
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Profile {}  |  {}",
-                                    slot.profile,
-                                    if account.is_empty() {
-                                        "identity check disabled"
-                                    } else {
-                                        account
-                                    }
-                                ))
-                                .small()
-                                .weak(),
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.colored_label(
-                                if slot.enabled {
-                                    crate::theme::OK
-                                } else {
-                                    crate::theme::TEXT_MUTED
-                                },
-                                if slot.enabled { "Managed" } else { "Disabled" },
-                            );
-                        });
-                    });
-                    ui.add_space(7.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new(&slot.last_status).strong());
-                        ui.separator();
-                        if slot.enabled {
-                            let pids = self
-                                .managed_profile_pids
-                                .get(&slot.profile)
-                                .map(Vec::as_slice)
-                                .unwrap_or_default();
-                            ui.label(if pids.is_empty() {
-                                "Process stopped".into()
-                            } else {
-                                format!(
-                                    "PID {}",
-                                    pids.iter()
-                                        .map(u32::to_string)
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                )
-                            });
+        for slot in slots {
+            Self::card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(&slot.label)
+                                .strong()
+                                .size(crate::theme::TEXT_HEADING),
+                        );
+                        let account = if slot.expected_display_name.trim().is_empty() {
+                            slot.expected_user_id.as_str()
                         } else {
-                            ui.weak("Process monitoring off");
-                        }
+                            slot.expected_display_name.as_str()
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Profile {}  |  {}",
+                                slot.profile,
+                                if account.is_empty() {
+                                    "identity check disabled"
+                                } else {
+                                    account
+                                }
+                            ))
+                            .small()
+                            .weak(),
+                        );
                     });
-                    if !slot.desired_location.is_empty() {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&slot.desired_location)
-                                    .monospace()
-                                    .small(),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(&slot.desired_location);
-                    }
-                    if !slot.last_error.is_empty() {
-                        ui.colored_label(crate::theme::WARN, &slot.last_error);
-                    }
-                    ui.add_space(7.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Edit").clicked() {
-                            edit = Some(slot.clone());
-                        }
-                        if ui
-                            .button(if slot.enabled { "Disable" } else { "Enable" })
-                            .clicked()
-                        {
-                            toggle = Some(slot.clone());
-                        }
-                        if ui
-                            .button("Stop & disable")
-                            .on_hover_text("Stops only this numeric VRChat profile")
-                            .clicked()
-                        {
-                            stop = Some(slot.clone());
-                        }
-                        if ui
-                            .button("Forget slot")
-                            .on_hover_text("Stops managing it; does not close VRChat")
-                            .clicked()
-                        {
-                            remove = Some(slot.id.clone());
-                        }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.colored_label(
+                            if slot.enabled {
+                                crate::theme::OK
+                            } else {
+                                crate::theme::TEXT_MUTED
+                            },
+                            if slot.enabled { "Managed" } else { "Disabled" },
+                        );
                     });
                 });
-                ui.add_space(8.0);
-            }
-        });
+                ui.add_space(7.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(&slot.last_status).strong());
+                    ui.separator();
+                    if slot.enabled {
+                        let pids = self
+                            .managed_profile_pids
+                            .get(&slot.profile)
+                            .map(Vec::as_slice)
+                            .unwrap_or_default();
+                        ui.label(if pids.is_empty() {
+                            "Process stopped".into()
+                        } else {
+                            format!(
+                                "PID {}",
+                                pids.iter()
+                                    .map(u32::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        });
+                    } else {
+                        ui.weak("Process monitoring off");
+                    }
+                });
+                if !slot.desired_location.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&slot.desired_location)
+                                .monospace()
+                                .small(),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&slot.desired_location);
+                }
+                if !slot.last_error.is_empty() {
+                    ui.colored_label(crate::theme::WARN, &slot.last_error);
+                }
+                ui.add_space(7.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Edit").clicked() {
+                        edit = Some(slot.clone());
+                    }
+                    if ui
+                        .button(if slot.enabled { "Disable" } else { "Enable" })
+                        .clicked()
+                    {
+                        toggle = Some(slot.clone());
+                    }
+                    if ui
+                        .button("Stop & disable")
+                        .on_hover_text("Stops only this numeric VRChat profile")
+                        .clicked()
+                    {
+                        stop = Some(slot.clone());
+                    }
+                    if ui
+                        .button("Forget slot")
+                        .on_hover_text("Stops managing it; does not close VRChat")
+                        .clicked()
+                    {
+                        remove = Some(slot.id.clone());
+                    }
+                });
+            });
+            ui.add_space(8.0);
+        }
         if let Some(slot) = edit {
+            self.managed_client_edit_location = slot.desired_location.clone();
             self.managed_client_edit = Some(slot);
             self.managed_client_error = None;
         }
@@ -5991,7 +6124,7 @@ impl CelesteApp {
                     ui.label(
                         egui::RichText::new(
                             "Settings, logins, staff lists and watched entities live here. \
-                             Moving copies them to the new folder and remembers it for next \
+                             Moving restarts Celeste, copies them to the new folder and uses it from \
                              launch; the old folder is left in place so you can check the \
                              move worked before deleting it. Importing Scarlet is additive: \
                              existing Celeste records win, while settings and credentials are skipped.",
@@ -6089,16 +6222,7 @@ impl CelesteApp {
                 }
                 SettingCategory::Discord => {
                     if ui.button("Reset Discord connection settings").on_hover_text("Clears the stored bot token and guild ID; setup will ask again next launch.").clicked() {
-                        if let Some(settings) = &self.settings {
-                            use celeste_core::settings::registry::registry_string_encrypted;
-                            registry_string_encrypted(settings.encrypted.clone(), "discord.token").clear();
-                            registry_string_encrypted(settings.encrypted.clone(), "discord.guild_id").clear();
-                            if let Err(error) = self.discord_config.set_string("guildSf", None) {
-                                tracing::error!(%error, "Failed to clear the stored Discord server setting");
-                            }
-                            settings.discord_setup_prompted.set(Some(false), "ui");
-                            self.state.append_cli_output("Cleared Discord token and guild ID. Restart Celeste to configure them again.");
-                        }
+                        self.reset_confirm = Some(ResetKind::Discord);
                     }
                 }
                 SettingCategory::Integrations => {
@@ -6137,22 +6261,74 @@ impl CelesteApp {
                     }
                 }
                 if ui.button("Reset VRChat credentials and session").clicked() {
-                    if let Some(settings) = &self.settings {
-                        use celeste_core::settings::registry::registry_string_encrypted;
-                        registry_string_encrypted(settings.encrypted.clone(), celeste_vrchat::client::USERNAME_KEY).clear();
-                        registry_string_encrypted(settings.encrypted.clone(), celeste_vrchat::client::PASSWORD_KEY).clear();
-                        registry_string_encrypted(settings.encrypted.clone(), celeste_vrchat::client::TOTP_SECRET_KEY).clear();
-                        celeste_vrchat::client::clear_session(settings);
-                        settings.vrchat_setup_prompted.set(Some(false), "ui");
-                        let slot = self.vrchat_slot.clone();
-                        self.runtime_handle.spawn(async move { *slot.write().await = None; });
-                        self.state.refresh_vrchat_api_status("VRChat: credentials reset");
-                        self.state.append_cli_output("Cleared VRChat credentials, cached 2FA secret, and session. Restart Celeste to sign in again.");
-                    }
+                    self.reset_confirm = Some(ResetKind::VrChat);
                 }
             }
         });
         ui.add_space(10.0);
+    }
+
+    fn reset_discord_login(&self) {
+        if let Some(settings) = &self.settings {
+            use celeste_core::settings::registry::registry_string_encrypted;
+            registry_string_encrypted(settings.encrypted.clone(), "discord.token").clear();
+            registry_string_encrypted(settings.encrypted.clone(), "discord.guild_id").clear();
+            if let Err(error) = self.discord_config.set_string("guildSf", None) {
+                tracing::error!(%error, "Failed to clear the stored Discord server setting");
+            }
+            settings.discord_setup_prompted.set(Some(false), "ui");
+            self.state.append_cli_output("Cleared Discord token and guild ID. Restart Celeste to configure them again.");
+        }
+    }
+
+    fn reset_vrchat_login(&self) {
+        if let Some(settings) = &self.settings {
+            use celeste_core::settings::registry::registry_string_encrypted;
+            registry_string_encrypted(settings.encrypted.clone(), celeste_vrchat::client::USERNAME_KEY).clear();
+            registry_string_encrypted(settings.encrypted.clone(), celeste_vrchat::client::PASSWORD_KEY).clear();
+            registry_string_encrypted(settings.encrypted.clone(), celeste_vrchat::client::TOTP_SECRET_KEY).clear();
+            celeste_vrchat::client::clear_session(settings);
+            celeste_vrchat::client::set_signed_out(true);
+            settings.vrchat_setup_prompted.set(Some(false), "ui");
+            let slot = self.vrchat_slot.clone();
+            self.runtime_handle.spawn(async move { *slot.write().await = None; });
+            self.state.refresh_vrchat_api_status("VRChat: credentials reset");
+            self.state.append_cli_output("Cleared VRChat credentials, cached 2FA secret, and session. Restart Celeste to sign in again.");
+        }
+    }
+
+    /// Asks before a saved login is erased, since nothing can bring it back.
+    fn reset_confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(kind) = self.reset_confirm else { return };
+        let (title, text) = match kind {
+            ResetKind::Discord => ("Reset the Discord connection?", "This erases the saved bot token and server ID. You will need to enter both again."),
+            ResetKind::VrChat => (
+                "Reset the VRChat login?",
+                "This erases the saved username, password, session and authenticator key. Without the key, Celeste will ask for a code each time it has to sign in again.",
+            ),
+        };
+        let (mut confirm, mut cancel) = (false, false);
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(text);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    confirm = ui.button("Erase it").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        if confirm {
+            match kind {
+                ResetKind::Discord => self.reset_discord_login(),
+                ResetKind::VrChat => self.reset_vrchat_login(),
+            }
+        }
+        if confirm || cancel {
+            self.reset_confirm = None;
+        }
     }
 
     fn report_audio_settings_result(&mut self, result: Result<&'static str, String>) {
@@ -6299,11 +6475,10 @@ impl CelesteApp {
         if self.ui_scale_open {
             let mut open = true;
             let mut apply = false;
-            egui::Window::new("UI scale")
+            Self::show_fitted(ctx, egui::Window::new("UI scale")
                 .collapsible(false)
                 .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
+                .open(&mut open), |ui| {
                     ui.label(format!("Scale: {:.0}%", self.ui_scale_percent));
                     ui.add(
                         egui::Slider::new(
@@ -6314,7 +6489,7 @@ impl CelesteApp {
                     );
                     ui.label(
                         egui::RichText::new(
-                            "Ctrl+Plus and Ctrl+Minus also change the scale,                              and Ctrl+0 resets it to 100%. Those work even when                              the scale is too large to read this window.",
+                            "Ctrl+Plus and Ctrl+Minus also change the scale, and Ctrl+0 resets it to 100%. Those work even when the scale is too large to read this window.",
                         )
                         .small()
                         .weak(),
@@ -6343,11 +6518,10 @@ impl CelesteApp {
         if self.accent_open {
             let mut open = true;
             let mut save = false;
-            egui::Window::new("Accent colour")
+            Self::show_fitted(ctx, egui::Window::new("Accent colour")
                 .collapsible(false)
                 .resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
+                .open(&mut open), |ui| {
                     ui.label("Choose a preset or a custom colour.");
                     for (name, value) in [
                         ("Celeste blue", [38, 104, 170]),
@@ -6399,12 +6573,11 @@ impl CelesteApp {
             let mut save = false;
             let mut restore = false;
             let mut add = false;
-            egui::Window::new("Avatar search providers")
+            Self::show_fitted(ctx, egui::Window::new("Avatar search providers")
                 .collapsible(false)
                 .resizable(true)
                 .default_width(620.0)
-                .open(&mut open)
-                .show(ctx, |ui| {
+                .open(&mut open), |ui| {
                     ui.label("Choose the VRCX-compatible databases Celeste may query.");
                     ui.label(
                         egui::RichText::new("World Balancer entries are intentionally ignored.")
@@ -7326,14 +7499,13 @@ impl CelesteApp {
             .iter()
             .any(|chapter| !self.tutorial_chapter_applies(*chapter));
 
-        egui::Window::new("Guided tour — chapters")
+        Self::show_fitted(ctx, egui::Window::new("Guided tour — chapters")
             .id(egui::Id::unique("celeste-guided-tour-menu"))
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .default_width(440.0)
-            .anchor(egui::Align2::RIGHT_TOP, [-24.0, 118.0])
-            .show(ctx, |ui| {
+            .anchor(egui::Align2::RIGHT_TOP, [-24.0, 24.0]), |ui| {
                 ui.label("Pick a chapter to run on its own. Essentials cover everything needed to moderate; the advanced chapters are for operators.");
                 if any_hidden {
                     ui.add_space(6.0);
@@ -7579,12 +7751,25 @@ impl CelesteApp {
             .map(|i| i + 1)
             .unwrap_or(1);
         let (anchor_align, anchor_offset) = Self::tutorial_window_anchor(ctx, step.target, target);
+        let step_height = {
+            // Title bar, margins and the row of buttons.
+            const AROUND: f32 = 128.0;
+            let screen = ctx.content_rect();
+            let mut room = screen.height() - anchor_offset[1].abs() - 24.0;
+            // Below something near the top, stop short of covering it.
+            if let Some(target) = target.filter(|_| anchor_align == egui::Align2::RIGHT_BOTTOM) {
+                let below = screen.max.y - target.max.y - 40.0;
+                if below > 300.0 {
+                    room = room.min(below);
+                }
+            }
+            (room - AROUND).max(80.0)
+        };
         egui::Window::new(format!(
-            "Guided tour — {} ({} of {}){}",
+            "Guided tour — {} ({} of {})",
             chapter.title(),
             within,
             chapter_steps.len(),
-            if chapter.essential() { "" } else { "  ·  advanced" }
         ))
             .id(egui::Id::unique("celeste-guided-tour"))
             .order(egui::Order::Foreground)
@@ -7593,128 +7778,134 @@ impl CelesteApp {
             .default_width(440.0)
             .anchor(anchor_align, anchor_offset)
             .show(ctx, |ui| {
-                ui.heading(step.title);
-                ui.add_space(8.0);
-                ui.label(step.body);
-                if index == 0 {
-                    ui.add_space(10.0);
-                    Self::inset_frame().show(ui, |ui| {
-                        ui.label(egui::RichText::new(setup_label).strong());
-                        ui.label(format!(
-                            "Discord bot: {}",
-                            if discord_configured { "configured" } else { "not configured" }
-                        ));
-                        ui.label(format!(
-                            "VRChat API: {}",
-                            if vrchat_configured { "configured" } else { "not configured" }
-                        ));
-                        ui.label("Local VRChat log monitoring: available without either sign-in");
-                    });
-                    if (!discord_configured || !vrchat_configured)
-                        && ui.button("Complete full setup…").clicked()
-                    {
-                        complete_full_setup = true;
+                // The step scrolls when it is too tall; Next and Exit stay.
+                egui::ScrollArea::vertical().max_height(step_height).show(ui, |ui| {
+                    ui.heading(step.title);
+                    if !chapter.essential() {
+                        ui.colored_label(crate::theme::INFO, "Advanced chapter");
                     }
-                }
-                match step.preview {
-                    TutorialPreview::DiscordPost => {
-                        ui.add_space(10.0);
-                        Self::render_discord_preview(ui);
-                    }
-                    TutorialPreview::DiscordCommands => {
-                        ui.add_space(10.0);
-                        Self::render_discord_commands(ui);
-                    }
-                    TutorialPreview::None => {}
-                }
-                if step.demo_data {
                     ui.add_space(8.0);
-                    ui.colored_label(
-                        crate::theme::WARN,
-                        "DEMO DATA — temporary tutorial JSON, not your Celeste records",
-                    );
-                    if let Some(mode) = Self::tutorial_roster_mode(index) {
-                        ui.add_space(6.0);
+                    ui.label(step.body);
+                    if index == 0 {
+                        ui.add_space(10.0);
                         Self::inset_frame().show(ui, |ui| {
-                            ui.label(egui::RichText::new(mode.title()).strong());
-                            ui.label(mode.description());
-                            ui.label(
-                                egui::RichText::new(
-                                    "With narration enabled, Celeste introduces the scene, pauses for the live example, plays the same local callout order plus the nuisance and mixed-character alert clips used during monitoring, then resumes the tour.",
-                                )
-                                .small()
-                                .color(crate::theme::TEXT_MUTED),
-                            );
-                            if let Some((phase_step, phase)) = self.tutorial_scenario_phase {
-                                if phase_step == index && self.tutorial_narration {
-                                    ui.colored_label(
-                                        crate::theme::INFO,
-                                        match phase {
-                                            TutorialScenarioPhase::WaitingForIntroduction => {
-                                                "Narrator is introducing this example…"
-                                            }
-                                            TutorialScenarioPhase::PlayingExample => {
-                                                "Example is playing — watch the roster and listen…"
-                                            }
-                                            TutorialScenarioPhase::WaitingForWrapUp => {
-                                                "Example finished — narrator is continuing…"
-                                            }
-                                            TutorialScenarioPhase::Complete => {
-                                                "Narrated example complete"
-                                            }
-                                        },
-                                    );
-                                }
-                            }
+                            ui.label(egui::RichText::new(setup_label).strong());
+                            ui.label(format!(
+                                "Discord bot: {}",
+                                if discord_configured { "configured" } else { "not configured" }
+                            ));
+                            ui.label(format!(
+                                "VRChat API: {}",
+                                if vrchat_configured { "configured" } else { "not configured" }
+                            ));
+                            ui.label("Local VRChat log monitoring: available without either sign-in");
                         });
+                        if (!discord_configured || !vrchat_configured)
+                            && ui.button("Complete full setup…").clicked()
+                        {
+                            complete_full_setup = true;
+                        }
                     }
-                }
-                ui.add_space(12.0);
-                Self::inset_frame().show(ui, |ui| {
-                    ui.label(egui::RichText::new("Try or notice this").strong());
-                    ui.label(step.try_it);
+                    match step.preview {
+                        TutorialPreview::DiscordPost => {
+                            ui.add_space(10.0);
+                            Self::render_discord_preview(ui);
+                        }
+                        TutorialPreview::DiscordCommands => {
+                            ui.add_space(10.0);
+                            Self::render_discord_commands(ui);
+                        }
+                        TutorialPreview::None => {}
+                    }
+                    if step.demo_data {
+                        ui.add_space(8.0);
+                        ui.colored_label(
+                            crate::theme::WARN,
+                            "DEMO DATA — temporary tutorial JSON, not your Celeste records",
+                        );
+                        if let Some(mode) = Self::tutorial_roster_mode(index) {
+                            ui.add_space(6.0);
+                            Self::inset_frame().show(ui, |ui| {
+                                ui.label(egui::RichText::new(mode.title()).strong());
+                                ui.label(mode.description());
+                                ui.label(
+                                    egui::RichText::new(
+                                        "With narration enabled, Celeste introduces the scene, pauses for the live example, plays the same local callout order plus the nuisance and mixed-character alert clips used during monitoring, then resumes the tour.",
+                                    )
+                                    .small()
+                                    .color(crate::theme::TEXT_MUTED),
+                                );
+                                if let Some((phase_step, phase)) = self.tutorial_scenario_phase {
+                                    if phase_step == index && self.tutorial_narration {
+                                        ui.colored_label(
+                                            crate::theme::INFO,
+                                            match phase {
+                                                TutorialScenarioPhase::WaitingForIntroduction => {
+                                                    "Narrator is introducing this example…"
+                                                }
+                                                TutorialScenarioPhase::PlayingExample => {
+                                                    "Example is playing — watch the roster and listen…"
+                                                }
+                                                TutorialScenarioPhase::WaitingForWrapUp => {
+                                                    "Example finished — narrator is continuing…"
+                                                }
+                                                TutorialScenarioPhase::Complete => {
+                                                    "Narrated example complete"
+                                                }
+                                            },
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    ui.add_space(12.0);
+                    Self::inset_frame().show(ui, |ui| {
+                        ui.label(egui::RichText::new("Try or notice this").strong());
+                        ui.label(step.try_it);
+                    });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Tour narration").strong());
+                    ui.add_enabled_ui(tts_available, |ui| {
+                        ui.checkbox(&mut narration_enabled, "Read each tour step aloud");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Voice:");
+                            Self::render_tts_voice_picker(
+                                ui,
+                                egui::Id::unique("guided-tour-voice"),
+                                &mut selected_voice,
+                                VoiceChoices { voices: &voices, hidden: &hidden_tts_voices },
+                                &mut self.tutorial_voice_search,
+                                190.0,
+                                Self::tutorial_voice_label,
+                            );
+                            test_voice = ui.button("Test voice").clicked();
+                            replay_step = ui
+                                .add_enabled(narration_enabled, egui::Button::new("Replay step"))
+                                .clicked();
+                        });
+                    });
+                    if !tts_available {
+                        ui.colored_label(
+                            crate::theme::WARN,
+                            "No supported local TTS engine was detected. The written tour remains available.",
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(
+                                "Narration uses this computer's audio output and is never sent to Discord.",
+                            )
+                            .small()
+                            .color(crate::theme::TEXT_MUTED),
+                        );
+                    }
+                    if let Some(notice) = &self.tutorial_tts_notice {
+                        ui.colored_label(crate::theme::WARN, notice);
+                    }
                 });
                 ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new("Tour narration").strong());
-                ui.add_enabled_ui(tts_available, |ui| {
-                    ui.checkbox(&mut narration_enabled, "Read each tour step aloud");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Voice:");
-                        Self::render_tts_voice_picker(
-                            ui,
-                            egui::Id::unique("guided-tour-voice"),
-                            &mut selected_voice,
-                            VoiceChoices { voices: &voices, hidden: &hidden_tts_voices },
-                            &mut self.tutorial_voice_search,
-                            190.0,
-                            Self::tutorial_voice_label,
-                        );
-                        test_voice = ui.button("Test voice").clicked();
-                        replay_step = ui
-                            .add_enabled(narration_enabled, egui::Button::new("Replay step"))
-                            .clicked();
-                    });
-                });
-                if !tts_available {
-                    ui.colored_label(
-                        crate::theme::WARN,
-                        "No supported local TTS engine was detected. The written tour remains available.",
-                    );
-                } else {
-                    ui.label(
-                        egui::RichText::new(
-                            "Narration uses this computer's audio output and is never sent to Discord.",
-                        )
-                        .small()
-                        .color(crate::theme::TEXT_MUTED),
-                    );
-                }
-                if let Some(notice) = &self.tutorial_tts_notice {
-                    ui.colored_label(crate::theme::WARN, notice);
-                }
-                ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     previous = ui
                         .add_enabled(has_previous, egui::Button::new("Back"))
@@ -7886,6 +8077,26 @@ impl CelesteApp {
         self.name_resolution_rx = Some(rx);
         self.name_resolution_progress = Some((target, 0, total, 0));
         self.set_name_resolution_notice(target, format!("Resolving 0 of {total} names…"));
+        // Groups VRChat said don't exist are asked about again, a few each
+        // start and different ones each day: it can be wrong, and a group
+        // can come back.
+        let recheck: std::collections::HashSet<String> = {
+            use std::hash::{Hash, Hasher};
+            let day = chrono::Utc::now().date_naive();
+            let mut removed: Vec<(u64, String)> = self
+                .watched_groups
+                .get_all()
+                .into_iter()
+                .filter(|group| target == NameResolutionTarget::WatchedGroups && group.is_removed())
+                .map(|group| {
+                    let mut hasher = std::hash::DefaultHasher::new();
+                    (day, &group.id).hash(&mut hasher);
+                    (hasher.finish(), group.id)
+                })
+                .collect();
+            removed.sort();
+            removed.into_iter().take(20).map(|(_, id)| id).collect()
+        };
         self.runtime_handle.spawn(async move {
             let Some(client) = slot.read().await.clone() else {
                 let _ = tx.send(NameResolution {
@@ -7921,7 +8132,11 @@ impl CelesteApp {
                         .get_group_cached(
                             &id,
                             false,
-                            celeste_vrchat::entity_cache::within_1_day(),
+                            if recheck.contains(&id) {
+                                celeste_vrchat::entity_cache::ALWAYS_FETCH
+                            } else {
+                                celeste_vrchat::entity_cache::within_1_day()
+                            },
                         )
                         .await
                     {
@@ -8021,8 +8236,8 @@ impl CelesteApp {
         };
         tracing::info!(
             "Checked {total} watched group names against VRChat: {missing} no longer exist{newly}. \
-             They are tagged REMOVED in watched_groups.json, and Celeste stops asking VRChat about \
-             them until the next cache clean-up (every 7 days by default), when it tries once more"
+             They are tagged REMOVED in watched_groups.json, and Celeste asks VRChat about \
+             a few of them again each time it starts"
         );
         // Said separately because it is a different kind of claim: the
         // line above is what this pass did, and this one is what the file
@@ -8167,6 +8382,10 @@ impl CelesteApp {
                 .default_width(620.0)
                 .default_height(440.0)
                 .open(&mut open)
+                // The list scrolls by itself unless there is no room for
+                // it below everything else.
+                .vscroll(ctx.content_rect().height() < 560.0)
+                .max_height((ctx.content_rect().height() - 80.0).max(120.0))
                 .show(ctx, |ui| {
                     ui.label(format!(
                         "Manage the IDs stored in {}. New entries use the default type and can be given messages, notes, tags, priorities, and other options through Celeste's Discord watched-list commands.",
@@ -8309,6 +8528,8 @@ impl CelesteApp {
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.vertical(|ui| {
+                                                // Room for Remove.
+                                                ui.set_max_width((ui.available_width() - 96.0).max(80.0));
                                                 ui.label(
                                                     egui::RichText::new(
                                                         headline,
@@ -8369,6 +8590,10 @@ impl CelesteApp {
                 .default_width(620.0)
                 .default_height(440.0)
                 .open(&mut open)
+                // The list scrolls by itself unless there is no room for
+                // it below everything else.
+                .vscroll(ctx.content_rect().height() < 560.0)
+                .max_height((ctx.content_rect().height() - 80.0).max(120.0))
                 .show(ctx, |ui| {
                     ui.label("When a player joins your configured group's live instance, Celeste can check their visible group memberships and automatically ban them from your group if one matches this list.");
                     ui.add_space(4.0);
@@ -8470,6 +8695,8 @@ impl CelesteApp {
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.vertical(|ui| {
+                                                // Room for Remove.
+                                                ui.set_max_width((ui.available_width() - 96.0).max(80.0));
                                                 ui.label(
                                                     egui::RichText::new(
                                                         group
@@ -8677,35 +8904,48 @@ impl CelesteApp {
                 return;
             }
         };
-        if target == self.data_dir {
-            self.settings_notice =
-                Some("That is already the data folder; nothing was moved.".to_string());
+        if let Some(problem) = celeste_core::paths::move_target_problem(&self.data_dir, &target) {
+            self.state.append_cli_output(&problem);
+            self.settings_notice = Some(problem);
             return;
         }
-        match celeste_core::paths::copy_data_dir(&self.data_dir, &target) {
-            Ok(copied) => {
-                let remembered = celeste_core::paths::remember_data_dir(&target);
-                let message = match remembered {
-                    Ok(()) => format!(
-                        "Copied {copied} item(s) to {}. Restart Celeste to use it. The old \
-                         folder is untouched at {} — delete it once the new one starts cleanly.",
-                        target.display(),
-                        self.data_dir.display()
-                    ),
-                    Err(error) => format!(
-                        "Copied {copied} item(s) to {}, but could not record it as the data \
-                         folder ({error}), so the next launch will use the old one.",
-                        target.display()
-                    ),
-                };
-                self.state.append_cli_output(&message);
-                self.settings_notice = Some(message);
-            }
-            Err(error) => {
-                let message = format!("Could not move the data folder: {error}");
-                self.state.append_cli_output(&message);
-                self.settings_notice = Some(message);
-            }
+        if ["CELESTE_HOME", "SCARLET_HOME"].iter().any(|key| std::env::var_os(key).is_some()) {
+            self.settings_notice = Some(
+                "Celeste was started with CELESTE_HOME, which decides the data folder. Change it there instead; nothing was moved."
+                    .to_string(),
+            );
+            return;
+        }
+        self.move_confirm = Some(target);
+    }
+
+    /// Asks in Celeste's own window: a native question needs `zenity` on
+    /// Linux, and without it the button would seem to do nothing.
+    fn move_confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.move_confirm.clone() else { return };
+        let (mut confirm, mut cancel) = (false, false);
+        Self::show_fitted(ctx, egui::Window::new("Move the data folder?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]), |ui| {
+                ui.label(format!(
+                    "Celeste will close, copy its data to\n{}\nand open again.\n\nThe old folder is left as it is at\n{}\nDelete it once you have seen the new one work.",
+                    target.display(),
+                    self.data_dir.display()
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    confirm = ui.button("Move and restart").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        if confirm {
+            celeste_core::paths::queue_move(&self.data_dir, &target);
+            self.state.append_cli_output("Restarting Celeste to move the data folder...");
+            self.process_controller.restart();
+        }
+        if confirm || cancel {
+            self.move_confirm = None;
         }
     }
 
@@ -8958,11 +9198,10 @@ impl CelesteApp {
             let days = pending.retention_days;
             let mut confirm = false;
             let mut cancel = false;
-            egui::Window::new("Confirm cache cleanup")
+            Self::show_fitted(ctx, egui::Window::new("Confirm cache cleanup")
                 .collapsible(false)
                 .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]), |ui| {
                     ui.label(format!(
                         "{count} disposable file(s) older than {days} day(s) will be permanently deleted."
                     ));
@@ -9534,30 +9773,36 @@ impl CelesteApp {
     }
 
     fn cli_tab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.heading("Command console");
-                ui.label(
-                    egui::RichText::new(
-                        "Run local Celeste maintenance commands and inspect their output.",
-                    )
-                    .small()
-                    .weak(),
-                );
+        // In a very low window the line to type in matters more.
+        if ui.available_height() >= 200.0 {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.heading("Command console");
+                    ui.label(
+                        egui::RichText::new(
+                            "Run local Celeste maintenance commands and inspect their output.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Clear output").clicked() {
+                        self.state.clear_cli_log();
+                    }
+                });
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Clear output").clicked() {
-                    self.state.clear_cli_log();
-                }
-            });
-        });
-        ui.add_space(8.0);
+            ui.add_space(8.0);
+        }
 
         let available_height = (ui.available_height() - 50.0).max(0.0);
         Self::inset_frame().show(ui, |ui| {
-            ui.set_min_height((available_height - 20.0).max(80.0));
+            // The frame's own margins and border come out of the space.
+            let height = (available_height - 26.0).max(24.0);
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(height);
             egui::ScrollArea::vertical()
-                .max_height(available_height.max(80.0))
+                .max_height(height)
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     self.state.with_cli_log(|lines| {
@@ -9632,19 +9877,26 @@ impl CelesteApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             "logout" => {
+                celeste_vrchat::client::set_signed_out(true);
+                if let Some(settings) = &self.settings {
+                    celeste_vrchat::client::clear_session(settings);
+                }
+                // Waited for, briefly: Celeste closes next, and a request
+                // left running would be dropped before it was sent.
                 let slot = self.vrchat_slot.clone();
-                let settings = self.settings.clone();
-                let state = self.state.clone();
-                self.runtime_handle.spawn(async move {
-                    let client = slot.read().await.clone();
-                    let result = match client { Some(client) => client.logout().await.map_err(|e| e.to_string()), None => Ok(()) };
-                    if let Some(settings) = settings { celeste_vrchat::client::clear_session(&settings); }
-                    *slot.write().await = None;
-                    match result {
-                        Ok(()) => { state.refresh_vrchat_api_status("VRChat: signed out"); state.append_cli_output("Logout success: true"); }
-                        Err(error) => state.append_cli_output(format!("[error] Logout failed: {error}")),
+                let result = self.runtime_handle.block_on(async move {
+                    let client = slot.write().await.take();
+                    match client {
+                        Some(client) => tokio::time::timeout(std::time::Duration::from_secs(5), client.logout())
+                            .await
+                            .map_or_else(|_| Err("VRChat did not answer in time".to_string()), |result| result.map_err(|error| error.to_string())),
+                        None => Ok(()),
                     }
                 });
+                match result {
+                    Ok(()) => tracing::info!("Signed out of VRChat; the saved session was cleared"),
+                    Err(error) => tracing::warn!("The saved VRChat session was cleared, but VRChat could not be told: {error}"),
+                }
                 // Java deliberately falls through from `logout` into
                 // `exit`, ensuring the next launch starts a fresh session.
                 self.exit_confirmed = true;
@@ -9801,6 +10053,7 @@ impl eframe::App for CelesteApp {
         self.sync_ui_scale(ctx);
         self.ensure_font_fallbacks(ctx);
         self.install_visual_style(ctx);
+        self.rescue_window(ctx, frame);
         self.persist_window_bounds(ctx);
 
         // `logic` has already started the shutdown for a queued restart;
@@ -9890,6 +10143,7 @@ impl eframe::App for CelesteApp {
             match outcome {
                 Some(crate::setup::SetupOutcome::JustFinished { .. }) => {
                     if let Some(client) = wizard_vrchat_client.clone() {
+                        celeste_vrchat::client::set_signed_out(false);
                         let slot = self.vrchat_slot.clone();
                         self.runtime_handle.spawn(async move {
                             *slot.write().await = Some(client);
@@ -9923,6 +10177,7 @@ impl eframe::App for CelesteApp {
                     // that client rather than logging in again from
                     // scratch (which could needlessly re-trigger 2FA).
                     Some(client) => {
+                        celeste_vrchat::client::set_signed_out(false);
                         let slot = self.vrchat_slot.clone();
                         self.runtime_handle.spawn(async move {
                             *slot.write().await = Some(client);
@@ -10153,8 +10408,12 @@ impl eframe::App for CelesteApp {
                             } else {
                                 label
                             };
-                            ui.label(egui::RichText::new(label).small().strong())
-                                .on_hover_text(instance.location.clone());
+                            // Leaves room for the warnings on the right.
+                            ui.scope(|ui| {
+                                ui.set_max_width((ui.available_width() - 190.0).max(60.0));
+                                ui.add(egui::Label::new(egui::RichText::new(&label).small().strong()).truncate())
+                                    .on_hover_text(format!("{label}\n{}", instance.location));
+                            });
                         }
                         None => {
                             ui.separator();
@@ -10174,7 +10433,7 @@ impl eframe::App for CelesteApp {
                         if let Some(stuck) = audit_stall {
                             ui.colored_label(crate::theme::WARN, "Moderation posts stalled")
                                 .on_hover_text(format!(
-                                    "Celeste has not completed a group audit poll for {}, so moderation events are not reaching Discord.\n\n                                     Common causes: the VRChat session expired, the bot lost the group-audit-view permission, or VRChat changed its API.\n\n                                     Nothing is lost — the audit cursor has not advanced, so Celeste catches up from where it stopped once this clears.",
+                                    "Celeste has not completed a group audit poll for {}, so moderation events are not reaching Discord.\n\nCommon causes: the VRChat session expired, the bot lost the group-audit-view permission, or VRChat changed its API.\n\nNothing is lost — the audit cursor has not advanced, so Celeste catches up from where it stopped once this clears.",
                                     format_stall(stuck)
                                 ));
                         }
@@ -10191,7 +10450,7 @@ impl eframe::App for CelesteApp {
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(
-                                    "A newer Celeste has been released. Click to open its release page.\n\n                                     Celeste does not download or install anything by itself.",
+                                    "A newer Celeste has been released. Click to open its release page.\n\nCeleste does not download or install anything by itself.",
                                 );
                             if response.clicked() {
                                 ui.ctx().open_url(egui::OpenUrl::same_tab(release.url.clone()));
@@ -10215,6 +10474,8 @@ impl eframe::App for CelesteApp {
         self.group_action_confirm_window(ctx);
         self.cache_cleanup_windows(ctx);
         self.settings_action_windows(ctx);
+        self.reset_confirm_window(ctx);
+        self.move_confirm_window(ctx);
         self.utility_windows(ctx);
 
         // Ctrl+F is where a moderator's hands already go to find someone.
@@ -10501,7 +10762,20 @@ fn system_font_paths_for(characters: &std::collections::BTreeSet<char>) -> Vec<P
     #[cfg(target_os = "linux")]
     {
         let mut found = Vec::new();
-        for character in characters.iter().take(16) {
+        // One question for each block of the alphabet that is missing, since
+        // a font has all of a block or none of it. Asking about the first
+        // sixteen characters instead left everything after those as boxes.
+        let mut asked = std::collections::BTreeSet::new();
+        for character in characters {
+            let block = match *character as u32 {
+                0x3400..=0x9FFF => 0x34,
+                0xAC00..=0xD7AF => 0xAC,
+                0x20000..=0x3FFFF => 0x200,
+                other => other >> 8,
+            };
+            if asked.len() == 40 || !asked.insert(block) {
+                continue;
+            }
             let pattern = format!("sans-serif:charset={:x}", *character as u32);
             let Ok(output) = std::process::Command::new("fc-match")
                 .args(["-f", "%{file}", &pattern])
@@ -10839,7 +11113,7 @@ pub fn run(
 /// are already stored, filling `slot` on success. Used whenever there's no
 /// freshly-authenticated client from the setup wizard to reuse (setup
 /// already completed in an earlier session, or the VRChat step was
-/// skipped) — see `celeste_vrchat::client::login_with_stored_credentials`
+/// skipped) — see `celeste_vrchat::client::login_until_answered`
 /// for what this can't do (no stored-TOTP-secret support, so an account
 /// requiring 2FA needs the interactive wizard instead).
 fn spawn_unattended_vrchat_login(
@@ -10852,7 +11126,7 @@ fn spawn_unattended_vrchat_login(
     )>,
 ) {
     runtime_handle.spawn(async move {
-        match celeste_vrchat::client::login_with_stored_credentials_detailed(&settings).await {
+        match celeste_vrchat::client::login_until_answered(&settings, &slot).await {
             celeste_vrchat::client::StoredLogin::LoggedIn(client) => {
                 *slot.write().await = Some(Arc::new(client));
             }
@@ -10863,13 +11137,27 @@ fn spawn_unattended_vrchat_login(
             celeste_vrchat::client::StoredLogin::RequiresTwoFactor { client, methods } => {
                 let _ = two_factor_tx.send((Arc::new(client), methods));
             }
-            celeste_vrchat::client::StoredLogin::Unavailable => {}
+            celeste_vrchat::client::StoredLogin::Unavailable
+            | celeste_vrchat::client::StoredLogin::TryLater => {}
         }
     });
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_window_left_on_a_missing_monitor_is_noticed() {
+        use super::title_bar_is_reachable as reachable;
+        let one = [(0, 0, 1920, 1080)];
+        let two = [(0, 0, 1920, 1080), (-1920, 0, 1920, 1080)];
+        assert!(reachable((100, 100, 600, 400), &one));
+        assert!(reachable((-1500, 100, 600, 400), &two));
+        assert!(!reachable((-1500, 100, 600, 400), &one));
+        assert!(!reachable((1900, 100, 600, 400), &one), "only a sliver");
+        assert!(!reachable((100, 1070, 600, 400), &one), "title bar below the edge");
+        assert!(reachable((0, -8, 1920, 1080), &one), "maximised on Windows");
+    }
+
     fn fonts_for(text: &str) -> Vec<&'static str> {
         windows_cjk_fonts_for(&text.chars().collect())
             .into_iter()

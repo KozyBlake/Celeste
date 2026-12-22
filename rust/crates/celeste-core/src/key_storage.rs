@@ -103,6 +103,17 @@ pub(crate) fn resolve_with(data_dir: &Path, vault_for: VaultFor<'_>, file_only: 
         };
     }
 
+    // A key file that is there but can't be read is not a missing one.
+    // Making a new key over it would lose every saved login for good.
+    if let Err(error) = std::fs::read_to_string(&key_file) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!(
+                "The key to your saved logins, {}, can't be read: {error}. Nothing has been changed.",
+                key_file.display()
+            ));
+        }
+    }
+
     // Step 1: the file, as it always was.
     let key = match read_key_file(&key_file) {
         Some(key) => key,

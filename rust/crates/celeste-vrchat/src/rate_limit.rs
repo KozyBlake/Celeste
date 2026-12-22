@@ -65,7 +65,7 @@ impl VrcRateLimiter {
             refill_per_ms: permits_per_second.max(0.0001) / 1000.0,
             bucket: Mutex::new(Bucket {
                 available: burst.max(1.0),
-                last_refill_ms: now_ms(),
+                last_refill_ms: steady_ms(),
                 backoff_until_ms: 0,
                 last_penalty_ms: 0,
             }),
@@ -81,7 +81,7 @@ impl VrcRateLimiter {
         loop {
             let wait = {
                 let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
-                let now = now_ms();
+                let now = steady_ms();
                 let until = bucket.backoff_until_ms;
                 if until > now {
                     Some(Duration::from_millis(
@@ -120,7 +120,7 @@ impl VrcRateLimiter {
             return;
         }
         let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
-        let now = now_ms();
+        let now = steady_ms();
         bucket.last_penalty_ms = now;
         let until = now + backoff.as_millis() as i64;
         if until > bucket.backoff_until_ms {
@@ -131,13 +131,22 @@ impl VrcRateLimiter {
     /// How much global backoff is left, zero when not backing off.
     pub fn backoff_remaining(&self) -> Duration {
         let bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
-        let remaining = bucket.backoff_until_ms - now_ms();
+        let remaining = bucket.backoff_until_ms - steady_ms();
         Duration::from_millis(remaining.max(0) as u64)
     }
 
     pub fn is_backing_off(&self) -> bool {
         !self.backoff_remaining().is_zero()
     }
+}
+
+/// Milliseconds on a clock that only goes forward. The computer's own can
+/// be set back, by an hour or five on a dual-boot machine at startup, and
+/// the bucket then refilled nothing until it had caught up again.
+fn steady_ms() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    // Never zero, which means "never" for the back-off below.
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as i64 + 1
 }
 
 fn now_ms() -> i64 {

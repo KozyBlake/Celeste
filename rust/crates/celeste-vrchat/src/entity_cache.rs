@@ -107,8 +107,8 @@ pub fn shared() -> Option<std::sync::Arc<EntityCaches>> {
 pub(crate) enum CacheDecision<T> {
     /// A cached value new enough for this call site's `min_epoch`.
     Hit(T),
-    /// The id is in the known-404 set: Java returns null without fetching,
-    /// and does so even when `min_epoch` is `ALWAYS_FETCH`.
+    /// The id is in the known-404 set, so it isn't fetched. Unlike Java,
+    /// `ALWAYS_FETCH` never gets this.
     Known404,
     /// Nothing usable cached; the caller should fetch.
     Miss,
@@ -129,7 +129,10 @@ where
     if let Some(value) = cache.get_min_epoch(id, min_epoch) {
         return CacheDecision::Hit(value);
     }
-    if cache.is_404(Some(id)) {
+    // Asking for the current answer means asking, even about something
+    // VRChat once said doesn't exist: one mistaken 404 for the group itself
+    // used to fail every permission check until the cache was cleaned.
+    if min_epoch != ALWAYS_FETCH && cache.is_404(Some(id)) {
         return CacheDecision::Known404;
     }
     CacheDecision::Miss

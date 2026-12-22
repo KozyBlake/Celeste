@@ -85,7 +85,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
     }
 
     let pages = super::paginate_on_lines(&lines.join("\n"), 2000);
-    super::send_pages(ctx, command, pages).await
+    super::send_pages_private(ctx, command, pages).await
 }
 
 fn linked_user_cache_age() -> i64 {

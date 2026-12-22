@@ -30,16 +30,19 @@
 // console so developers can still see startup failures while diagnosing them.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use celeste_core::settings::Settings;
 
 mod managed_supervisor;
 
-fn main() {
+/// The exit code says whether Celeste started, so whatever starts it (a
+/// service manager, a script) can tell a failure from a normal exit.
+fn main() -> ExitCode {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
     match result {
-        Ok(Ok(())) => {}
+        Ok(Ok(code)) => return code,
         Ok(Err(error)) => show_startup_failure(&format!("{error:#}")),
         Err(payload) => {
             let message = payload
@@ -49,6 +52,56 @@ fn main() {
                 .unwrap_or_else(|| "Celeste encountered an unknown panic.".to_string());
             show_startup_failure(&message);
         }
+    }
+    ExitCode::FAILURE
+}
+
+/// How long a new Celeste waits for the one before it to finish closing.
+const PREVIOUS_RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Tells the user why a second Celeste on the same data folder won't start.
+fn show_already_running(data_dir: &std::path::Path, headless: bool) {
+    let message = format!(
+        "Celeste is already running with the data folder {}.\n\nTwo at once would undo each other's saves. \
+         Close the other one first, or give this one its own folder with CELESTE_HOME.",
+        data_dir.display()
+    );
+    eprintln!("{message}");
+    if !headless {
+        let _ = celeste_ui::dialogs::info_message("Celeste is already running", message);
+    }
+}
+
+/// Waits until something asks Celeste to stop, and says what: Ctrl+C, a
+/// service manager or logout (`SIGTERM`), or a closed terminal (`SIGHUP`).
+async fn stop_requested() -> std::io::Result<&'static str> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        // Under `nohup` a closed terminal is meant to change nothing.
+        let mut hangup = if celeste_core::crash_signal::hangup_is_ignored() {
+            None
+        } else {
+            Some(signal(SignalKind::hangup())?)
+        };
+        let hung_up = async {
+            match hangup.as_mut() {
+                Some(hangup) => hangup.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        Ok(tokio::select! {
+            _ = interrupt.recv() => "Ctrl+C",
+            _ = terminate.recv() => "a request to stop (SIGTERM)",
+            _ = hung_up => "its terminal closing",
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok("Ctrl+C")
     }
 }
 
@@ -121,7 +174,7 @@ fn ensure_license_accepted(data_dir: &std::path::Path, headless: bool) -> bool {
     true
 }
 
-fn run() -> anyhow::Result<()> {
+fn run() -> anyhow::Result<ExitCode> {
     // A splash helper is the same executable on a deliberately tiny code
     // path. Keeping its eframe event loop in a separate process is reliable
     // on both Windows and Linux, where creating a splash event loop and then
@@ -129,7 +182,7 @@ fn run() -> anyhow::Result<()> {
     if let Some(status_file) = std::env::var_os(celeste_ui::splash::STATUS_ENV) {
         celeste_ui::splash::run(std::path::PathBuf::from(status_file))
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     let headless = celeste_ui::platform::is_headless();
@@ -144,6 +197,12 @@ fn run() -> anyhow::Result<()> {
     // ports that, and adds the "ask on a first run" step.
     let resolved = celeste_core::paths::resolve_data_dir();
     let data_dir = if headless {
+        if let Some(missing) = &resolved.missing_remembered {
+            anyhow::bail!(
+                "Celeste's data folder {} isn't there. Connect the drive it is on, or set CELESTE_HOME to the folder to use.",
+                missing.display()
+            );
+        }
         if matches!(resolved.source, celeste_core::paths::DataDirSource::Discovered) {
             // A discovered directory is Java Scarlet. Never open its
             // settings directly; GUI setup can import it additively, while
@@ -153,13 +212,28 @@ fn run() -> anyhow::Result<()> {
             resolved.path.clone()
         }
     } else {
-        celeste_ui::data_dir_prompt::choose_startup_data_dir(&resolved)
+        if resolved.missing_remembered.is_some() {
+            // Or it could cover the question.
+            startup_splash.finish();
+        }
+        let Some(chosen) = celeste_ui::data_dir_prompt::choose_startup_data_dir(&resolved)
+            .map_err(anyhow::Error::msg)?
+        else {
+            return Ok(ExitCode::FAILURE);
+        };
+        chosen
     };
     // Before anything is written: whatever Celeste creates from here on is
     // readable by this account only, and what an earlier version left
     // readable by others is closed up.
     celeste_core::file_privacy::private_by_default();
     std::fs::create_dir_all(&data_dir)?;
+    // Before any of the data is read or written.
+    if !celeste_core::run_lock::acquire(&data_dir, PREVIOUS_RUN_WAIT) {
+        startup_splash.finish();
+        show_already_running(&data_dir, headless);
+        return Ok(ExitCode::FAILURE);
+    }
     let tightened = celeste_core::file_privacy::tighten_existing(&data_dir);
 
     startup_splash.status("Opening logs and checking imports...");
@@ -191,7 +265,9 @@ fn run() -> anyhow::Result<()> {
     // run marker, no services. Declining ends the launch.
     startup_splash.status("Checking the licence agreement...");
     if !ensure_license_accepted(&data_dir, headless) {
-        return Ok(());
+        // Declining in the dialog is an answer; having nobody to ask is a
+        // start that failed.
+        return Ok(if headless { ExitCode::FAILURE } else { ExitCode::SUCCESS });
     }
 
     // The panic hook above covers a Rust panic. It cannot cover being
@@ -260,10 +336,16 @@ fn run() -> anyhow::Result<()> {
     // the logins and inviting them to be entered again into a store that
     // refuses to save. Stop here and say why.
     if let Some(reason) = settings.encrypted.locked_reason() {
+        if !celeste_core::key_storage::key_is_in_keyring(&data_dir) {
+            anyhow::bail!("{reason}");
+        }
         anyhow::bail!(
             "{reason}\n\nIf this computer has no keyring (a headless server, say), start Celeste with \
              CELESTE_KEY_STORAGE=file from a desktop session once to move the key back into a file."
         );
+    }
+    if let Some(notice) = settings.encrypted.damage_notice().filter(|_| !headless) {
+        let _ = celeste_ui::dialogs::info_message("Celeste saved logins", notice);
     }
     let renderer_preference =
         celeste_ui::platform::renderer_preference(&settings.graphics_renderer.get())
@@ -565,18 +647,45 @@ fn run() -> anyhow::Result<()> {
             let slot = shared.vrchat_client.clone();
             let settings = settings.clone();
             async move {
-                if let Some(client) = celeste_vrchat::client::login_with_stored_credentials(&settings).await {
-                    *slot.write().await = Some(Arc::new(client));
+                use celeste_vrchat::client::StoredLogin;
+                match celeste_vrchat::client::login_until_answered(&settings, &slot).await {
+                    StoredLogin::LoggedIn(client) => *slot.write().await = Some(Arc::new(client)),
+                    StoredLogin::RequiresTwoFactor { methods, .. } => tracing::warn!(
+                        "VRChat unattended login requires two-factor ({methods:?}); run Celeste with its UI to log in"
+                    ),
+                    StoredLogin::Unavailable | StoredLogin::TryLater => {}
                 }
             }
         });
         runtime.spawn(celeste_discord::client::connect_and_serve(discord_token, shared));
         runtime.block_on(async {
-            if let Err(error) = tokio::signal::ctrl_c().await {
-                tracing::error!(%error, "Failed to listen for Ctrl+C");
+            match stop_requested().await {
+                Ok(why) => tracing::info!("Stopping because of {why}"),
+                Err(error) => tracing::error!(%error, "Failed to listen for a request to stop"),
             }
         });
     } else {
+        // A logout, `kill`, or closing the terminal Celeste was started from
+        // ends it without the window closing, so nothing after the window
+        // runs: the last changes were lost and the next start reported a
+        // crash.
+        runtime.spawn({
+            let data = shutdown_data.clone();
+            let data_dir = shutdown_data_dir.clone();
+            async move {
+                match stop_requested().await {
+                    Ok(why) => {
+                        tracing::info!("Stopping because of {why}");
+                        data.save_all();
+                        if let Err(error) = celeste_core::self_crash::mark_exited(&data_dir) {
+                            tracing::debug!(%error, "Could not clear this run's marker");
+                        }
+                        celeste_core::crash_signal::exit_at_once(0);
+                    }
+                    Err(error) => tracing::warn!(%error, "Could not listen for a request to stop"),
+                }
+            }
+        });
         // Blocks this (real OS main) thread until the window closes. The
         // setup wizard, if it needs to run, shares this one
         // `eframe::run_native` call; Discord connects once the wizard
@@ -668,13 +777,26 @@ fn run() -> anyhow::Result<()> {
     // remaining process-local workers with Celeste itself.
     runtime.shutdown_timeout(std::time::Duration::from_secs(3));
 
+    // Everything is saved and nothing is running, so nothing can be missed.
+    match celeste_core::paths::run_queued_move() {
+        Some(Ok(copied)) => tracing::info!("Moved the data folder: {copied} file(s) copied"),
+        Some(Err(error)) => {
+            tracing::error!("Could not move the data folder: {error}");
+            let _ = celeste_ui::dialogs::error_message(
+                "Celeste - data folder",
+                format!("The data folder could not be moved: {error}.\n\nCeleste will carry on with the old one, which is unchanged."),
+            );
+        }
+        None => {}
+    }
+
     if let Some((next_renderer, reason)) = renderer_recovery {
         relaunch_with_renderer_recovery(next_renderer, &reason)?;
     } else if restart_requested {
         relaunch_current_process()?;
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn relaunch_current_process() -> anyhow::Result<()> {
@@ -684,6 +806,8 @@ fn relaunch_current_process() -> anyhow::Result<()> {
     command
         .env_remove(celeste_ui::platform::RENDERER_RECOVERY_ENV)
         .env_remove(celeste_ui::platform::RENDERER_RECOVERY_REASON_ENV);
+    // The next one can't have the data folder until this one lets go.
+    celeste_core::run_lock::release();
     command.spawn()?;
     Ok(())
 }
@@ -698,6 +822,8 @@ fn relaunch_with_renderer_recovery(renderer: &str, reason: &str) -> anyhow::Resu
             celeste_ui::platform::RENDERER_RECOVERY_REASON_ENV,
             reason.chars().take(2_000).collect::<String>(),
         );
+    // The next one can't have the data folder until this one lets go.
+    celeste_core::run_lock::release();
     command.spawn()?;
     Ok(())
 }
@@ -910,6 +1036,7 @@ fn spawn_vrchat_session_watchdog(
         loop {
             let current = slot.read().await.clone();
             let mut must_recover = false;
+            let signed_out = celeste_vrchat::client::signed_out;
 
             if let Some(client) = current.as_ref() {
                 session_was_established = true;
@@ -952,7 +1079,8 @@ fn spawn_vrchat_session_watchdog(
                 must_recover = true;
             }
 
-            if must_recover {
+            // Lost, not ended: whoever signed out meant it.
+            if must_recover && !signed_out() {
                 let now = std::time::Instant::now();
                 let retry_ready = last_recovery_attempt
                     .is_none_or(|last| now.duration_since(last) >= RECOVERY_RETRY);
@@ -992,7 +1120,8 @@ fn spawn_vrchat_session_watchdog(
                                 tracing::warn!("VRChat session recovery requires two-factor authentication; restart with the UI to enter a code");
                             }
                         }
-                        celeste_vrchat::client::StoredLogin::Unavailable => {
+                        celeste_vrchat::client::StoredLogin::Unavailable
+                        | celeste_vrchat::client::StoredLogin::TryLater => {
                             *slot.write().await = None;
                             ui_state.refresh_vrchat_api_status(
                                 "VRChat: reconnect failed; retrying in 10 minutes",

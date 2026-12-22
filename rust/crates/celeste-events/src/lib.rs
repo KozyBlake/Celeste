@@ -22,6 +22,6 @@ pub mod listener;
 
 pub use emitter::{
     AuditEmitter, AvatarSearch, NoAvatarSearch, NoopAuditEmitter, NoopTts, SearchedAvatar,
-    SpawnedFile, SpawnedProp, TtsSink,
+    PresentPlayer, SpawnedFile, SpawnedProp, TtsSink,
 };
 pub use listener::CelesteEventListener;

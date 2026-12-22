@@ -5,11 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Rust port of com.madgag.gif.fmsware (AnimatedGifEncoder/GifDecoder/LZWEncoder/NeuQuant)"
+description = "GIF to VRChat animated-emoji sprite sheet"
 
 [dependencies]
 thiserror.workspace = true
 image.workspace = true
-
-[dev-dependencies]
-base64.workspace = true

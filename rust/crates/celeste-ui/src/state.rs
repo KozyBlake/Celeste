@@ -415,6 +415,11 @@ impl CelesteUi for UiState {
             Some(player) => {
                 update(player);
                 inner.roster_revision = inner.roster_revision.wrapping_add(1);
+                drop(inner);
+                // The update may have been an advisory, which moves the row.
+                if !initial_preamble {
+                    UiState::fire_sort(self);
+                }
             }
             None => {
                 // Nothing to apply yet. Java queues the update; queueing a
@@ -422,7 +427,6 @@ impl CelesteUi for UiState {
                 // listener) re-applies after the join instead — see
                 // `player_join`'s pending replay for updates that arrive
                 // through the owned `UiState::player_update` path.
-                let _ = initial_preamble;
                 tracing::debug!(
                     "Ignored an update about {id} — they are not in the instance list, so they had already left"
                 );
@@ -462,6 +466,7 @@ impl CelesteUi for UiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use celeste_core::ui::NO_PRIORITY;
 
     fn at(secs: i64) -> NaiveDateTime {
         chrono::DateTime::from_timestamp(secs, 0).unwrap().naive_utc()
@@ -649,6 +654,29 @@ mod tests {
         assert!(state.tts_enabled());
         state.set_tts_enabled(false);
         assert!(!state.tts_enabled());
+    }
+
+    /// Checks finish after the rows are on screen (the sign-in can take a
+    /// while), and everyone with an advisory has to move up when they do.
+    #[test]
+    fn advisories_that_arrive_late_move_to_the_top() {
+        let state = UiState::new();
+        for (index, id) in ["usr_plain", "usr_new", "usr_silent", "usr_group", "usr_watched"].iter().enumerate() {
+            state.player_join(false, join(id, index as i32));
+            // The helper's own priority is not what is being tested.
+            state.player_update(true, id, |p| p.set_base_advisory(None, None, NO_PRIORITY));
+        }
+        let ui: &dyn CelesteUi = &state;
+        let green = Some((95, 200, 120));
+        let advise = |id: &str, text: &str, color, priority| {
+            ui.player_update(false, id, &mut |p| p.set_base_advisory(Some(text.to_string()), color, priority));
+        };
+        advise("usr_new", "New account: 2 days", None, NO_PRIORITY);
+        advise("usr_silent", "Quiet group", green, NO_PRIORITY);
+        advise("usr_group", "Moderator", green, 0);
+        advise("usr_watched", "Known ban evader", None, 500);
+        let order: Vec<String> = state.ordered_players().into_iter().map(|p| p.id).collect();
+        assert_eq!(order, ["usr_watched", "usr_group", "usr_silent", "usr_new", "usr_plain"]);
     }
 
     /// The window skips its per-player font scan while this reading stays

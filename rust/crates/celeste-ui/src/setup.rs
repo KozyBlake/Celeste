@@ -937,10 +937,9 @@ impl SetupWizard {
                     // docs) -- `.clear()` is the actual "remove this value"
                     // method. A transient `Request`/`UnexpectedShape` error
                     // isn't a credential problem, so those are left stored
-                    // (matching Java, which only reaches this branch for an
-                    // `ApiException` -- a different exception type entirely
-                    // for a network failure).
-                    if matches!(err, VrChatError::Api { .. }) {
+                    // -- and so are an outage or a rate limit, which are
+                    // answers from VRChat but not about the password.
+                    if err.is_unauthorized() {
                         self.vrchat_username_reg.clear();
                         self.vrchat_password_reg.clear();
                     }
@@ -1096,8 +1095,7 @@ impl SetupWizard {
                 // person substitutes is honest about that; inventing an
                 // id, or deriving one from a token they have not entered
                 // yet, would produce a link that silently fails.
-                let link = celeste_discord::setup_guide::invite_url(0)
-                    .replace("client_id=0", "client_id=CLIENT_ID");
+                let link = invite_link();
                 self.audio_settings_notice = Some(format!(
                     "Invite link copied. Replace CLIENT_ID with your application id from the Developer Portal.\n{link}"
                 ));
@@ -1473,6 +1471,9 @@ impl SetupWizard {
                 });
         });
 
+        if matches!(action, Action::CopyInviteLink) {
+            ctx.copy_text(invite_link());
+        }
         self.apply_action(action);
 
         if self.restart_for_import {
@@ -1501,6 +1502,12 @@ impl SetupWizard {
 }
 
 /// "Discord" / "VRChat" / "Discord and VRChat".
+/// The bot invite link, with the application id left for the person to fill
+/// in.
+fn invite_link() -> String {
+    celeste_discord::setup_guide::invite_url(0).replace("client_id=0", "client_id=CLIENT_ID")
+}
+
 fn join_words(words: &[&str]) -> String {
     match words {
         [] => String::new(),

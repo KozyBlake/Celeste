@@ -44,10 +44,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
     }
 
     match execute(ctx, &command.user.id.to_string(), command.member.as_deref(), target_id, true).await {
-        Ok(message) => command
-            .create_followup(&ctx.http, CreateInteractionResponseFollowup::new().content(message))
-            .await
-            .map(|_| ()),
+        Ok(message) => super::send_pages(ctx, command, vec![message]).await,
         Err(message) => super::reply_ephemeral(ctx, command, &message).await,
     }
 }

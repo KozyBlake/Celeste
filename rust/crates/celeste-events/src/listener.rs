@@ -54,11 +54,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::{Datelike, NaiveDateTime, TimeZone, Utc};
+use chrono::{Datelike, NaiveDateTime, Utc};
 use celeste_core::auto_ban_groups::{AutoBanGroup, AutoBanGroups};
 use celeste_core::bot_markers::BotMarkers;
 use celeste_core::data::CelesteData;
 use celeste_core::instance_roster::InstanceRoster;
+use celeste_core::misc_utils::log_time_to_utc;
 use celeste_core::pacer::Pacer;
 use celeste_core::pronoun_lists::PronounLists;
 use celeste_core::rejoin_pattern::RejoinTracker;
@@ -120,6 +121,8 @@ pub struct CelesteEventListener {
 
     client_user_display_name: Option<String>,
     client_user_id: Option<String>,
+    /// Whether this VRChat session's log has already said who is signed in.
+    authenticated_this_session: bool,
     client_location: Option<String>,
     client_location_prev: Option<String>,
     /// From the `Entering Room:` line that precedes each join.
@@ -135,12 +138,39 @@ pub struct CelesteEventListener {
     /// UI can be refilled after a re-add.
     display_name_to_avatar_bundle_info: HashMap<String, celeste_core::ui::AvatarBundleInfo>,
     user_id_to_joined: HashMap<String, chrono::DateTime<Utc>>,
-    /// Users who have left the current instance at least once — a later join
-    /// by one of them is a rejoin.
-    left_user_ids: HashSet<String>,
     prev_instance_user_ids: HashSet<String>,
-    /// Joins seen during catch-up whose checks still have to run.
-    deferred_checks: Vec<(String, String)>,
+    /// People whose checks still have to run, or run again.
+    deferred_checks: Vec<DeferredCheck>,
+    /// How often banning each person has failed here, to stop trying.
+    auto_ban_failures: HashMap<String, u32>,
+    /// This is said to be the group's instance and VRChat hasn't been asked.
+    group_unconfirmed: bool,
+    /// Discord's live player list still has to be told who was here already.
+    player_list_due: bool,
+    /// Whether a VRChat client is running; replaced in tests.
+    vrchat_running: fn() -> bool,
+    /// Avatar names on their way to the avatar databases, and the answers.
+    analysis_requests: Option<tokio::sync::mpsc::UnboundedSender<celeste_core::versioned_file::VersionedFile>>,
+    analysis_answers: (
+        tokio::sync::mpsc::UnboundedSender<AnalysisAnswer>,
+        Option<tokio::sync::mpsc::UnboundedReceiver<AnalysisAnswer>>,
+    ),
+    /// Bundles already asked about this VRChat session.
+    analyses_asked: HashSet<String>,
+    /// Bundles named in the part of the log being caught up on.
+    catch_up_analyses: Vec<celeste_core::versioned_file::VersionedFile>,
+    /// What VRChat said about each avatar, by name. It asks about a bundle
+    /// once and often before the wearer has joined, so the answer has to
+    /// outlast that moment. `None` for a name that more than one avatar has.
+    avatar_info_by_name: HashMap<String, Option<celeste_core::ui::AvatarBundleInfo>>,
+    /// People whose avatar VRChat's log has said nothing about yet, and when
+    /// to ask the databases instead.
+    ratings_due: Vec<(std::time::Instant, AvatarRequest)>,
+    avatar_requests: Option<tokio::sync::mpsc::UnboundedSender<AvatarRequest>>,
+    avatar_answers: (
+        tokio::sync::mpsc::UnboundedSender<AvatarAnswer>,
+        Option<tokio::sync::mpsc::UnboundedReceiver<AvatarAnswer>>,
+    ),
 
     roster: InstanceRoster,
     is_tailer_live: bool,
@@ -190,6 +220,177 @@ pub struct CelesteEventListener {
 const VRCHAT_API_LOGGING_FLAGS: &str = "--enable-sdk-log-levels --enable-udon-debug-logging --enable-verbose-logging";
 const VRCHAT_API_LOGGING_LEVELS: &str = "--log-debug-levels=API;All;Always;AssetBundleDownloadManager;ContentCreator;Errors;NetworkData;NetworkProcessing;NetworkTransport;Warnings";
 
+/// Why someone is waiting for the join checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckReason {
+    /// They were in the instance before Celeste was following it.
+    AlreadyHere,
+    /// Their groups could not be read when they joined.
+    GroupsUnread,
+    /// They should have been banned, and it failed.
+    BanFailed,
+}
+
+/// What a check of somebody already in the table says out loud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Speech {
+    Nothing,
+    /// Everything a join would.
+    Everything,
+    /// Only what wasn't known when they joined and was called out then.
+    Groups,
+}
+
+impl CheckReason {
+    fn speech(self) -> Speech {
+        match self {
+            CheckReason::AlreadyHere => Speech::Everything,
+            CheckReason::GroupsUnread => Speech::Groups,
+            CheckReason::BanFailed => Speech::Nothing,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DeferredCheck {
+    user_id: String,
+    display_name: String,
+    reason: CheckReason,
+    attempts: u32,
+}
+
+/// How often a check that keeps failing is tried, ten seconds apart.
+const MAX_CHECK_ATTEMPTS: u32 = 12;
+const MAX_BAN_ATTEMPTS: u32 = 5;
+
+/// An avatar name to look up. The databases are other people's websites and
+/// can take half a minute to give up on, so this never happens in line with
+/// the log: joins, alerts and automatic bans used to wait behind it.
+#[derive(Debug, Clone)]
+struct AvatarRequest {
+    display_name: String,
+    user_id: String,
+    avatar_name: String,
+    timestamp: NaiveDateTime,
+    location: String,
+    /// Check it against the watched avatars and post it to Discord.
+    check: bool,
+    /// Work out its performance rating for the table.
+    rate: bool,
+}
+
+struct AvatarAnswer {
+    request: AvatarRequest,
+    ids: Vec<String>,
+    rating: AvatarRating,
+}
+
+enum AvatarRating {
+    Unknown,
+    Known(celeste_core::ui::AvatarBundleInfo),
+    /// Why there is none.
+    Unavailable(String),
+}
+
+/// Answers avatar lookups one at a time, in the order they were asked, so
+/// what is posted about somebody stays in order too.
+async fn look_up_avatars(
+    mut requests: tokio::sync::mpsc::UnboundedReceiver<AvatarRequest>,
+    answers: tokio::sync::mpsc::UnboundedSender<AvatarAnswer>,
+    avatar_search: Arc<dyn crate::emitter::AvatarSearch>,
+    vrchat: SharedVrChat,
+) {
+    while let Some(request) = requests.recv().await {
+        let found = avatar_search.search_by_name(&request.avatar_name).await;
+        let rating = if request.rate {
+            let client = vrchat.read().await.clone();
+            rate_avatar(client, &found, &request.avatar_name).await
+        } else {
+            AvatarRating::Unknown
+        };
+        let mut seen = HashSet::new();
+        let ids = found.into_iter().map(|avatar| avatar.id).filter(|id| seen.insert(id.clone())).collect();
+        if answers.send(AvatarAnswer { request, ids, rating }).is_err() {
+            return;
+        }
+    }
+}
+
+/// How long VRChat's own answer about an avatar is waited for before the
+/// databases are asked instead.
+const EXACT_RATING_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Avatar ratings remembered by name, so one long VRChat session can't grow
+/// the list without end.
+const MAX_REMEMBERED_AVATARS: usize = 4_000;
+
+/// What VRChat says about one avatar bundle it loaded.
+struct AnalysisAnswer {
+    file: celeste_core::versioned_file::VersionedFile,
+    /// The avatar's name and details; `None` when they could not be read.
+    found: Option<(String, celeste_core::ui::AvatarBundleInfo)>,
+}
+
+/// Reads the avatar bundles VRChat's log names. Celeste follows the log
+/// before it has signed in, so this waits for that: everyone's rating used
+/// to be thrown away when Celeste was started in the middle of an instance.
+async fn look_up_analyses(
+    mut requests: tokio::sync::mpsc::UnboundedReceiver<celeste_core::versioned_file::VersionedFile>,
+    answers: tokio::sync::mpsc::UnboundedSender<AnalysisAnswer>,
+    vrchat: SharedVrChat,
+) {
+    while let Some(file) = requests.recv().await {
+        let client = loop {
+            if let Some(client) = vrchat.read().await.clone() {
+                break client;
+            }
+            if answers.is_closed() || requests.is_closed() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        };
+        let found = read_analysis(&client, &file).await;
+        if answers.send(AnalysisAnswer { file, found }).is_err() {
+            return;
+        }
+    }
+}
+
+/// Resolves the bundle's file, whose name holds the avatar's
+/// (`Avatar - <name> - Asset bundle - ...`), and its performance rating.
+async fn read_analysis(
+    client: &VrChatClient,
+    versioned: &celeste_core::versioned_file::VersionedFile,
+) -> Option<(String, celeste_core::ui::AvatarBundleInfo)> {
+    let file = match client.get_file(&versioned.id).await {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!("Analysis: file lookup failed for {versioned}: {err}");
+            return None;
+        }
+    };
+    let Some(name) = file.name else {
+        tracing::warn!("Analysis: file.name was null for {versioned}");
+        return None;
+    };
+    let after_prefix = name.strip_prefix("Avatar - ")?;
+    let avatar_name = after_prefix[..after_prefix.rfind(" - Asset bundle - ")?].to_string();
+    let performance = client
+        .get_file_analysis(versioned)
+        .await
+        .ok()
+        .and_then(|analysis| analysis.performance_rating)
+        .unwrap_or_else(|| "Unknown".to_string());
+    let info = celeste_core::ui::AvatarBundleInfo {
+        file_id: Some(versioned.id.clone()),
+        file_name: Some(name),
+        performance_rating: Some(performance),
+        owner_id: file.owner_id,
+        // The exact path has no avatar id to offer; see the field docs.
+        avatar_id: None,
+    };
+    Some((avatar_name, info))
+}
+
 /// What one run of the join checks produced.
 #[derive(Debug)]
 struct CheckOutcome {
@@ -214,6 +415,8 @@ struct CheckOutcome {
     auto_ban_exempt: Option<String>,
     /// How many groups the account shows, when they could be read.
     group_count: Option<usize>,
+    /// Their groups could not be read, and may be if asked again.
+    groups_unread: bool,
 }
 
 /// What the join check learned about someone, kept until they leave so a
@@ -257,6 +460,13 @@ fn describe_brief_visit(facts: &JoinFacts, seconds: i64, avatar: Option<&str>) -
         parts.push(format!("wearing {avatar}"));
     }
     parts.join(", ")
+}
+
+/// Why somebody's groups are not known.
+struct GroupsUnread {
+    ask_again: bool,
+    /// VRChat was asked, rather than there being no session to ask with.
+    asked: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -349,6 +559,7 @@ impl CheckOutcome {
             auto_ban_matches: Vec::new(),
             auto_ban_exempt: None,
             group_count: None,
+            groups_unread: false,
         }
     }
 }
@@ -359,6 +570,7 @@ impl CelesteEventListener {
             deps,
             client_user_display_name: None,
             client_user_id: None,
+            authenticated_this_session: false,
             client_location: None,
             client_location_prev: None,
             pending_world_name: None,
@@ -369,10 +581,27 @@ impl CelesteEventListener {
             avatar_name_to_display_names: HashMap::new(),
             display_name_to_avatar_bundle_info: HashMap::new(),
             user_id_to_joined: HashMap::new(),
-            left_user_ids: HashSet::new(),
             prev_instance_user_ids: HashSet::new(),
             log_untrusted: false,
             deferred_checks: Vec::new(),
+            auto_ban_failures: HashMap::new(),
+            group_unconfirmed: false,
+            player_list_due: false,
+            vrchat_running: celeste_vrchat::launch::any_client_running,
+            analysis_requests: None,
+            analysis_answers: {
+                let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+                (sender, Some(receiver))
+            },
+            analyses_asked: HashSet::new(),
+            catch_up_analyses: Vec::new(),
+            avatar_info_by_name: HashMap::new(),
+            ratings_due: Vec::new(),
+            avatar_requests: None,
+            avatar_answers: {
+                let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+                (sender, Some(receiver))
+            },
             roster: InstanceRoster::new(),
             is_tailer_live: false,
             has_tailer_caught_up: false,
@@ -418,7 +647,7 @@ impl CelesteEventListener {
     /// Entry point: one [`TailerEvent`] from the log tailer.
     pub async fn handle(&mut self, event: TailerEvent) {
         match event {
-            TailerEvent::Init { file } => self.log_init(&file),
+            TailerEvent::Init { file } => self.log_init(&file).await,
             TailerEvent::CatchUp { file } => self.log_catch_up(file.as_deref()).await,
             TailerEvent::Entry(entry) => self.handle_entry(entry).await,
             TailerEvent::WentSilent => self.log_went_silent(),
@@ -464,7 +693,7 @@ impl CelesteEventListener {
     }
 
     /// Port of `log_init`.
-    fn log_init(&mut self, file: &std::path::Path) {
+    async fn log_init(&mut self, file: &std::path::Path) {
         // A new log file means VRChat started again, so whatever session
         // Celeste was tailing has ended. If it never wrote a quit line, it
         // did not end on purpose.
@@ -476,11 +705,20 @@ impl CelesteEventListener {
             self.deps.ui.report_vrchat_crash(report);
         }
         self.crash_watch = celeste_core::crash_watch::CrashWatch::new();
+        // A client that crashed never said it left. Everyone it could see
+        // used to stay "present" and be counted into the next instance.
+        if self.client_location.is_some() {
+            self.log_user_left(false).await;
+        }
         self.is_tailer_live = false;
+        self.authenticated_this_session = false;
         // New VRChat log file = new VRChat session: re-evaluate whether this
         // session was launched with API debug logging.
         self.seen_api_log_lines = false;
         self.live_avatar_switches_without_api_log = 0;
+        self.analyses_asked.clear();
+        self.catch_up_analyses.clear();
+        self.avatar_info_by_name.clear();
         tracing::debug!("Started reading VRChat's log at {}", file.display());
     }
 
@@ -511,6 +749,8 @@ impl CelesteEventListener {
         self.is_tailer_live = true;
         self.crash_watch.went_live();
         self.roster.flush();
+        self.player_list_due = true;
+        self.confirm_group_instance().await;
         self.run_deferred_checks().await;
         self.deps.ui.fire_sort();
         // Celeste often starts mid-session: players already present had
@@ -522,8 +762,26 @@ impl CelesteEventListener {
 
     async fn handle_entry(&mut self, entry: LogEvent) {
         let LogEvent { preamble, timestamp, kind } = entry;
+        if !preamble {
+            self.confirm_group_instance().await;
+        }
         match kind {
             LogEventKind::UserAuthenticated { display_name, user_id } => {
+                // VRChat writes this while signing in, before any world is
+                // loaded. A world's scripts can write the same line, and
+                // believing it would make somebody else "you": that person
+                // then skips the checks Celeste doesn't run on your own
+                // account.
+                if self.authenticated_this_session
+                    && self.client_location.is_some()
+                    && self.client_user_id.as_deref() != Some(user_id.as_str())
+                {
+                    tracing::warn!(
+                        "Ignored a VRChat log line saying {display_name} ({user_id}) is signed in here: nobody can sign in while in an instance, so the world is most likely writing it"
+                    );
+                    return;
+                }
+                self.authenticated_this_session = true;
                 self.client_user_display_name = Some(display_name);
                 self.client_user_id = Some(user_id);
             }
@@ -584,6 +842,7 @@ impl CelesteEventListener {
         self.display_name_to_avatar_name.clear();
         self.avatar_name_to_display_names.clear();
         self.display_name_to_avatar_bundle_info.clear();
+        self.ratings_due.clear();
         // Say that the clean-exit marker was seen, not just that VRChat
         // closed. Crash detection keys on the *absence* of this line, so
         // a correct quiet exit and a check that never ran look identical
@@ -598,6 +857,10 @@ impl CelesteEventListener {
 
     /// Port of `log_userJoined`.
     async fn log_user_joined(&mut self, preamble: bool, timestamp: NaiveDateTime, location: String) {
+        // Joining is leaving, whether or not VRChat logged it.
+        if self.client_location.is_some() {
+            self.log_user_left(preamble).await;
+        }
         let last_joined = self.deps.settings.last_instance_joined.get_or_null();
         if preamble {
             if last_joined.is_none_or(|previous| previous < timestamp) {
@@ -611,24 +874,7 @@ impl CelesteEventListener {
             Some(group_id) => location.contains(&format!("~group({group_id})")),
             None => false,
         };
-        // The line saying so may be fake: a world's scripts can write lines
-        // that look exactly like VRChat's, and one naming your group would
-        // otherwise post that world's joins and leaves to your Discord as
-        // if they happened in your instance. VRChat's servers know whether
-        // the instance is really your group's. Only a live join is checked;
-        // catch-up replays history that has already happened.
-        if !preamble && self.is_in_group_instance {
-            if let (Some(group_id), Some(client)) = (self.group_id(), self.vrchat().await) {
-                if !group_instance_confirmed(&client, &location, &group_id).await {
-                    self.is_in_group_instance = false;
-                    let message = format!(
-                        "The VRChat log says you joined your group's instance {location}, but VRChat says no such instance of your group exists. The world may be writing fake lines; nothing from this instance will be posted to Discord or kept as your group's."
-                    );
-                    tracing::error!("{message}");
-                    self.deps.ui.append_cli_output(&message);
-                }
-            }
-        }
+        self.group_unconfirmed = self.is_in_group_instance;
         self.is_same_as_previous_instance = self.client_location_prev.as_deref() == Some(location.as_str());
 
         // Always clear the table when joining any world — this covers both
@@ -643,8 +889,8 @@ impl CelesteEventListener {
         self.client_location = Some(location.clone());
         self.user_id_to_joined.clear();
         self.user_ids_join_order.clear();
-        self.left_user_ids.clear();
         self.auto_ban_attempted.clear();
+        self.auto_ban_failures.clear();
         self.log_untrusted = false;
         self.rejoins.reset();
         self.join_facts.clear();
@@ -659,6 +905,59 @@ impl CelesteEventListener {
             Some(world) => format!("Joined instance: {world} ({location})"),
             None => format!("Joined instance: {location}"),
         });
+        if !preamble {
+            self.confirm_group_instance().await;
+        }
+    }
+
+    /// Asks VRChat, once, whether this really is the group's instance.
+    ///
+    /// The line saying so may be fake: a world's scripts can write lines
+    /// that look exactly like VRChat's, and one naming your group would
+    /// otherwise post that world's joins and leaves to your Discord as if
+    /// they happened in your instance. VRChat's servers know. History is
+    /// left alone, but the instance it ends in is asked about, as soon as
+    /// there is a VRChat session to ask with.
+    async fn confirm_group_instance(&mut self) {
+        if !self.group_unconfirmed {
+            return;
+        }
+        let (Some(group_id), Some(client), Some(location)) =
+            (self.group_id(), self.vrchat().await, self.client_location.clone())
+        else {
+            return;
+        };
+        self.group_unconfirmed = false;
+        if !group_instance_confirmed(&client, &location, &group_id).await {
+            self.is_in_group_instance = false;
+            if let Some(mut instance) = self.deps.ui.current_instance() {
+                instance.is_group_instance = false;
+                self.deps.ui.set_instance(Some(instance));
+            }
+            let message = format!(
+                "The VRChat log says you joined your group's instance {location}, but VRChat says no such instance of your group exists. The world may be writing fake lines; nothing from this instance will be posted to Discord or kept as your group's."
+            );
+            tracing::error!("{message}");
+            self.deps.ui.append_cli_output(&message);
+            return;
+        }
+        if std::mem::take(&mut self.player_list_due) {
+            let players: Vec<_> = self
+                .roster
+                .present_user_ids()
+                .into_iter()
+                .map(|user_id| {
+                    let display_name = self.roster.display_name_or(&user_id, &user_id);
+                    crate::emitter::PresentPlayer {
+                        joined: self.user_id_to_joined.get(&user_id).copied().unwrap_or_else(Utc::now),
+                        avatar_name: self.display_name_to_avatar_name.get(&display_name).cloned(),
+                        display_name,
+                        user_id,
+                    }
+                })
+                .collect();
+            self.deps.emitter.emit_players_present(&location, &players).await;
+        }
     }
 
     /// Port of `log_userLeft`.
@@ -666,6 +965,8 @@ impl CelesteEventListener {
         self.prev_instance_user_ids = self.roster.present_user_ids().into_iter().collect();
         self.client_location_prev = self.client_location.take();
         self.is_in_group_instance = false;
+        self.group_unconfirmed = false;
+        self.player_list_due = false;
         // Everyone is gone once we have left, whether or not VRChat logged a
         // leave for each of them; it often doesn't after a disconnect,
         // crash or kick. Only queued updates used to be dropped, so those
@@ -681,11 +982,13 @@ impl CelesteEventListener {
             .retain(|_, user_id| previous.contains(user_id));
         self.deferred_checks.clear();
         self.auto_ban_attempted.clear();
+        self.auto_ban_failures.clear();
         // The avatar state belongs to people who are no longer around. The
         // next instance's `Switching` lines rebuild it.
         self.display_name_to_avatar_name.clear();
         self.avatar_name_to_display_names.clear();
         self.display_name_to_avatar_bundle_info.clear();
+        self.ratings_due.clear();
         // Clear as soon as the local client leaves — stale players from the
         // previous instance shouldn't linger while between worlds.
         if !preamble {
@@ -704,7 +1007,7 @@ impl CelesteEventListener {
         user_id: String,
     ) {
         let avatar_name = self.display_name_to_avatar_name.get(&display_name).cloned();
-        let joined_utc = Utc.from_utc_datetime(&timestamp);
+        let joined_utc = log_time_to_utc(timestamp);
         if !self.user_ids_join_order.contains(&user_id) {
             self.user_ids_join_order.push(user_id.clone());
         }
@@ -715,9 +1018,6 @@ impl CelesteEventListener {
             self.rejoins.record_join(&user_id, timestamp);
         }
         let is_rejoin_from_prev = self.prev_instance_user_ids.remove(&user_id) && self.is_same_as_previous_instance;
-        // Rejoin of the current instance: this user has left it at least
-        // once already this session.
-        let rejoined_instance = self.left_user_ids.contains(&user_id);
         self.display_name_to_user_id.insert(display_name.clone(), user_id.clone());
 
         let present_after = self.roster.present_count() + usize::from(!self.roster.is_present(&user_id));
@@ -744,9 +1044,9 @@ impl CelesteEventListener {
             join.is_rejoin_from_prev = is_rejoin_from_prev;
             join.avatar_name = avatar_name.clone();
             self.roster.join(&user_id, &display_name, true, move || ui.player_join(true, join));
-            self.deferred_checks.push((user_id.clone(), display_name.clone()));
+            self.defer_check(&user_id, &display_name, CheckReason::AlreadyHere, 0);
         } else {
-            let outcome = self.check_player(false, &display_name, &user_id, rejoined_instance).await;
+            let outcome = self.check_player(None, &display_name, &user_id).await;
             self.join_facts.insert(
                 user_id.clone(),
                 JoinFacts {
@@ -776,6 +1076,9 @@ impl CelesteEventListener {
                 // it was inserted and stays there.
                 ui.fire_sort();
             });
+            if outcome.groups_unread {
+                self.defer_check(&user_id, &display_name, CheckReason::GroupsUnread, 0);
+            }
             self.enforce_auto_ban(
                 &display_name,
                 &user_id,
@@ -813,9 +1116,12 @@ impl CelesteEventListener {
                     None,
                 );
             }
-            if let Some(avatar) = avatar_name.clone() {
-                self.switch_player_avatar(preamble, timestamp, &display_name, &user_id, &avatar).await;
-            }
+        }
+        // VRChat names the avatar before it announces the join, so for most
+        // people this is the first chance to rate it.
+        if let (false, Some(avatar)) = (preamble, avatar_name) {
+            let check = self.is_in_group_instance;
+            self.request_avatar(timestamp, &display_name, &user_id, &avatar, check, true).await;
         }
     }
 
@@ -828,9 +1134,6 @@ impl CelesteEventListener {
         user_id: String,
     ) {
         self.user_ids_join_order.retain(|id| id != &user_id);
-        if !user_id.is_empty() {
-            self.left_user_ids.insert(user_id.clone());
-        }
 
         // Harvesting bots join, record who is present and what they are
         // wearing, and leave again, on the order of a minute. That shape
@@ -881,7 +1184,7 @@ impl CelesteEventListener {
         let facts = self.join_facts.remove(&user_id);
         if !preamble && self.client_user_id.as_deref() != Some(user_id.as_str()) {
             if let (Some(facts), Some(joined)) = (facts, self.user_id_to_joined.get(&user_id).copied()) {
-                let seconds = (Utc.from_utc_datetime(&timestamp) - joined).num_seconds().max(0);
+                let seconds = (log_time_to_utc(timestamp) - joined).num_seconds().max(0);
                 let threshold = i64::from(self.deps.settings.brief_visit_seconds.get());
                 if is_brief_visit(facts.trust_rank, seconds, threshold) {
                     let avatar = self.display_name_to_avatar_name.get(&display_name).cloned();
@@ -935,7 +1238,7 @@ impl CelesteEventListener {
 
         if !preamble && self.is_in_group_instance {
             let location = self.client_location.clone().unwrap_or_default();
-            let left_utc = Utc.from_utc_datetime(&timestamp);
+            let left_utc = log_time_to_utc(timestamp);
             self.deps.emitter.emit_user_leave(timestamp, &location, &user_id, &display_name).await;
             self.deps.data.custom_event_new(
                 audit_type::USER_LEAVE,
@@ -1006,7 +1309,7 @@ impl CelesteEventListener {
                 tracing::warn!(
                     "VRChat is not logging API requests this session; avatar statuses are using the API fallback \
                      (avatar-database name lookup), which can miss private or ambiguous avatars. For exact \
-                     statuses, launch VRChat through KozyBlake/Scarlet or add these Steam launch options: {} {}",
+                     statuses, launch VRChat through Celeste or add these Steam launch options: {} {}",
                     VRCHAT_API_LOGGING_FLAGS,
                     VRCHAT_API_LOGGING_LEVELS
                 );
@@ -1015,10 +1318,15 @@ impl CelesteEventListener {
         }
 
         let user_id = self.display_name_to_user_id.get(&display_name).cloned();
-        // A player who has left keeps their last-known avatar, but avatar
-        // *changes* after they leave must not be tracked.
+        // Somebody known but not here is either coming back -- VRChat names
+        // the avatar before it announces the join -- or has left. Remember
+        // the name for the join, and leave the row alone: a player who has
+        // left keeps their last-known avatar. Dropping it here left the
+        // avatar of everyone who came back, and your own in every new
+        // instance, as unknown.
         if let Some(id) = &user_id {
             if !self.is_player_present(id) {
+                self.set_player_avatar(&display_name, Some(&avatar_display_name));
                 return;
             }
         }
@@ -1049,10 +1357,8 @@ impl CelesteEventListener {
                 // the configured group's, so hydration is deliberately not
                 // gated on `is_in_group_instance` (Java says the same in
                 // `maybeHydrateAvatarInfo`'s docs).
-                self.hydrate_avatar_info_from_search(&display_name, &id, &avatar_display_name).await;
-                if self.is_in_group_instance {
-                    self.switch_player_avatar(preamble, timestamp, &display_name, &id, &avatar_display_name).await;
-                }
+                let check = self.is_in_group_instance;
+                self.request_avatar(timestamp, &display_name, &id, &avatar_display_name, check, true).await;
             }
         }
     }
@@ -1087,6 +1393,136 @@ impl CelesteEventListener {
             .insert(display_name.to_string());
     }
 
+    /// Sends an avatar name off to be looked up, if anything wants the
+    /// answer; [`Self::avatar_answered`] deals with it.
+    async fn request_avatar(
+        &mut self,
+        timestamp: NaiveDateTime,
+        display_name: &str,
+        user_id: &str,
+        avatar_name: &str,
+        check: bool,
+        rate: bool,
+    ) {
+        let advisory = celeste_core::features::watched_avatars_enabled()
+            && self.deps.settings.advisory_show_watched_avatars.get();
+        let check = check && (advisory || self.deps.emitter.is_emitting(audit_type::USER_AVATAR).await);
+        let mut rate = rate
+            && !self.display_name_to_avatar_bundle_info.contains_key(display_name)
+            && self.is_player_present(user_id);
+        if rate {
+            if let Some(Some(info)) = self.avatar_info_by_name.get(avatar_name).cloned() {
+                self.show_avatar_info(display_name, user_id, avatar_name, &info);
+                rate = false;
+            }
+        }
+        let request = AvatarRequest {
+            display_name: display_name.to_string(),
+            user_id: user_id.to_string(),
+            avatar_name: avatar_name.to_string(),
+            timestamp,
+            location: self.client_location.clone().unwrap_or_default(),
+            check,
+            rate,
+        };
+        // With `[API]` lines in the log VRChat usually names the exact
+        // bundle itself; the databases are only for when it doesn't.
+        if rate && self.seen_api_log_lines {
+            self.ratings_due.retain(|(_, waiting)| waiting.user_id != user_id);
+            let later = AvatarRequest { check: false, ..request.clone() };
+            self.ratings_due.push((std::time::Instant::now() + EXACT_RATING_WAIT, later));
+            rate = false;
+        }
+        if check || rate {
+            self.send_avatar_request(AvatarRequest { rate, ..request });
+        }
+    }
+
+    /// Asks the databases about the people VRChat's log never explained.
+    fn send_due_ratings(&mut self) {
+        let now = std::time::Instant::now();
+        let (due, waiting): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.ratings_due).into_iter().partition(|(at, _)| *at <= now);
+        self.ratings_due = waiting;
+        for (_, request) in due {
+            if self.still_wearing(&request) && !self.display_name_to_avatar_bundle_info.contains_key(&request.display_name) {
+                self.send_avatar_request(request);
+            }
+        }
+    }
+
+    /// Whether they are still here in the avatar that was asked about.
+    fn still_wearing(&self, request: &AvatarRequest) -> bool {
+        self.is_player_present(&request.user_id)
+            && self.client_location.as_deref() == Some(request.location.as_str())
+            && self.display_name_to_avatar_name.get(&request.display_name) == Some(&request.avatar_name)
+    }
+
+    fn show_avatar_info(
+        &mut self,
+        display_name: &str,
+        user_id: &str,
+        avatar_name: &str,
+        info: &celeste_core::ui::AvatarBundleInfo,
+    ) {
+        tracing::info!(
+            "{display_name}'s chosen avatar {avatar_name} is {}",
+            info.performance_rating.as_deref().unwrap_or("Unknown")
+        );
+        self.display_name_to_avatar_bundle_info.insert(display_name.to_string(), info.clone());
+        // The same bundle id is the reportable evidence for a crash.
+        if let Some(file_id) = &info.file_id {
+            self.crash_watch.record_bundle_file_id(display_name, file_id);
+        }
+        self.deps.ui.player_update(!self.is_tailer_live, user_id, &mut |player| {
+            player.avatar_info = Some(info.clone());
+            player.avatar_info_note = None;
+        });
+    }
+
+    fn send_avatar_request(&mut self, request: AvatarRequest) {
+        let (answers, avatar_search, vrchat) =
+            (self.avatar_answers.0.clone(), self.deps.avatar_search.clone(), self.deps.vrchat.clone());
+        let requests = self.avatar_requests.get_or_insert_with(|| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(look_up_avatars(receiver, answers, avatar_search, vrchat));
+            sender
+        });
+        if requests.send(request).is_err() {
+            tracing::warn!("Avatar lookups have stopped; restart Celeste to get them back");
+        }
+    }
+
+    async fn avatar_answered(&mut self, answer: AvatarAnswer) {
+        let AvatarAnswer { request, ids, rating } = answer;
+        // They may have changed again, or gone, while it was looked up.
+        let still_wearing = self.still_wearing(&request);
+        // VRChat's own answer, if it came in the meantime, wins.
+        if still_wearing && !self.display_name_to_avatar_bundle_info.contains_key(&request.display_name) {
+            match rating {
+                AvatarRating::Unknown => {}
+                AvatarRating::Known(info) => {
+                    self.display_name_to_avatar_bundle_info.insert(request.display_name.clone(), info.clone());
+                    self.deps.ui.player_update(!self.is_tailer_live, &request.user_id, &mut |player| {
+                        player.avatar_info = Some(info.clone());
+                        player.avatar_info_note = None;
+                    });
+                }
+                AvatarRating::Unavailable(reason) => {
+                    let note = format!("Avatar data is unavailable for {}: {reason}.", request.display_name);
+                    self.deps.ui.player_update(!self.is_tailer_live, &request.user_id, &mut |player| {
+                        if player.avatar_info.is_none() {
+                            player.avatar_info_note = Some(note.clone());
+                        }
+                    });
+                }
+            }
+        }
+        if request.check {
+            self.avatar_switched(&request, ids, still_wearing).await;
+        }
+    }
+
     /// Port of `switchPlayerAvatar`: the watched-avatar advisory, its TTS
     /// callout and the Discord emission.
     ///
@@ -1095,33 +1531,13 @@ impl CelesteEventListener {
     /// exposes the current-avatar image field needed for Java's more exact
     /// image pass, so this uses Java's fallback: exact display-name matches
     /// from the configured providers, in provider order, deduplicated.
-    async fn switch_player_avatar(
-        &mut self,
-        preamble: bool,
-        timestamp: NaiveDateTime,
-        display_name: &str,
-        user_id: &str,
-        avatar_display_name: &str,
-    ) {
+    async fn avatar_switched(&mut self, request: &AvatarRequest, potential_ids: Vec<String>, still_wearing: bool) {
+        let AvatarRequest { display_name, user_id, avatar_name: avatar_display_name, timestamp, location, .. } = request;
+        let (timestamp, user_id) = (*timestamp, user_id.as_str());
         let watched_avatars_enabled = celeste_core::features::watched_avatars_enabled();
         let avatar_advisory_wanted = watched_avatars_enabled && self.deps.settings.advisory_show_watched_avatars.get();
-        let tts_wanted =
-            watched_avatars_enabled && !preamble && avatar_advisory_wanted && self.deps.settings.announce_watched_avatars.get();
+        let tts_wanted = still_wearing && avatar_advisory_wanted && self.deps.settings.announce_watched_avatars.get();
         let discord_wanted = self.deps.emitter.is_emitting(audit_type::USER_AVATAR).await;
-        if !avatar_advisory_wanted && !tts_wanted && !discord_wanted {
-            return;
-        }
-
-        let mut seen_ids = HashSet::new();
-        let potential_ids: Vec<String> = self
-            .deps
-            .avatar_search
-            .search_by_name(avatar_display_name)
-            .await
-            .into_iter()
-            .map(|avatar| avatar.id)
-            .filter(|id| seen_ids.insert(id.clone()))
-            .collect();
 
         let mut watched: Vec<_> = potential_ids
             .iter()
@@ -1132,13 +1548,11 @@ impl CelesteEventListener {
             })
             .filter(|entity| !entity.silent)
             .collect();
-        // Java sorts by the entity's natural order and takes the first.
-        watched.sort_by(|a, b| {
-            a.priority.cmp(&b.priority).then_with(|| a.critical.cmp(&b.critical)).then_with(|| a.silent.cmp(&b.silent))
-        });
+        // The one that matters most speaks for the avatar.
+        watched.sort_by_key(|entity| std::cmp::Reverse((entity.priority, entity.critical)));
         let watched_avatar = watched.first().cloned();
 
-        if watched_avatars_enabled {
+        if watched_avatars_enabled && still_wearing {
             let (advisory, color, priority) = match (&watched_avatar, avatar_advisory_wanted) {
                 (Some(entity), true) => (
                     Some(watched_avatar_advisory(entity.message.as_deref())),
@@ -1168,18 +1582,17 @@ impl CelesteEventListener {
         }
 
         if discord_wanted {
-            let location = self.client_location.clone().unwrap_or_default();
             // Discord shows only as many matches as fit in one field, so the
             // watched ones go first and are never the ones left out.
             let mut potential_ids = potential_ids;
             potential_ids.sort_by_key(|id| self.deps.watched_avatars.get_watched_entity(id).is_none());
             self.deps
                 .emitter
-                .emit_user_avatar(timestamp, &location, user_id, display_name, avatar_display_name, &potential_ids)
+                .emit_user_avatar(timestamp, location, user_id, display_name, avatar_display_name, &potential_ids)
                 .await;
             self.deps.data.custom_event_new(
                 audit_type::USER_AVATAR,
-                Utc.from_utc_datetime(&timestamp),
+                log_time_to_utc(timestamp),
                 Some(user_id.to_string()),
                 Some(display_name.to_string()),
                 potential_ids.first().filter(|_| potential_ids.len() == 1).cloned(),
@@ -1197,13 +1610,16 @@ impl CelesteEventListener {
         // session is actually live right now. Catch-up over a closed
         // session's log still populates the instance state, and people who
         // are no longer around must not be queried.
+        let analyses = std::mem::take(&mut self.catch_up_analyses);
         if self.client_location.is_none() {
             return;
+        }
+        for file in analyses {
+            self.request_analysis(file);
         }
         let pending: Vec<(String, String)> = self
             .display_name_to_avatar_name
             .iter()
-            .filter(|(display_name, _)| !self.display_name_to_avatar_bundle_info.contains_key(*display_name))
             .map(|(display_name, avatar)| (display_name.clone(), avatar.clone()))
             .collect();
         for (display_name, avatar_name) in pending {
@@ -1211,7 +1627,7 @@ impl CelesteEventListener {
             if !self.is_player_present(&user_id) {
                 continue;
             }
-            self.hydrate_avatar_info_from_search(&display_name, &user_id, &avatar_name).await;
+            self.request_avatar(chrono::Local::now().naive_local(), &display_name, &user_id, &avatar_name, false, true).await;
         }
     }
 
@@ -1229,48 +1645,92 @@ impl CelesteEventListener {
         // have since left are dropped here, so a signed-out Celeste stops
         // retrying once the instance has turned over.
         if self.vrchat().await.is_none() {
-            let queued = std::mem::take(&mut self.deferred_checks);
-            let still_present: Vec<(String, String)> = queued
-                .into_iter()
-                .filter(|(user_id, _)| self.is_player_present(user_id))
-                .collect();
-            self.deferred_checks = still_present;
+            let mut queued = std::mem::take(&mut self.deferred_checks);
+            queued.retain(|check| self.is_player_present(&check.user_id));
+            self.deferred_checks = queued;
             return;
         }
         let queued = std::mem::take(&mut self.deferred_checks);
-        for (user_id, display_name) in queued {
+        // After a crash the log still ends with people in an instance.
+        // They are only called out and banned if somebody is there now.
+        let running = if queued.iter().any(|check| check.reason == CheckReason::AlreadyHere) {
+            let running = self.vrchat_running;
+            tokio::task::spawn_blocking(running).await.unwrap_or(false)
+        } else {
+            true
+        };
+        for check in queued {
+            let DeferredCheck { user_id, display_name, reason, attempts } = check;
             if !self.is_player_present(&user_id) {
                 continue;
             }
-            let rejoined = self.left_user_ids.contains(&user_id);
-            let outcome = self.check_player(true, &display_name, &user_id, rejoined).await;
-            let advisory = outcome.advisory.clone();
-            let color = outcome.text_color;
-            let priority = outcome.priority;
-            let pronouns = outcome.pronouns.clone();
-            let flagged = outcome.pronouns_flagged;
-            let trust_rank = outcome.trust_rank;
-            let account_age = outcome.account_age;
-            let age_verification = outcome.age_verification_status.clone();
-            self.deps.ui.player_update(true, &user_id, &mut |player| {
-                player.set_base_advisory(advisory.clone(), color, priority);
-                player.pronouns = pronouns.clone();
-                player.pronouns_flagged = flagged;
-                player.trust_rank = trust_rank;
-                player.account_age = account_age;
-                player.age_verification_status = age_verification.clone();
+            let act = reason != CheckReason::AlreadyHere || running;
+            let speech = if act { reason.speech() } else { Speech::Nothing };
+            let outcome = self.check_player(Some(speech), &display_name, &user_id).await;
+            // Not a preamble update: the row is already on screen, and the
+            // answer can arrive long after the log was caught up, so each one
+            // has to re-sort the list itself.
+            self.deps.ui.player_update(false, &user_id, &mut |player| {
+                player.set_base_advisory(outcome.advisory.clone(), outcome.text_color, outcome.priority);
+                player.pronouns = outcome.pronouns.clone();
+                player.pronouns_flagged = outcome.pronouns_flagged;
+                player.trust_rank = outcome.trust_rank;
+                player.account_age = outcome.account_age;
+                player.age_verification_status = outcome.age_verification_status.clone();
             });
+            if outcome.groups_unread {
+                if attempts + 1 < MAX_CHECK_ATTEMPTS {
+                    self.defer_check(&user_id, &display_name, reason, attempts + 1);
+                } else {
+                    let message = format!(
+                        "Could not read which groups {display_name} ({user_id}) is in, so they were not checked against the watched or auto-ban groups."
+                    );
+                    tracing::warn!("{message}");
+                    self.deps.ui.append_cli_output(&message);
+                }
+            }
+            if act {
+                self.enforce_auto_ban(
+                    &display_name,
+                    &user_id,
+                    &outcome.auto_ban_matches,
+                    outcome.auto_ban_exempt.as_deref(),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Queues a check, in place of any already waiting for the same person.
+    fn defer_check(&mut self, user_id: &str, display_name: &str, reason: CheckReason, attempts: u32) {
+        self.deferred_checks.retain(|check| check.user_id != user_id);
+        self.deferred_checks.push(DeferredCheck {
+            user_id: user_id.to_string(),
+            display_name: display_name.to_string(),
+            reason,
+            attempts,
+        });
+    }
+
+    /// Lets a ban that failed for a reason that may pass be tried again.
+    fn retry_auto_ban(&mut self, user_id: &str, display_name: &str) {
+        self.auto_ban_attempted.remove(user_id);
+        let failures = self.auto_ban_failures.entry(user_id.to_string()).or_default();
+        *failures += 1;
+        if *failures < MAX_BAN_ATTEMPTS {
+            self.defer_check(user_id, display_name, CheckReason::BanFailed, 0);
         }
     }
 
     /// Whether any catch-up check is still waiting for a VRChat client.
     pub fn has_pending_checks(&self) -> bool {
-        !self.deferred_checks.is_empty()
+        !self.deferred_checks.is_empty() || (self.group_unconfirmed && self.is_tailer_live)
     }
 
     /// Re-attempts the queued catch-up checks, now that a client may exist.
     /// A no-op that costs one lock read when it still does not.
     pub async fn retry_pending_checks(&mut self) {
+        self.confirm_group_instance().await;
         if self.deferred_checks.is_empty() {
             return;
         }
@@ -1280,18 +1740,14 @@ impl CelesteEventListener {
     /// Port of `checkPlayer`: every join check, the advisory they build and
     /// the single combined TTS callout at the end.
     ///
-    /// `preamble` here means Java's own sense of the parameter — during
-    /// catch-up the checks are rate-limited and produce no speech.
-    async fn check_player(
-        &mut self,
-        preamble: bool,
-        display_name: &str,
-        user_id: &str,
-        rejoined_instance: bool,
-    ) -> CheckOutcome {
-        if preamble {
+    /// `present` is `None` for someone joining right now. Otherwise they are
+    /// in the table already, the checks are paced, and it says what may be
+    /// spoken.
+    async fn check_player(&mut self, present: Option<Speech>, display_name: &str, user_id: &str) -> CheckOutcome {
+        if present.is_some() {
             self.check_player_limiter.wait().await;
         }
+        let quiet = present == Some(Speech::Nothing);
 
         let mut outcome = CheckOutcome::new();
         let mut advisories: Vec<String> = Vec::new();
@@ -1315,7 +1771,7 @@ impl CelesteEventListener {
             // its own, so the name is said once with everything else known
             // about this account: "harm342 joined the lobby. Greek letters
             // in name. Watched group: Raiders."
-            if !preamble && wanted && self.deps.settings.announce_mixed_character_names.get() {
+            if !quiet && wanted && self.deps.settings.announce_mixed_character_names.get() {
                 tts_parts.push(celeste_core::names::mixed_letter_clause(display_name));
                 mixed_chime = true;
             }
@@ -1326,7 +1782,7 @@ impl CelesteEventListener {
             && !self.deps.staff_list.is_id(user_id)
             && self.deps.settings.advisory_show_mixed_character_names.get()
         {
-            let speak = !preamble && self.deps.settings.announce_mixed_character_names.get();
+            let speak = !quiet && self.deps.settings.announce_mixed_character_names.get();
             if let Some(likeness) = self.lookalike_of(user_id, display_name) {
                 add_advisory(&mut advisories, Some(&format!("Name looks like {likeness}")));
                 if speak {
@@ -1353,8 +1809,9 @@ impl CelesteEventListener {
                 let wanted = self.deps.settings.advisory_show_watched_users.get();
                 if wanted {
                     add_advisory(&mut advisories, watched_user.message.as_deref());
+                    outcome.priority = outcome.priority.max(watched_user.priority);
                 }
-                if !preamble && wanted && self.deps.settings.announce_watched_users.get() {
+                if !quiet && wanted && self.deps.settings.announce_watched_users.get() {
                     if let Some(message) = watched_user.message.as_deref() {
                         if !message.trim().is_empty() {
                             tts_parts.push(end_dot(message));
@@ -1421,27 +1878,18 @@ impl CelesteEventListener {
         };
 
         // check groups
-        let checked_groups = self.group_checks_of(user_id, false).await;
-        let mut watched_groups = checked_groups
-            .as_ref()
-            .map(|checked| checked.watched.clone())
-            .unwrap_or_default();
-        let mut auto_ban_matches = checked_groups
-            .as_ref()
-            .map(|checked| checked.auto_ban.clone())
-            .unwrap_or_default();
-        // Group membership is cached indefinitely, so a user who left a
-        // watched group would keep getting flagged on every rejoin. Re-check
-        // against fresh membership for an actual rejoin of an
-        // already-flagged user.
-        let mut checked_groups = checked_groups;
-        if !preamble && rejoined_instance && watched_groups.iter().any(|hit| !hit.group.silent) {
-            if let Some(fresh) = self.group_checks_of(user_id, true).await {
-                watched_groups = fresh.watched.clone();
-                auto_ban_matches = fresh.auto_ban.clone();
-                checked_groups = Some(fresh);
+        let checked_groups = match self.group_checks_of(user_id).await {
+            Ok(checked) => Some(checked),
+            Err(GroupsUnread { ask_again, asked }) => {
+                outcome.groups_unread = ask_again;
+                if asked && ask_again {
+                    add_advisory(&mut advisories, Some("Groups not checked yet"));
+                }
+                None
             }
-        }
+        };
+        let watched_groups = checked_groups.as_ref().map(|checked| checked.watched.clone()).unwrap_or_default();
+        let auto_ban_matches = checked_groups.as_ref().map(|checked| checked.auto_ban.clone()).unwrap_or_default();
         outcome.group_count = checked_groups.as_ref().map(|checked| checked.total);
         // Record the standing only when the lookup actually succeeded.
         // "In nothing" is evidence against a lead and is worth keeping;
@@ -1466,7 +1914,7 @@ impl CelesteEventListener {
             // Catch-up rows already exist (the roster adds them before the
             // deferred checks run), so push straight to them; the live path
             // has no row yet and takes delivery through the outcome.
-            if preamble {
+            if present.is_some() {
                 let queued = memberships.clone();
                 self.deps.ui.player_update(true, user_id, &mut |player| {
                     player.watched_memberships = queued.clone();
@@ -1487,7 +1935,7 @@ impl CelesteEventListener {
         if !watched_groups.is_empty() {
             let show_groups = self.deps.settings.advisory_show_watched_groups.get();
             if let Some(first) = watched_groups.iter().find(|hit| !hit.group.silent) {
-                if !preamble && show_groups && self.deps.settings.announce_watched_groups.get() {
+                if !quiet && show_groups && self.deps.settings.announce_watched_groups.get() {
                     // Spoken callouts keep the moderator's own wording only:
                     // rename and visibility notes are for reading, not for
                     // lengthening every TTS line.
@@ -1504,7 +1952,7 @@ impl CelesteEventListener {
                     };
                     tts_parts.push(end_dot(&clause));
                 }
-                outcome.priority = first.group.priority;
+                outcome.priority = outcome.priority.max(first.group.priority);
             }
             if show_groups {
                 for hit in &watched_groups {
@@ -1551,7 +1999,7 @@ impl CelesteEventListener {
                 let today = Utc::now().date_naive();
                 let account_age_days = today.num_days_from_ce() as i64 - date_joined.num_days_from_ce() as i64;
                 outcome.account_age = Some(period_between(date_joined, today));
-                if (show_new || (!preamble && announce_new))
+                if (show_new || (!quiet && announce_new))
                     && account_age_days <= self.deps.settings.announce_players_newer_than_days.get() as i64
                 {
                     let days = account_age_days.to_string();
@@ -1562,7 +2010,7 @@ impl CelesteEventListener {
                             Some(&format!("New account: {days} {unit}")),
                         );
                     }
-                    if !preamble && announce_new {
+                    if !quiet && announce_new {
                         tts_parts.push(format!("New, {days} {unit}."));
                     }
                 }
@@ -1583,7 +2031,7 @@ impl CelesteEventListener {
                             Some("\u{26a0} Suspicious pronouns"),
                         );
                     }
-                    if !preamble && wanted && self.deps.settings.announce_suspicious_pronouns.get() {
+                    if !quiet && wanted && self.deps.settings.announce_suspicious_pronouns.get() {
                         let label = "Suspicious pronouns";
                         tts_parts.push(format!("{label}: {}", end_dot(user.pronouns.as_deref().unwrap_or(""))));
                     }
@@ -1598,7 +2046,7 @@ impl CelesteEventListener {
                         add_advisory(&mut advisories, Some("\u{26a0} Nuisance rank"));
                         outcome.priority = outcome.priority.max(1000);
                     }
-                    if !preamble && self.deps.settings.announce_nuisance_rank.get() {
+                    if !quiet && self.deps.settings.announce_nuisance_rank.get() {
                         tts_parts.push("Nuisance rank".to_string());
                         nuisance_chime = true;
                     }
@@ -1607,7 +2055,7 @@ impl CelesteEventListener {
                     if self.deps.settings.advisory_flag_visitor_rank.get() {
                         add_advisory(&mut advisories, Some("Visitor"));
                     }
-                    if !preamble && self.deps.settings.announce_visitor_rank.get() {
+                    if !quiet && self.deps.settings.announce_visitor_rank.get() {
                         tts_parts.push("Visitor".to_string());
                     }
                 }
@@ -1647,7 +2095,7 @@ impl CelesteEventListener {
                                 );
                                 outcome.priority = outcome.priority.max(1000);
                             }
-                            if !preamble && announce_bot {
+                            if !quiet && announce_bot {
                                 tts_parts.push(format!("Bot indicator, {marker} in bio."));
                             }
                         }
@@ -1663,10 +2111,12 @@ impl CelesteEventListener {
 
         // One combined callout, e.g. "Vex joined the lobby. Watched groups:
         // Raiders, Trolls. New, 5 days."
-        if !preamble && !tts_parts.is_empty() {
+        let news = present != Some(Speech::Groups) || outcome.watched_memberships.iter().any(|group| !group.silent);
+        if !quiet && news && !tts_parts.is_empty() {
             let mut line = format!(
-                "{} joined the lobby.",
-                celeste_core::names::sanitize_name_for_speech(display_name)
+                "{} {} the lobby.",
+                celeste_core::names::sanitize_name_for_speech(display_name),
+                if present.is_none() { "joined" } else { "is in" }
             );
             for part in &tts_parts {
                 line.push(' ');
@@ -1702,23 +2152,22 @@ impl CelesteEventListener {
     async fn group_checks_of(
         &self,
         user_id: &str,
-        force_fresh: bool,
-    ) -> Option<GroupChecks> {
-        let _ = force_fresh; // no membership cache here yet; every call is fresh
-        // `None` means Celeste could not look, which is not the same as
+    ) -> Result<GroupChecks, GroupsUnread> {
+        // An error means Celeste could not look, which is not the same as
         // looking and finding nothing. Returning an empty list for both
         // let a failed lookup be reported as "in no watched groups" - an
         // absence of information presented as an absence of doubt, on a
         // window that names somebody.
         let Some(client) = self.vrchat().await else {
             tracing::debug!("No VRChat session; cannot check watched groups for {user_id}");
-            return None;
+            return Err(GroupsUnread { ask_again: true, asked: false });
         };
         let groups = match client.get_user_groups(user_id).await {
             Ok(groups) => groups,
             Err(err) => {
-                tracing::debug!("Could not read groups for {user_id}: {err}");
-                return None;
+                tracing::warn!("Could not read groups for {user_id}: {err}");
+                let ask_again = !celeste_vrchat::entity_cache::is_not_found(&err);
+                return Err(GroupsUnread { ask_again, asked: true });
             }
         };
         let total = groups.len();
@@ -1773,15 +2222,11 @@ impl CelesteEventListener {
                     .is_some_and(|visibility| visibility.eq_ignore_ascii_case("hidden")),
             });
         }
-        watched.sort_by(|a, b| {
-            a.group
-                .priority
-                .cmp(&b.group.priority)
-                .then_with(|| a.group.critical.cmp(&b.group.critical))
-                .then_with(|| a.group.silent.cmp(&b.group.silent))
-        });
+        // The first one gives the row its place and colour, so the one that
+        // matters most goes first.
+        watched.sort_by_key(|hit| (hit.group.silent, std::cmp::Reverse((hit.group.priority, hit.group.critical))));
         auto_ban.sort_by(|left, right| left.id.cmp(&right.id));
-        Some(GroupChecks {
+        Ok(GroupChecks {
             watched,
             auto_ban,
             staff_group,
@@ -1912,7 +2357,11 @@ impl CelesteEventListener {
             actor_name: current_user.display_name,
             authorized,
         };
-        self.auto_ban_preflight = Some(preflight.clone());
+        // Only a yes is kept: after a no, somebody will go and grant the
+        // permission, and Celeste should notice.
+        if authorized {
+            self.auto_ban_preflight = Some(preflight.clone());
+        }
         Ok(preflight)
     }
 
@@ -1974,15 +2423,28 @@ impl CelesteEventListener {
         if self.deps.settings.auto_ban_asks_moderator.get() {
             let location = self.client_location.clone().unwrap_or_default();
             if self.deps.emitter.is_emitting(AUTO_BAN_REQUEST_EVENT).await {
-                self.deps.emitter.emit_auto_ban_request(&location, user_id, display_name, &matched_labels).await;
-                let message = format!("{display_name} ({user_id}) is in an auto-ban group ({matched_labels}). Asked a moderator to ban them in Discord.");
-                tracing::warn!("{message}");
-                self.deps.ui.append_cli_output(&message);
-                let spoken_name = celeste_core::names::sanitize_name_for_speech(display_name);
-                self.deps.tts.speak(
-                    &marker("auto-ban"),
-                    &format!("{spoken_name} is in an auto-ban group. Ban requested in Discord."),
-                );
+                // In its own task: Discord may take a while, and what is
+                // said should be what happened.
+                let (emitter, ui, tts) = (self.deps.emitter.clone(), self.deps.ui.clone(), self.deps.tts.clone());
+                let (user_id, display_name) = (user_id.to_string(), display_name.to_string());
+                tokio::spawn(async move {
+                    let posted = emitter.emit_auto_ban_request(&location, &user_id, &display_name, &matched_labels).await;
+                    let spoken_name = celeste_core::names::sanitize_name_for_speech(&display_name);
+                    if posted {
+                        let message = format!("{display_name} ({user_id}) is in an auto-ban group ({matched_labels}). Asked a moderator to ban them in Discord.");
+                        tracing::warn!("{message}");
+                        ui.append_cli_output(&message);
+                        tts.speak(&marker("auto-ban"), &format!("{spoken_name} is in an auto-ban group. Ban requested in Discord."));
+                    } else {
+                        let message = format!("{display_name} ({user_id}) is in an auto-ban group ({matched_labels}), but the request could not be posted to Discord. Nobody was banned.");
+                        tracing::error!("{message}");
+                        ui.append_cli_output(&message);
+                        tts.speak_after_nuisance_alert(
+                            &marker("auto-ban"),
+                            &format!("{spoken_name} is in an auto-ban group. Discord could not be reached, so nobody has been asked to ban them."),
+                        );
+                    }
+                });
             } else {
                 let message = format!("{display_name} ({user_id}) is in an auto-ban group ({matched_labels}), but Celeste is set to ask a moderator and has nowhere to ask: connect Discord and set an Instance Enforcement channel. Nobody was banned.");
                 tracing::warn!("{message}");
@@ -1999,6 +2461,7 @@ impl CelesteEventListener {
             let message = format!("Automatic ban could not run for {display_name} ({user_id}): Celeste is not signed into VRChat. Matched: {matched_labels}.");
             tracing::warn!("{message}");
             self.deps.ui.append_cli_output(&message);
+            self.retry_auto_ban(user_id, display_name);
             return;
         };
         let preflight = match self.auto_ban_preflight(&client, &group_id).await {
@@ -2007,6 +2470,7 @@ impl CelesteEventListener {
                 let message = format!("Automatic ban could not run for {display_name} ({user_id}): {reason}");
                 tracing::warn!("{message}");
                 self.deps.ui.append_cli_output(&message);
+                self.retry_auto_ban(user_id, display_name);
                 return;
             }
         };
@@ -2021,6 +2485,7 @@ impl CelesteEventListener {
             let message = format!("Automatic ban could not run for {display_name} ({user_id}): {account} does not have permission to manage bans in {group_id}.");
             tracing::warn!("{message}");
             self.deps.ui.append_cli_output(&message);
+            self.auto_ban_attempted.remove(user_id);
             return;
         }
 
@@ -2060,6 +2525,7 @@ impl CelesteEventListener {
                     let message = format!("Automatic group ban failed for {display_name} ({user_id}) in {group_id}; matched: {matched_labels}. VRChat reported: {error}");
                     tracing::error!("{message}");
                     self.deps.ui.append_cli_output(&message);
+                    self.retry_auto_ban(user_id, display_name);
                 }
             }
         }
@@ -2207,7 +2673,7 @@ impl CelesteEventListener {
             .await;
         self.deps.data.custom_event_new(
             audit_type::VTK_START,
-            Utc.from_utc_datetime(&timestamp),
+            log_time_to_utc(timestamp),
             actor_id,
             actor_display_name,
             user_id,
@@ -2236,7 +2702,7 @@ impl CelesteEventListener {
             .await;
         self.deps.data.custom_event_new(
             audit_type::SPAWN_PEDESTAL,
-            Utc.from_utc_datetime(&timestamp),
+            log_time_to_utc(timestamp),
             Some(user_id),
             Some(display_name),
             Some(content_id),
@@ -2279,7 +2745,7 @@ impl CelesteEventListener {
             .await;
         self.deps.data.custom_event_new(
             audit_type::SPAWN_STICKER,
-            Utc.from_utc_datetime(&timestamp),
+            log_time_to_utc(timestamp),
             Some(user_id),
             Some(display_name),
             Some(sticker_id),
@@ -2322,7 +2788,7 @@ impl CelesteEventListener {
             .await;
         self.deps.data.custom_event_new(
             audit_type::SPAWN_PROP,
-            Utc.from_utc_datetime(&timestamp),
+            log_time_to_utc(timestamp),
             Some(user_id),
             Some(display_name),
             Some(prop_id),
@@ -2373,7 +2839,28 @@ impl CelesteEventListener {
         }
 
         let Some(versioned) = celeste_core::versioned_file::VersionedFile::parse(analysis) else { return };
-        self.apply_avatar_analysis(&versioned).await;
+        if preamble {
+            self.catch_up_analyses.push(versioned);
+        } else {
+            self.request_analysis(versioned);
+        }
+    }
+
+    /// Sends a bundle off to be read, once; [`Self::analysis_answered`]
+    /// deals with the answer.
+    fn request_analysis(&mut self, file: celeste_core::versioned_file::VersionedFile) {
+        if !self.analyses_asked.insert(file.to_string()) {
+            return;
+        }
+        let (answers, vrchat) = (self.analysis_answers.0.clone(), self.deps.vrchat.clone());
+        let requests = self.analysis_requests.get_or_insert_with(|| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(look_up_analyses(receiver, answers, vrchat));
+            sender
+        });
+        if requests.send(file).is_err() {
+            tracing::warn!("Avatar lookups have stopped; restart Celeste to get them back");
+        }
     }
 
     async fn log_spawn_print_from_api(&mut self, timestamp: NaiveDateTime, print_id: &str) {
@@ -2407,7 +2894,7 @@ impl CelesteEventListener {
             .await;
         self.deps.data.custom_event_new(
             audit_type::SPAWN_PRINT,
-            Utc.from_utc_datetime(&timestamp),
+            log_time_to_utc(timestamp),
             Some(owner_id),
             Some(display_name),
             Some(print_id.to_string()),
@@ -2449,7 +2936,7 @@ impl CelesteEventListener {
             .await;
         self.deps.data.custom_event_new(
             audit_type::SPAWN_EMOJI,
-            Utc.from_utc_datetime(&timestamp),
+            log_time_to_utc(timestamp),
             Some(user_id.to_string()),
             Some(display_name),
             Some(inventory_id.to_string()),
@@ -2458,170 +2945,40 @@ impl CelesteEventListener {
         );
     }
 
-    /// Port of the `analysis/file_...` branch of `log_apiRequest`: resolve
-    /// the bundle's file, read the avatar name out of its
-    /// `Avatar - <name> - Asset bundle - ...` filename, fetch the analysis,
-    /// and apply the performance rating to everyone currently wearing that
-    /// avatar. This is the exact path — VRChat is telling us precisely which
-    /// bundle it just loaded.
-    async fn apply_avatar_analysis(&mut self, versioned: &celeste_core::versioned_file::VersionedFile) {
-        let Some(client) = self.vrchat().await else { return };
-        let file = match client.get_file(&versioned.id).await {
-            Ok(file) => file,
-            Err(err) => {
-                tracing::warn!("Analysis: file lookup failed for {versioned}: {err}");
-                return;
-            }
-        };
-        let Some(name) = file.name.clone() else {
-            tracing::warn!("Analysis: file.name was null for {versioned}");
+    /// Port of the `analysis/file_...` branch of `log_apiRequest`: apply the
+    /// performance rating to everyone wearing that avatar, now or later.
+    /// This is the exact path — VRChat is telling us precisely which bundle
+    /// it just loaded.
+    fn analysis_answered(&mut self, answer: AnalysisAnswer) {
+        let AnalysisAnswer { file, found } = answer;
+        let Some((avatar_name, info)) = found else {
+            // It may work the next time VRChat mentions it.
+            self.analyses_asked.remove(&file.to_string());
             return;
         };
-        // `Avatar - <avatar name> - Asset bundle - ...`
-        let Some(after_prefix) = name.strip_prefix("Avatar - ") else { return };
-        let Some(cut) = after_prefix.rfind(" - Asset bundle - ") else { return };
-        let avatar_name = after_prefix[..cut].to_string();
-
-        let analysis = client.get_file_analysis(versioned).await.ok();
-        let performance = analysis
-            .as_ref()
-            .and_then(|a| a.performance_rating.clone())
-            .unwrap_or_else(|| "Unknown".to_string());
-        let info = celeste_core::ui::AvatarBundleInfo {
-            file_id: Some(versioned.id.clone()),
-            file_name: Some(name),
-            performance_rating: Some(performance.clone()),
-            owner_id: file.owner_id.clone(),
-            // The exact path has no avatar id to offer; see the field docs.
-            avatar_id: None,
-        };
+        if self.avatar_info_by_name.len() >= MAX_REMEMBERED_AVATARS {
+            self.avatar_info_by_name.clear();
+        }
+        self.avatar_info_by_name
+            .entry(avatar_name.clone())
+            .and_modify(|known| {
+                if known.as_ref().is_some_and(|known| known.file_id != info.file_id) {
+                    *known = None;
+                } else if known.is_some() {
+                    *known = Some(info.clone());
+                }
+            })
+            .or_insert_with(|| Some(info.clone()));
 
         let wearers: Vec<String> =
             self.avatar_name_to_display_names.get(&avatar_name).map(|set| set.iter().cloned().collect()).unwrap_or_default();
         for display_name in wearers {
             let Some(user_id) = self.display_name_to_user_id.get(&display_name).cloned() else { continue };
             // Never record avatar data for someone who has left.
-            if !self.is_player_present(&user_id) {
-                continue;
+            if self.is_player_present(&user_id) {
+                self.show_avatar_info(&display_name, &user_id, &avatar_name, &info);
             }
-            tracing::info!("{display_name}'s chosen avatar {avatar_name} is {performance}");
-            self.display_name_to_avatar_bundle_info.insert(display_name.clone(), info.clone());
-            // The same bundle id is the reportable evidence for a crash.
-            self.crash_watch.record_bundle_file_id(&display_name, &versioned.id);
-            let initial_preamble = !self.is_tailer_live;
-            let info = info.clone();
-            self.deps.ui.player_update(initial_preamble, &user_id, &mut |player| {
-                player.avatar_info = Some(info.clone());
-                player.avatar_info_note = None;
-            });
         }
-    }
-
-    /// Port of `maybeHydrateAvatarInfo`'s fallback: with no `[API]` lines to
-    /// work from (VRChat launched without the debug logging options), ask
-    /// the avatar-search providers which avatars carry this name, then read
-    /// the rating off the one VRChat will tell us about.
-    ///
-    /// Java additionally identifies the exact avatar by the user's current
-    /// avatar *image* file; VRChat's API no longer exposes that field (see
-    /// the 1.21.0 migration note in PORTING.md), so that pass can't run here
-    /// and this is the name-match pass only.
-    async fn hydrate_avatar_info_from_search(&mut self, display_name: &str, user_id: &str, avatar_display_name: &str) {
-        if self.seen_api_log_lines {
-            return; // the exact path is running; it wins
-        }
-        if self.display_name_to_avatar_bundle_info.contains_key(display_name) {
-            return;
-        }
-        if !self.is_player_present(user_id) {
-            return;
-        }
-
-        let candidates = self.deps.avatar_search.search_by_name(avatar_display_name).await;
-        if candidates.is_empty() {
-            return;
-        }
-        // Java only treats a name match as identification when few enough
-        // avatars share the name; more than five is a guess, not a match.
-        if candidates.len() > 5 {
-            let note = format!("too many avatars share the name \"{avatar_display_name}\" to identify which one is worn");
-            let note = format!("Avatar data is unavailable for {display_name}: {note}.");
-            self.set_avatar_note(user_id, note);
-            return;
-        }
-
-        let client = self.vrchat().await;
-        for candidate in &candidates {
-            let Some(client) = client.as_ref() else { break };
-            // Java: `getAvatar(avatarId, within1day)` -- this loop fans out
-            // over every avatar sharing a display name, so an uncached scan
-            // is the single largest burst of API calls Celeste makes.
-            let Ok(avatar) = client
-                .get_avatar_cached(&candidate.id, celeste_vrchat::entity_cache::within_1_day())
-                .await
-            else {
-                continue;
-            };
-            if avatar.name != avatar_display_name {
-                continue;
-            }
-            let Some(versioned) = avatar
-                .unity_packages
-                .iter()
-                .filter_map(|package| {
-                    package.asset_url.as_deref().and_then(celeste_core::versioned_file::VersionedFile::parse).map(
-                        |parsed| {
-                            // Prefer the PC bundle, as Java does.
-                            let pc = package.platform.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("standalonewindows"));
-                            (pc, parsed)
-                        },
-                    )
-                })
-                .max_by_key(|(pc, _)| *pc)
-                .map(|(_, parsed)| parsed)
-            else {
-                continue;
-            };
-            if !self.is_player_present(user_id) {
-                return; // left mid-lookup
-            }
-            let analysis = client.get_file_analysis(&versioned).await.ok();
-            let performance = analysis
-                .and_then(|a| a.performance_rating)
-                .or_else(|| candidate.performance_rating.clone())
-                .unwrap_or_else(|| "Unknown".to_string());
-            let info = celeste_core::ui::AvatarBundleInfo {
-                file_id: Some(versioned.id.clone()),
-                file_name: Some(avatar_display_name.to_string()),
-                performance_rating: Some(performance),
-                // This path matched a catalogued avatar by name, so the
-                // author and the avatar id are both real here.
-                owner_id: avatar.author_id.clone(),
-                avatar_id: Some(candidate.id.clone()),
-            };
-            self.display_name_to_avatar_bundle_info.insert(display_name.to_string(), info.clone());
-            let initial_preamble = !self.is_tailer_live;
-            self.deps.ui.player_update(initial_preamble, user_id, &mut |player| {
-                player.avatar_info = Some(info.clone());
-                player.avatar_info_note = None;
-            });
-            return;
-        }
-
-        // Nothing resolvable: say why, honestly, rather than leaving the
-        // column blank (Java's `adv.reasonPrivate` wording).
-        let reason = format!("\"{avatar_display_name}\" appears to be a private avatar and no avatar database has its stats");
-        let note = format!("Avatar data is unavailable for {display_name}: {reason}.");
-        self.set_avatar_note(user_id, note);
-    }
-
-    fn set_avatar_note(&self, user_id: &str, note: String) {
-        let initial_preamble = !self.is_tailer_live;
-        self.deps.ui.player_update(initial_preamble, user_id, &mut |player| {
-            if player.avatar_info.is_none() {
-                player.avatar_info_note = Some(note.clone());
-            }
-        });
     }
 
     /// Port of `log_videoLoad`.
@@ -2656,7 +3013,7 @@ impl CelesteEventListener {
         self.deps.emitter.emit_user_video(timestamp, &location, &user_id, &display_name, &url, &title).await;
         self.deps.data.custom_event_new(
             audit_type::USER_VIDEO,
-            Utc.from_utc_datetime(&timestamp),
+            log_time_to_utc(timestamp),
             Some(user_id),
             Some(display_name),
             Some(url),
@@ -2666,29 +3023,120 @@ impl CelesteEventListener {
     }
 }
 
+/// Port of `maybeHydrateAvatarInfo`'s fallback: with no `[API]` lines to
+/// work from (VRChat launched without the debug logging options), ask
+/// the avatar-search providers which avatars carry this name, then read
+/// the rating off the one VRChat will tell us about.
+///
+/// Java additionally identifies the exact avatar by the user's current
+/// avatar *image* file; VRChat's API no longer exposes that field (see
+/// the 1.21.0 migration note in PORTING.md), so that pass can't run here
+/// and this is the name-match pass only.
+async fn rate_avatar(
+    client: Option<Arc<VrChatClient>>,
+    found: &[crate::emitter::SearchedAvatar],
+    avatar_display_name: &str,
+) -> AvatarRating {
+    // The databases overlap: the same avatar from three of them is one.
+    let mut candidates: Vec<crate::emitter::SearchedAvatar> = Vec::new();
+    for avatar in found {
+        match candidates.iter_mut().find(|known| known.id == avatar.id) {
+            Some(known) => {
+                known.performance_rating = known.performance_rating.take().or_else(|| avatar.performance_rating.clone());
+            }
+            None => candidates.push(avatar.clone()),
+        }
+    }
+    if candidates.is_empty() {
+        return AvatarRating::Unavailable(format!(
+            "no avatar database that answered has \"{avatar_display_name}\", so it may be private"
+        ));
+    }
+    // Java only treats a name match as identification when few enough
+    // avatars share the name; more than five is a guess, not a match.
+    if candidates.len() > 5 {
+        return AvatarRating::Unavailable(format!(
+            "too many avatars share the name \"{avatar_display_name}\" to identify which one is worn"
+        ));
+    }
+
+    let mut matches = Vec::new();
+    for candidate in candidates {
+        let mut info = celeste_core::ui::AvatarBundleInfo {
+            file_id: None,
+            file_name: Some(avatar_display_name.to_string()),
+            performance_rating: candidate.performance_rating,
+            owner_id: None,
+            // This path matched a catalogued avatar by name, so the author
+            // and the avatar id are both real here.
+            avatar_id: Some(candidate.id.clone()),
+        };
+        if let Some(client) = &client {
+            // Java: `getAvatar(avatarId, within1day)` -- this loop fans out
+            // over every avatar sharing a display name, so an uncached scan
+            // is the single largest burst of API calls Celeste makes.
+            if let Ok(avatar) =
+                client.get_avatar_cached(&candidate.id, celeste_vrchat::entity_cache::within_1_day()).await
+            {
+                if avatar.name != avatar_display_name {
+                    continue; // renamed since the database saw it
+                }
+                info.owner_id = avatar.author_id.clone();
+                // VRChat's own rating. It no longer says where the bundle
+                // itself is, so there is no file to look the rating up by.
+                if let Some(rating) = avatar.pc_performance_rating() {
+                    info.performance_rating = Some(rating.to_string());
+                }
+            }
+        }
+        if info.performance_rating.is_some() {
+            matches.push(info);
+        }
+    }
+
+    let Some(mut first) = matches.first().cloned() else {
+        // Nothing resolvable: say why, honestly, rather than leaving the
+        // column blank.
+        return AvatarRating::Unavailable(format!(
+            "\"{avatar_display_name}\" is in an avatar database, but neither it nor VRChat has a rating for it"
+        ));
+    };
+    if matches.len() > 1 {
+        if matches.iter().any(|other| other.performance_rating != first.performance_rating) {
+            return AvatarRating::Unavailable(format!(
+                "several avatars are called \"{avatar_display_name}\" and their ratings differ"
+            ));
+        }
+        // The rating holds whichever it is. Whose avatar it is doesn't.
+        first.avatar_id = None;
+        first.owner_id = None;
+    }
+    AvatarRating::Known(first)
+}
+
 /// Drains the tailer's events into a listener until the tailer stops.
 pub async fn run(
     mut listener: CelesteEventListener,
     mut events: tokio::sync::mpsc::UnboundedReceiver<TailerEvent>,
 ) {
-    // While catch-up checks are still waiting on a VRChat sign-in, the loop
-    // cannot rely on the log to wake it: a quiet instance writes nothing,
-    // and `WentSilent` is a one-shot edge rather than a tick. Wake on a
-    // timer for exactly as long as something is pending.
-    const PENDING_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+    // Checks still waiting on a VRChat sign-in, or to be tried again, can't
+    // rely on the log to wake this up: a quiet instance writes nothing, and
+    // `WentSilent` is a one-shot edge rather than a tick.
+    let mut retry = tokio::time::interval(std::time::Duration::from_secs(10));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let Some(mut avatars) = listener.avatar_answers.1.take() else { return };
+    let Some(mut analyses) = listener.analysis_answers.1.take() else { return };
     loop {
-        if listener.has_pending_checks() {
-            tokio::select! {
-                event = events.recv() => match event {
-                    Some(event) => listener.handle(event).await,
-                    None => return,
-                },
-                _ = tokio::time::sleep(PENDING_RETRY) => listener.retry_pending_checks().await,
-            }
-        } else {
-            match events.recv().await {
+        tokio::select! {
+            event = events.recv() => match event {
                 Some(event) => listener.handle(event).await,
                 None => return,
+            },
+            Some(answer) = avatars.recv() => listener.avatar_answered(answer).await,
+            Some(answer) = analyses.recv() => listener.analysis_answered(answer),
+            _ = retry.tick(), if listener.has_pending_checks() || !listener.ratings_due.is_empty() => {
+                listener.send_due_ratings();
+                listener.retry_pending_checks().await;
             }
         }
     }
@@ -2894,7 +3342,7 @@ mod tests {
         let ui = RecordingUi::default();
         let emitter = RecordingEmitter::default();
         let tts = RecordingTts::default();
-        let listener = CelesteEventListener::new(ListenerDeps {
+        let mut listener = CelesteEventListener::new(ListenerDeps {
             ui: Arc::new(ui.clone()),
             // No VRChat session in tests: every profile lookup is skipped,
             // which is also what a real run looks like before login
@@ -2921,7 +3369,338 @@ mod tests {
             avatar_search,
             emitter: Arc::new(emitter.clone()),
         });
+        listener.vrchat_running = || true;
         Harness { listener, ui, emitter, tts, _dir: dir }
+    }
+
+    impl Harness {
+        /// Takes in the next avatar lookup, as `run` does.
+        async fn avatar_answer(&mut self) {
+            let answers = self.listener.avatar_answers.1.as_mut().unwrap();
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(10), answers.recv()).await.unwrap().unwrap();
+            self.listener.avatar_answered(answer).await;
+        }
+    }
+
+    async fn sign_in(h: &Harness, server: &MockServer) {
+        *h.listener.deps.vrchat.write().await = Some(Arc::new(VrChatClient::with_base_url(&server.uri()).unwrap()));
+    }
+
+    fn caught_up() -> TailerEvent {
+        TailerEvent::CatchUp { file: Some(std::path::PathBuf::from("output_log_x.txt")) }
+    }
+
+    async fn mount_groups(server: &MockServer, user_id: &str, groups: &[&str]) {
+        let groups: Vec<_> = groups.iter().map(|id| serde_json::json!({"groupId": id, "name": id})).collect();
+        Mock::given(method("GET"))
+            .and(path(format!("/users/{user_id}/groups")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(groups))
+            .mount(server)
+            .await;
+    }
+
+    const BUNDLE: &str = "file_ba180a57-a93c-4334-97d7-9d46122646a2";
+
+    fn switches(name: &str, avatar: &str) -> LogEventKind {
+        LogEventKind::PlayerSwitchAvatar { display_name: name.into(), avatar_display_name: avatar.into() }
+    }
+
+    fn analysis_line() -> LogEventKind {
+        LogEventKind::ApiRequest {
+            index: 1,
+            method: "GET".into(),
+            url: format!("https://api.vrchat.cloud/api/1/analysis/{BUNDLE}/519/security"),
+        }
+    }
+
+    async fn mount_bundle(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path(format!("/file/{BUNDLE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": BUNDLE, "name": "Avatar - Aiya Full - Asset bundle - 2022․3․22f1_4_standalonewindows_Release", "ownerId": "usr_author"
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/analysis/{BUNDLE}/519/security")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"performanceRating": "VeryPoor"})))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    fn rating(h: &Harness, user_id: &str) -> Option<String> {
+        h.ui.player(user_id).unwrap().avatar_info.and_then(|info| info.performance_rating)
+    }
+
+    impl Harness {
+        async fn analysis_answer(&mut self) {
+            let answers = self.listener.analysis_answers.1.as_mut().unwrap();
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(10), answers.recv()).await.unwrap().unwrap();
+            self.listener.analysis_answered(answer);
+        }
+    }
+
+    /// Celeste reads the log before it has signed in. The ratings it named
+    /// were thrown away, and nobody already in the instance ever got one.
+    #[tokio::test]
+    async fn ratings_seen_before_signing_in_are_read_afterwards() {
+        let server = MockServer::start().await;
+        mount_bundle(&server).await;
+        let mut h = harness(true);
+        h.listener.handle(entry(true, 100, joined(PRIVATE_LOCATION))).await;
+        h.listener.handle(entry(true, 101, switches("Me", "Aiya Full"))).await;
+        h.listener.handle(entry(true, 102, analysis_line())).await;
+        h.listener.handle(entry(true, 103, player_joined("Me", "usr_me"))).await;
+        h.listener.handle(caught_up()).await;
+        assert_eq!(rating(&h, "usr_me"), None);
+        sign_in(&h, &server).await;
+        h.analysis_answer().await;
+        assert_eq!(rating(&h, "usr_me").as_deref(), Some("VeryPoor"));
+    }
+
+    /// In a new instance VRChat names the avatar before it announces the
+    /// join, and doesn't ask about a bundle it already has. Both used to
+    /// leave the row without an avatar.
+    #[tokio::test]
+    async fn the_avatar_and_its_rating_follow_somebody_into_the_next_instance() {
+        let server = MockServer::start().await;
+        mount_bundle(&server).await;
+        let mut h = harness(true);
+        sign_in(&h, &server).await;
+        h.listener.handle(entry(false, 100, joined(PRIVATE_LOCATION))).await;
+        h.listener.handle(entry(false, 101, switches("Me", "Aiya Full"))).await;
+        h.listener.handle(entry(false, 102, analysis_line())).await;
+        // Answered before the join is announced.
+        h.analysis_answer().await;
+        h.listener.handle(entry(false, 103, player_joined("Me", "usr_me"))).await;
+        assert_eq!(rating(&h, "usr_me").as_deref(), Some("VeryPoor"));
+
+        h.listener.handle(entry(false, 200, LogEventKind::UserLeft)).await;
+        h.listener.handle(entry(false, 201, joined("wrld_2:2~private(usr_me)"))).await;
+        h.listener.handle(entry(false, 202, switches("Me", "Aiya Full"))).await;
+        h.listener.handle(entry(false, 203, player_joined("Me", "usr_me"))).await;
+        assert_eq!(h.ui.player("usr_me").unwrap().avatar_name.as_deref(), Some("Aiya Full"));
+        assert_eq!(rating(&h, "usr_me").as_deref(), Some("VeryPoor"));
+        server.verify().await;
+    }
+
+    struct ListedAvatars(Vec<(&'static str, Option<&'static str>)>);
+    #[async_trait::async_trait]
+    impl crate::AvatarSearch for ListedAvatars {
+        async fn search_by_name(&self, name: &str) -> Vec<crate::SearchedAvatar> {
+            self.0
+                .iter()
+                .map(|(id, rating)| crate::SearchedAvatar {
+                    id: id.to_string(),
+                    name: Some(name.to_string()),
+                    performance_rating: rating.map(str::to_string),
+                })
+                .collect()
+        }
+    }
+
+    async fn mount_avatar(server: &MockServer, id: &str, rating: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!("/avatars/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": id, "name": "Robot", "authorId": "usr_author",
+                "performance": {"standalonewindows": rating, "standalonewindows-sort": 5},
+                "unityPackages": [{"assetUrl": null, "platform": "standalonewindows", "unityVersion": "2022.3.22f1"}]
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// Somebody who joins with no `[API]` lines in the log at all.
+    #[tokio::test]
+    async fn the_databases_name_the_avatar_and_vrchat_rates_it() {
+        let server = MockServer::start().await;
+        mount_avatar(&server, "avtr_1", "Poor").await;
+        // Six results, all the same avatar.
+        let mut h = harness_with_avatar_search(true, Arc::new(ListedAvatars(vec![("avtr_1", None); 6])));
+        sign_in(&h, &server).await;
+        h.listener.handle(entry(false, 100, joined(PRIVATE_LOCATION))).await;
+        h.listener.handle(entry(false, 101, switches("A", "Robot"))).await;
+        h.listener.handle(entry(false, 102, player_joined("A", "usr_a"))).await;
+        h.avatar_answer().await;
+        let info = h.ui.player("usr_a").unwrap().avatar_info.unwrap();
+        assert_eq!(info.performance_rating.as_deref(), Some("Poor"));
+        assert_eq!(info.avatar_id.as_deref(), Some("avtr_1"));
+    }
+
+    /// Two different avatars with one name are not told apart by guessing.
+    #[tokio::test]
+    async fn a_shared_name_is_rated_only_when_the_ratings_agree() {
+        for (second, expected) in [("Good", None), ("Poor", Some("Poor"))] {
+            let server = MockServer::start().await;
+            mount_avatar(&server, "avtr_1", "Poor").await;
+            mount_avatar(&server, "avtr_2", second).await;
+            let client = Some(Arc::new(VrChatClient::with_base_url(&server.uri()).unwrap()));
+            let found = ListedAvatars(vec![("avtr_1", None), ("avtr_2", None)]);
+            let found = crate::AvatarSearch::search_by_name(&found, "Robot").await;
+            match rate_avatar(client, &found, "Robot").await {
+                AvatarRating::Known(info) => {
+                    assert_eq!(info.performance_rating.as_deref(), expected);
+                    assert_eq!(info.avatar_id, None, "which of the two it is stays unknown");
+                }
+                AvatarRating::Unavailable(reason) => assert!(expected.is_none(), "{reason}"),
+                AvatarRating::Unknown => panic!("a reason is always given"),
+            }
+        }
+    }
+
+    /// With `[API]` lines on, the databases still cover whoever VRChat never
+    /// explained, after giving it time to.
+    #[tokio::test]
+    async fn the_databases_are_asked_when_vrchat_never_says() {
+        let mut h = harness_with_avatar_search(true, Arc::new(ListedAvatars(vec![("avtr_1", Some("Good"))])));
+        h.listener.handle(entry(false, 100, joined(PRIVATE_LOCATION))).await;
+        h.listener
+            .handle(entry(false, 101, LogEventKind::ApiRequest { index: 1, method: "GET".into(), url: "https://api.vrchat.cloud/api/1/config".into() }))
+            .await;
+        h.listener.handle(entry(false, 102, player_joined("A", "usr_a"))).await;
+        h.listener.handle(entry(false, 103, switches("A", "Robot"))).await;
+        h.listener.send_due_ratings();
+        assert_eq!(h.listener.ratings_due.len(), 1, "VRChat gets its chance first");
+        h.listener.ratings_due[0].0 = std::time::Instant::now();
+        h.listener.send_due_ratings();
+        h.avatar_answer().await;
+        assert_eq!(rating(&h, "usr_a").as_deref(), Some("Good"));
+    }
+
+    struct StuckAvatarSearch;
+    #[async_trait::async_trait]
+    impl crate::AvatarSearch for StuckAvatarSearch {
+        async fn search_by_name(&self, _name: &str) -> Vec<crate::SearchedAvatar> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stuck_avatar_database_holds_nothing_up() {
+        let mut h = harness_with_avatar_search(true, Arc::new(StuckAvatarSearch));
+        let switch = LogEventKind::PlayerSwitchAvatar { display_name: "A".into(), avatar_display_name: "Robot".into() };
+        let everything = async {
+            h.listener.handle(entry(false, 1, joined(GROUP_LOCATION))).await;
+            h.listener.handle(entry(false, 2, player_joined("A", "usr_a"))).await;
+            h.listener.handle(entry(false, 3, switch)).await;
+            h.listener.handle(entry(false, 4, player_joined("B", "usr_b"))).await;
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), everything).await.expect("nothing waits for the database");
+        assert!(h.ui.player("usr_b").is_some());
+    }
+
+    #[tokio::test]
+    async fn groups_that_could_not_be_read_are_asked_for_again() {
+        let server = MockServer::start().await;
+        mount_group_instance(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/users/usr_q/groups"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_groups(&server, "usr_q", &["grp_low", "grp_high"]).await;
+        let mut h = harness(true);
+        for (id, priority) in [("grp_low", 1), ("grp_high", 100)] {
+            let mut group = celeste_core::watched_groups::WatchedGroup::new(id);
+            group.priority = priority;
+            group.message = Some(id.to_string());
+            h.listener.deps.watched_groups.add_watched_group(group);
+        }
+        sign_in(&h, &server).await;
+        h.listener.handle(entry(false, 1, joined(GROUP_LOCATION))).await;
+        h.listener.handle(entry(false, 2, player_joined("Q", "usr_q"))).await;
+        assert!(h.ui.player("usr_q").unwrap().advisory.unwrap().contains("Groups not checked yet"));
+        assert!(h.listener.has_pending_checks());
+
+        h.listener.retry_pending_checks().await;
+        assert!(!h.listener.has_pending_checks());
+        let row = h.ui.player("usr_q").unwrap();
+        assert!(!row.advisory.unwrap().contains("not checked"));
+        assert_eq!(row.priority, 100, "the group that matters most places the row");
+        assert!(h.tts.spoken().iter().any(|line| line.starts_with("Q is in the lobby. Watched groups: grp_high")), "{:?}", h.tts.spoken());
+    }
+
+    #[tokio::test]
+    async fn people_already_here_are_called_out_only_while_vrchat_runs() {
+        for running in [true, false] {
+            let server = MockServer::start().await;
+            mount_group_instance(&server).await;
+            mount_groups(&server, "usr_bad", &["grp_bad"]).await;
+            let mut h = harness(true);
+            if !running {
+                h.listener.vrchat_running = || false;
+            }
+            h.listener.deps.settings.auto_ban_asks_moderator.set(Some(true), "test");
+            h.listener.deps.staff_list.add_id("usr_staff");
+            h.listener.deps.auto_ban_groups.add("grp_99999999-9999-9999-9999-999999999999").unwrap();
+            let mut group = celeste_core::watched_groups::WatchedGroup::new("grp_bad");
+            group.message = Some("Bad".into());
+            h.listener.deps.watched_groups.add_watched_group(group);
+            sign_in(&h, &server).await;
+            h.listener.handle(entry(true, 1, joined(GROUP_LOCATION))).await;
+            h.listener.handle(entry(true, 2, player_joined("Bad", "usr_bad"))).await;
+            h.listener.handle(caught_up()).await;
+            assert_eq!(h.tts.spoken().iter().any(|line| line.contains("Watched group: Bad")), running);
+            assert!(h.ui.player("usr_bad").unwrap().advisory.is_some(), "the row is filled in either way");
+            assert_eq!(h.emitter.events(), ["present:usr_bad"], "on the player list, with no join posted");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_instance_found_at_startup_is_confirmed_too() {
+        let server = MockServer::start().await;
+        let mut h = harness(true);
+        sign_in(&h, &server).await;
+        h.listener.handle(entry(true, 1, joined(GROUP_LOCATION))).await;
+        h.listener.handle(caught_up()).await;
+        assert!(!h.ui.calls().instance.as_ref().unwrap().is_group_instance);
+        h.listener.handle(entry(false, 5, player_joined("V", "usr_v"))).await;
+        assert!(h.emitter.events().is_empty(), "{:?}", h.emitter.events());
+    }
+
+    #[tokio::test]
+    async fn a_crash_takes_everyone_with_it() {
+        let mut h = harness(true);
+        h.listener.handle(entry(false, 1, joined(PRIVATE_LOCATION))).await;
+        h.listener.handle(entry(false, 2, player_joined("Old", "usr_old"))).await;
+        h.listener.handle(TailerEvent::Init { file: "output_log_2.txt".into() }).await;
+        h.listener.handle(entry(true, 10, joined(PRIVATE_LOCATION))).await;
+        h.listener.handle(entry(true, 11, player_joined("New", "usr_new"))).await;
+        assert_eq!(h.listener.roster.present_user_ids(), ["usr_new"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_automatic_ban_is_tried_again() {
+        const BANS: &str = "/groups/grp_11111111-1111-1111-1111-111111111111/bans";
+        let server = MockServer::start().await;
+        mount_group_instance(&server).await;
+        mount_groups(&server, "usr_bad", &["grp_99999999-9999-9999-9999-999999999999"]).await;
+        let json = |value| ResponseTemplate::new(200).set_body_json(value);
+        Mock::given(path("/auth/user")).respond_with(json(serde_json::json!({"id": "usr_bot"}))).mount(&server).await;
+        Mock::given(path(format!("/groups/{GROUP_ID}")))
+            .respond_with(json(serde_json::json!({"id": GROUP_ID, "name": "G", "ownerId": "usr_bot", "memberCount": 1, "roles": []})))
+            .mount(&server)
+            .await;
+        Mock::given(path(format!("/groups/{GROUP_ID}/members/usr_bad")))
+            .respond_with(json(serde_json::json!({"groupId": GROUP_ID, "userId": "usr_bad", "roleIds": []})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path(BANS)).respond_with(ResponseTemplate::new(500)).up_to_n_times(1).mount(&server).await;
+        Mock::given(method("POST")).and(path(BANS)).respond_with(json(serde_json::json!({"userId": "usr_bad"}))).expect(1).mount(&server).await;
+        let mut h = harness(true);
+        h.listener.deps.staff_list.add_id("usr_staff");
+        h.listener.deps.auto_ban_groups.add("grp_99999999-9999-9999-9999-999999999999").unwrap();
+        sign_in(&h, &server).await;
+        h.listener.handle(entry(false, 1, joined(GROUP_LOCATION))).await;
+        h.listener.handle(entry(false, 2, player_joined("Bad", "usr_bad"))).await;
+        assert!(h.listener.has_pending_checks());
+        h.listener.retry_pending_checks().await;
+        assert!(!h.listener.has_pending_checks());
+        server.verify().await;
     }
 
     fn at(secs: i64) -> NaiveDateTime {
@@ -3237,6 +4016,9 @@ mod tests {
         h.listener.handle(entry(false, 100, joined(GROUP_LOCATION))).await;
         let group = AutoBanGroup { id: "grp_raiders".into(), last_seen_name: Some("Raiders".into()) };
         h.listener.enforce_auto_ban("Raider", "usr_raider", &[group], None).await;
+        while h.tts.spoken().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         assert_eq!(h.emitter.events(), vec!["auto_ban_request:usr_raider:Raiders".to_string()]);
         assert!(h.tts.spoken().iter().any(|line| line.contains("Ban requested in Discord")));
     }
@@ -3551,6 +4333,30 @@ mod tests {
         assert!(h.tts.spoken().is_empty());
     }
 
+    /// A world can write VRChat's sign-in line naming a visitor. Believing
+    /// it exempted that visitor from the name checks.
+    #[tokio::test]
+    async fn a_sign_in_line_written_by_a_world_is_ignored() {
+        let auth = |id: &str| LogEventKind::UserAuthenticated { display_name: "x".into(), user_id: id.into() };
+        let mut h = harness(true);
+        h.listener.handle(entry(false, 90, auth("usr_self"))).await;
+        h.listener.handle(entry(false, 100, joined(GROUP_LOCATION))).await;
+        h.listener.handle(entry(false, 101, auth("usr_spoof"))).await;
+        assert_eq!(h.listener.client_user_id.as_deref(), Some("usr_self"));
+        h.listener.handle(entry(false, 102, player_joined("Вlakе", "usr_spoof"))).await;
+        assert!(h.ui.player("usr_spoof").unwrap().advisory.is_some());
+
+        // Signing in as someone else, from the login screen, still counts,
+        // and so does a new VRChat session after a crash left no exit line.
+        h.listener.handle(entry(false, 110, LogEventKind::UserLeft)).await;
+        h.listener.handle(entry(false, 111, auth("usr_other"))).await;
+        assert_eq!(h.listener.client_user_id.as_deref(), Some("usr_other"));
+        h.listener.handle(entry(false, 112, joined(GROUP_LOCATION))).await;
+        h.listener.handle(TailerEvent::Init { file: "output_log_new.txt".into() }).await;
+        h.listener.handle(entry(false, 113, auth("usr_self"))).await;
+        assert_eq!(h.listener.client_user_id.as_deref(), Some("usr_self"));
+    }
+
     /// A watched user's message becomes the row advisory and is spoken.
     #[tokio::test]
     async fn a_watched_user_produces_an_advisory_and_a_callout() {
@@ -3564,6 +4370,7 @@ mod tests {
         ));
         let mut entity = celeste_core::watched_entities::WatchedEntity::new("usr_11111111-1111-1111-1111-111111111111");
         entity.message = Some("Known ban evader".to_string());
+        entity.priority = 500;
         watched_users.add_watched_entity(entity);
 
         let ui = RecordingUi::default();
@@ -3596,6 +4403,7 @@ mod tests {
 
         let player = ui.player("usr_11111111-1111-1111-1111-111111111111").unwrap();
         assert_eq!(player.advisory.as_deref(), Some("Known ban evader"));
+        assert_eq!(player.priority, 500, "a watched user's own priority places the row");
         assert_eq!(tts.spoken().len(), 1);
         assert!(tts.spoken()[0].contains("Evader"), "the callout names the player: {:?}", tts.spoken());
         assert!(tts.spoken()[0].contains("Known ban evader"));
@@ -3683,6 +4491,7 @@ mod tests {
                 },
             ))
             .await;
+        h.avatar_answer().await;
 
         assert_eq!(
             h.ui.player("usr_wearer").unwrap().advisory.as_deref(),

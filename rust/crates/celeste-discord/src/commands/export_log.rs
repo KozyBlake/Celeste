@@ -64,7 +64,7 @@ fn available_logs(logs_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
     // Private: a log holds every name, id and moderation action Celeste
     // saw, and the file used to be posted for the whole channel.
-    super::defer_private(ctx, command).await?;
+    super::defer(ctx, command).await?;
     let settings = { ctx.data.read().await.get::<SettingsKey>().cloned() };
     let Some(settings) = settings else {
         return super::reply_ephemeral(ctx, command, "Settings are not available.").await;

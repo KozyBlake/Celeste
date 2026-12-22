@@ -302,6 +302,34 @@ pub struct Avatar {
     /// fallback path.
     #[serde(rename = "unityPackages", default)]
     pub unity_packages: Vec<UnityPackage>,
+    /// Confirmed against `components/schemas/AvatarPerformance.yaml`.
+    #[serde(default)]
+    pub performance: Option<AvatarPerformance>,
+}
+
+/// The avatar's rating on each platform, in VRChat's wording.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AvatarPerformance {
+    pub standalonewindows: Option<String>,
+    pub android: Option<String>,
+    pub ios: Option<String>,
+}
+
+impl Avatar {
+    /// VRChat's PC rating for this avatar, from wherever it gives one.
+    pub fn pc_performance_rating(&self) -> Option<&str> {
+        fn real(rating: Option<&str>) -> Option<&str> {
+            rating.filter(|rating| !rating.is_empty() && !rating.eq_ignore_ascii_case("none"))
+        }
+        real(self.performance.as_ref().and_then(|performance| performance.standalonewindows.as_deref())).or_else(|| {
+            self.unity_packages
+                .iter()
+                .filter(|package| package.platform.as_deref() == Some("standalonewindows"))
+                // An impostor is a stand-in with a rating of its own.
+                .filter(|package| !package.variant.as_deref().is_some_and(|variant| variant.contains("impostor")))
+                .find_map(|package| real(package.performance_rating.as_deref()))
+        })
+    }
 }
 
 /// Confirmed against `components/schemas/GroupAnnouncement.yaml`. Every
@@ -408,7 +436,10 @@ pub struct Instance {
     pub capacity: Option<i64>,
     #[serde(rename = "ownerId")]
     pub owner_id: Option<String>,
-    pub closed: Option<serde_json::Value>,
+    /// When it was closed. VRChat still answers for a closed instance, for
+    /// as long as anybody is left in it at least.
+    #[serde(rename = "closedAt")]
+    pub closed_at: Option<String>,
     pub full: Option<bool>,
     #[serde(rename = "shortName")]
     pub short_name: Option<String>,
@@ -466,6 +497,10 @@ pub struct UnityPackage {
     pub platform: Option<String>,
     #[serde(rename = "unityVersion")]
     pub unity_version: Option<String>,
+    #[serde(rename = "performanceRating", default)]
+    pub performance_rating: Option<String>,
+    #[serde(default)]
+    pub variant: Option<String>,
 }
 
 #[cfg(test)]

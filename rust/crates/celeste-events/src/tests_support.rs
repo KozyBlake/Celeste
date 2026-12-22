@@ -83,6 +83,10 @@ impl CelesteUi for RecordingUi {
     fn set_instance(&self, instance: Option<InstanceState>) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).instance = instance;
     }
+
+    fn current_instance(&self) -> Option<InstanceState> {
+        self.calls().instance.clone()
+    }
 }
 
 /// Records every emission, and reports itself as emitting for every type so
@@ -109,8 +113,14 @@ impl crate::AuditEmitter for RecordingEmitter {
     async fn is_emitting(&self, _event_type: &str) -> bool {
         true
     }
-    async fn emit_auto_ban_request(&self, _l: &str, u: &str, _d: &str, m: &str) {
+    async fn emit_auto_ban_request(&self, _l: &str, u: &str, _d: &str, m: &str) -> bool {
         self.record(format!("auto_ban_request:{u}:{m}"));
+        true
+    }
+    async fn emit_players_present(&self, _l: &str, players: &[crate::PresentPlayer]) {
+        for player in players {
+            self.record(format!("present:{}", player.user_id));
+        }
     }
     async fn emit_user_join(&self, _t: NaiveDateTime, _l: &str, u: &str, _d: &str) {
         self.record(format!("user_join:{u}"));

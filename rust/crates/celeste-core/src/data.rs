@@ -166,8 +166,13 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> ObjDatum<T> {
     }
 
     fn load(&self) -> T {
+        let existed = self.path.is_file();
         match load_record(&self.path) {
             Loaded::Value(value) => value,
+            // Damaged, and set aside just now. These files have backups.
+            Loaded::Absent if existed => {
+                crate::file_backups::recover(&self.path, |text| serde_json::from_str(text).ok()).unwrap_or_default()
+            }
             Loaded::Absent => T::default(),
             Loaded::Unreadable => {
                 *self.unreadable.lock().unwrap_or_else(|e| e.into_inner()) = true;

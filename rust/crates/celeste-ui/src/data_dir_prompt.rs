@@ -22,16 +22,65 @@ use celeste_core::paths::{DataDirSource, ResolvedDataDir};
 /// Resolves the GUI startup folder. Legacy migration is offered inside the
 /// first-run setup window after the app opens; only storage location belongs
 /// in this pre-window native prompt.
-pub fn choose_startup_data_dir(resolved: &ResolvedDataDir) -> PathBuf {
+///
+/// `None` means the user chose to quit. An error means the question
+/// couldn't be asked: on Linux it needs `zenity`.
+pub fn choose_startup_data_dir(resolved: &ResolvedDataDir) -> Result<Option<PathBuf>, String> {
+    let mut resolved = resolved.clone();
+    while let Some(missing) = resolved.missing_remembered.take() {
+        match ask_about_missing_folder(&missing, &resolved.path)? {
+            MissingFolder::TryAgain => resolved = celeste_core::paths::resolve_data_dir(),
+            MissingFolder::UseUsual => {}
+            MissingFolder::Quit => return Ok(None),
+        }
+    }
     let default_dir = celeste_core::paths::default_data_dir();
-    match &resolved.source {
-        // Discovery found Java Scarlet, not an established Celeste folder.
-        // Start Celeste in its own location so the setup wizard can offer an
-        // additive import without ever treating Java settings as live.
+    Ok(Some(match &resolved.source {
         DataDirSource::Discovered => default_dir,
         DataDirSource::FirstRun => ask_where_to_store_data(&default_dir),
         _ => resolved.path.clone(),
-    }
+    }))
+}
+
+enum MissingFolder {
+    TryAgain,
+    UseUsual,
+    Quit,
+}
+
+/// Asks what to do when the folder Celeste was told to use isn't there.
+/// Quietly using another one looks like every record has vanished, and
+/// saves new ones where nobody will look for them.
+fn ask_about_missing_folder(missing: &Path, usual: &Path) -> Result<MissingFolder, String> {
+    const TRY_AGAIN: &str = "Try again";
+    const USE_USUAL: &str = "Use the usual folder this time";
+    const QUIT: &str = "Quit";
+    let answer = crate::dialogs::message(
+        "Celeste - data folder not found",
+        format!(
+            "Celeste keeps its data in:\n{}\n\nThat folder isn't there right now. If it is on a drive, connect the \
+             drive and choose \"{TRY_AGAIN}\".\n\nThe usual folder is:\n{}\nAnything recorded there stays there, \
+             and won't be in the folder above.",
+            missing.display(),
+            usual.display()
+        ),
+        rfd::MessageButtons::YesNoCancelCustom(TRY_AGAIN.into(), USE_USUAL.into(), QUIT.into()),
+        rfd::MessageLevel::Warning,
+    );
+    Ok(match answer {
+        Ok(rfd::MessageDialogResult::Yes) => MissingFolder::TryAgain,
+        Ok(rfd::MessageDialogResult::No) => MissingFolder::UseUsual,
+        Ok(rfd::MessageDialogResult::Custom(label)) if label == TRY_AGAIN => MissingFolder::TryAgain,
+        Ok(rfd::MessageDialogResult::Custom(label)) if label == USE_USUAL => MissingFolder::UseUsual,
+        Ok(rfd::MessageDialogResult::Custom(label)) if label == QUIT => MissingFolder::Quit,
+        // A plain "cancel" is also what comes back when nothing was shown.
+        _ => {
+            return Err(format!(
+                "Celeste's data folder {} isn't there. Connect the drive it is on, or set CELESTE_HOME to the folder to use.",
+                missing.display()
+            ))
+        }
+    })
 }
 
 /// Asks where to store data, remembers the answer for future runs, and

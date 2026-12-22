@@ -3,7 +3,7 @@
 //! simulation branch); permission checking and the linked-account
 //! requirement are real.
 
-use serenity::builder::{CreateCommand, CreateCommandOption, CreateInteractionResponseFollowup};
+use serenity::builder::{CreateCommand, CreateCommandOption};
 use serenity::client::Context;
 use serenity::model::application::{CommandInteraction, CommandOptionType, ResolvedValue};
 
@@ -29,10 +29,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
     // Same implementation as the ban path, with `ban: false` — see
     // `vrchat_user_ban::execute`.
     match super::vrchat_user_ban::execute(ctx, &command.user.id.to_string(), command.member.as_deref(), target_id, false).await {
-        Ok(message) => command
-            .create_followup(&ctx.http, CreateInteractionResponseFollowup::new().content(message))
-            .await
-            .map(|_| ()),
+        Ok(message) => super::send_pages(ctx, command, vec![message]).await,
         Err(message) => super::reply_ephemeral(ctx, command, &message).await,
     }
 }

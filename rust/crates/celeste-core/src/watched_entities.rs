@@ -32,7 +32,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::unique_strings::UniqueStrings;
-use crate::watched_groups::WatchedGroupType;
+use crate::watched_groups::{ImportCount, WatchedGroupType};
 
 /// Port of `VrcIds.id_user`: a legacy 10-character alphanumeric id, or
 /// `usr_<uuid>`.
@@ -99,6 +99,8 @@ pub struct WatchedEntities {
     file: PathBuf,
     validate_id: fn(&str) -> bool,
     entities: Mutex<HashMap<String, WatchedEntity>>,
+    /// Entries this version can't read, written back with the rest.
+    unknown: Vec<serde_json::Value>,
 }
 
 impl WatchedEntities {
@@ -106,29 +108,17 @@ impl WatchedEntities {
     /// `validate_id` are kept, matching Java's `idValid.test(id)` filter.
     pub fn open(dir: &Path, file_name: &str, validate_id: fn(&str) -> bool) -> Self {
         let file = dir.join(file_name);
-        let entities: HashMap<String, WatchedEntity> = match std::fs::read_to_string(&file) {
-            Ok(contents) => match serde_json::from_str::<Vec<Option<WatchedEntity>>>(&contents) {
-                Ok(loaded) => loaded
-                    .into_iter()
-                    .flatten()
-                    .filter(|e| validate_id(&e.id))
-                    .map(|e| (e.id.clone(), e))
-                    .collect(),
-                Err(err) => {
-                    tracing::error!(
-                        "Exception loading watched entities {}: {}",
-                        file.display(),
-                        err
-                    );
-                    HashMap::new()
-                }
-            },
-            Err(_) => HashMap::new(),
-        };
+        let (loaded, unknown) = crate::file_backups::read_list::<WatchedEntity>(&file);
+        let entities = loaded
+            .into_iter()
+            .filter(|e| validate_id(&e.id))
+            .map(|e| (e.id.clone(), e))
+            .collect();
         let list = WatchedEntities {
             file,
             validate_id,
             entities: Mutex::new(entities),
+            unknown,
         };
         if !list.file.is_file() {
             list.save();
@@ -139,7 +129,7 @@ impl WatchedEntities {
     fn save(&self) {
         let guard = self.entities.lock().unwrap_or_else(|e| e.into_inner());
         let entities: Vec<&WatchedEntity> = guard.values().collect();
-        match serde_json::to_string_pretty(&entities) {
+        match crate::file_backups::list_json(&entities, &self.unknown) {
             Ok(json) => {
                 if let Err(err) = crate::file_backups::write(&self.file, &json) {
                     tracing::error!(
@@ -175,13 +165,13 @@ impl WatchedEntities {
         serde_json::to_vec_pretty(&entities).context("serializing watched entities")
     }
 
-    pub fn import_json(&self, input: &[u8], overwrite: bool) -> Result<usize> {
+    pub fn import_json(&self, input: &[u8]) -> Result<ImportCount> {
         let entities: Vec<Option<WatchedEntity>> =
             serde_json::from_slice(input).context("parsing watched entities JSON")?;
-        Ok(self.import_entities(entities.into_iter().flatten(), overwrite))
+        Ok(self.import_entities(entities.into_iter().flatten()))
     }
 
-    pub fn import_legacy_csv(&self, input: &[u8], overwrite: bool) -> Result<usize> {
+    pub fn import_legacy_csv(&self, input: &[u8]) -> Result<ImportCount> {
         let mut reader = csv::ReaderBuilder::new()
             .has_headers(false)
             .flexible(true)
@@ -208,33 +198,30 @@ impl WatchedEntities {
             }
             entities.push(entity);
         }
-        Ok(self.import_entities(entities, overwrite))
+        Ok(self.import_entities(entities))
     }
 
-    fn import_entities(
-        &self,
-        entities: impl IntoIterator<Item = WatchedEntity>,
-        overwrite: bool,
-    ) -> usize {
-        let mut imported = 0;
+    /// Adds what isn't on the list yet, and leaves what is as it was.
+    fn import_entities(&self, entities: impl IntoIterator<Item = WatchedEntity>) -> ImportCount {
+        let mut count = ImportCount::default();
         {
             let mut current = self.entities.lock().unwrap_or_else(|e| e.into_inner());
-            for entity in entities
-                .into_iter()
-                .filter(|entity| (self.validate_id)(&entity.id))
-            {
-                if overwrite || !current.contains_key(&entity.id) {
-                    current.insert(entity.id.clone(), entity);
-                    imported += 1;
+            for entity in entities.into_iter().filter(|entity| (self.validate_id)(&entity.id)) {
+                match current.entry(entity.id.clone()) {
+                    std::collections::hash_map::Entry::Occupied(_) => count.kept += 1,
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(entity);
+                        count.added += 1;
+                    }
                 }
             }
         }
-        self.save();
-        imported
+        if count.added > 0 {
+            self.save();
+        }
+        count
     }
 
-    /// See [`crate::watched_groups::WatchedGroups::add_watched_group`]'s
-    /// docs for why this has no `bool` return unlike Java's.
     pub fn add_watched_entity(&self, entity: WatchedEntity) {
         self.entities
             .lock()
@@ -406,7 +393,7 @@ mod tests {
         let entities = WatchedEntities::open(dir.path(), "watched_users.json", is_valid_user_id);
         let csv =
             b"abcdefghij,WATCH,unused,true,Alert,One|TWO\ninvalid,WATCH,unused,false,nope,tag\n";
-        assert_eq!(entities.import_legacy_csv(csv, true).unwrap(), 1);
+        assert_eq!(entities.import_legacy_csv(csv).unwrap().added, 1);
         let entity = entities.get_watched_entity("abcdefghij").unwrap();
         assert_eq!(entity.r#type, WatchedGroupType::Nuisance);
         assert!(entity.tags.contains("one"));

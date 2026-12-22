@@ -135,7 +135,7 @@ async fn deliver(
 struct PlayerListEntry {
     user_id: String,
     display_name: String,
-    joined_at: NaiveDateTime,
+    joined_at: chrono::DateTime<chrono::Utc>,
     avatar_name: Option<String>,
     left: bool,
 }
@@ -159,7 +159,7 @@ impl PlayerListState {
             return;
         }
         let mut excess = left - PLAYERLIST_LEFT_KEPT;
-        let mut by_join: Vec<(usize, NaiveDateTime)> = self
+        let mut by_join: Vec<(usize, chrono::DateTime<chrono::Utc>)> = self
             .players
             .iter()
             .enumerate()
@@ -228,41 +228,7 @@ impl DiscordAuditEmitter {
         location: Option<&str>,
         message: CreateMessage,
     ) {
-        if self.http.read().await.is_none() {
-            // Not connected to Discord; Java's `jda == null` guard.
-            //
-            // An event that goes nowhere is the hardest kind of problem to
-            // report, because nothing appears anywhere. Each dead end says
-            // which one it was.
-            tracing::debug!(
-                "Nothing sent to Discord for \"{}\" — Celeste is not connected to Discord right now",
-                Self::readable_event(audit_ex.0)
-            );
-            return;
-        }
-        let Some(mut channel_id) = self.configured_channel(audit_ex.0, secret) else {
-            tracing::debug!(
-                "Nothing sent to Discord for \"{}\" — no channel is set for it",
-                Self::readable_event(audit_ex.0)
-            );
-            return;
-        };
-
-        if let Some(location) = location {
-            if let Some(embed_message) = self.data.live_instances_get_location_instance_embed_message(location, false) {
-                let same_channel = embed_message
-                    .channel_snowflake
-                    .as_deref()
-                    .and_then(|raw| raw.parse::<u64>().ok())
-                    .is_some_and(|configured| configured == channel_id.get());
-                if same_channel {
-                    if let Some(thread) = embed_message.thread_snowflake.as_deref().and_then(|raw| raw.parse::<u64>().ok())
-                    {
-                        channel_id = ChannelId::new(thread);
-                    }
-                }
-            }
-        }
+        let Some(channel_id) = self.destination(audit_ex, secret, location).await else { return };
 
         // Hand the post over rather than waiting for Discord to accept it;
         // see `Outbox`.
@@ -290,6 +256,47 @@ impl DiscordAuditEmitter {
                 Self::readable_event(audit_ex.0)
             );
         }
+    }
+
+    /// Where a post about `location` goes, or `None` when there is nowhere.
+    async fn destination(&self, audit_ex: (&str, u32), secret: bool, location: Option<&str>) -> Option<ChannelId> {
+        if self.http.read().await.is_none() {
+            // Not connected to Discord; Java's `jda == null` guard.
+            //
+            // An event that goes nowhere is the hardest kind of problem to
+            // report, because nothing appears anywhere. Each dead end says
+            // which one it was.
+            tracing::debug!(
+                "Nothing sent to Discord for \"{}\" — Celeste is not connected to Discord right now",
+                Self::readable_event(audit_ex.0)
+            );
+            return None;
+        }
+        let Some(mut channel_id) = self.configured_channel(audit_ex.0, secret) else {
+            tracing::debug!(
+                "Nothing sent to Discord for \"{}\" — no channel is set for it",
+                Self::readable_event(audit_ex.0)
+            );
+            return None;
+        };
+
+        if let Some(location) = location {
+            if let Some(embed_message) = self.data.live_instances_get_location_instance_embed_message(location, false) {
+                let same_channel = embed_message
+                    .channel_snowflake
+                    .as_deref()
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                    .is_some_and(|configured| configured == channel_id.get());
+                if same_channel {
+                    if let Some(thread) = embed_message.thread_snowflake.as_deref().and_then(|raw| raw.parse::<u64>().ok())
+                    {
+                        channel_id = ChannelId::new(thread);
+                    }
+                }
+            }
+        }
+
+        Some(channel_id)
     }
 
     /// An event type as a person would say it: `groupex.instance.user.video`
@@ -332,6 +339,7 @@ impl DiscordAuditEmitter {
         if self.configured_channel("groupex.instance.playerlist", false).is_none() { return; }
         let mut states = self.playerlists.lock().await;
         let state = states.entry(location.to_string()).or_default();
+        let timestamp = celeste_core::misc_utils::log_time_to_utc(timestamp);
         if let Some(player) = state.players.iter_mut().find(|player| player.user_id == user_id) {
             player.display_name = display_name.to_string();
             player.joined_at = timestamp;
@@ -437,7 +445,7 @@ impl DiscordAuditEmitter {
         let watched = self.watched_users.get_watched_entity(&player.user_id);
         if watched.is_some() { text.push_str("⚠️ "); }
         let name = escape_markdown(&player.display_name);
-        let joined = player.joined_at.and_utc().timestamp();
+        let joined = player.joined_at.timestamp();
         if compact {
             text.push_str(&format!("{name} · <t:{joined}:R>"));
         } else {
@@ -658,7 +666,7 @@ impl celeste_events::AuditEmitter for DiscordAuditEmitter {
         self.http.read().await.is_some() && self.configured_channel(event_type, false).is_some()
     }
 
-    async fn emit_auto_ban_request(&self, location: &str, user_id: &str, display_name: &str, matched: &str) {
+    async fn emit_auto_ban_request(&self, location: &str, user_id: &str, display_name: &str, matched: &str) -> bool {
         let embed = self
             .base_embed(audit_type::INSTANCE_ENFORCE)
             .title("Auto-ban: a moderator's decision")
@@ -670,14 +678,45 @@ impl celeste_events::AuditEmitter for DiscordAuditEmitter {
                 escape_markdown(matched),
             ))
             .field("User ID", format!("`{user_id}`"), false);
-        self.cond_emit_ex(
-            audit_type::INSTANCE_ENFORCE,
-            false,
-            false,
-            Some(location),
-            CreateMessage::new().embed(embed).components(vec![Self::moderation_buttons(user_id)]),
-        )
-        .await;
+        // Straight to Discord, not behind the join posts in the outbox:
+        // somebody has to act on this one while the person is still there.
+        let message = CreateMessage::new().embed(embed).components(vec![Self::moderation_buttons(user_id)]);
+        for attempt in 1..=3 {
+            let Some(channel) = self.destination(audit_type::INSTANCE_ENFORCE, false, Some(location)).await else { return false };
+            let Some(http) = self.http.read().await.clone() else { return false };
+            let limit = std::time::Duration::from_secs(20);
+            match tokio::time::timeout(limit, channel.send_message(&http, message.clone())).await {
+                Ok(Ok(_)) => return true,
+                Ok(Err(error)) => tracing::warn!(%error, attempt, "Could not post an auto-ban request"),
+                Err(_) => tracing::warn!(attempt, "Discord took too long to accept an auto-ban request"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        false
+    }
+
+    async fn emit_players_present(&self, location: &str, players: &[celeste_events::PresentPlayer]) {
+        if self.configured_channel("groupex.instance.playerlist", false).is_none() { return; }
+        let mut states = self.playerlists.lock().await;
+        let state = states.entry(location.to_string()).or_default();
+        for known in &mut state.players {
+            known.left = !players.iter().any(|player| player.user_id == known.user_id);
+        }
+        for player in players {
+            if !state.players.iter().any(|known| known.user_id == player.user_id) {
+                state.players.push(PlayerListEntry {
+                    user_id: player.user_id.clone(),
+                    display_name: player.display_name.clone(),
+                    joined_at: player.joined,
+                    avatar_name: player.avatar_name.clone(),
+                    left: false,
+                });
+            }
+        }
+        state.revision = state.revision.wrapping_add(1);
+        let revision = state.revision;
+        drop(states);
+        self.schedule_playerlist_edit(location.to_string(), revision);
     }
 
     async fn emit_user_join(&self, timestamp: NaiveDateTime, location: &str, user_id: &str, display_name: &str) {
@@ -1074,7 +1113,7 @@ mod tests {
 
     #[test]
     fn a_player_list_keeps_only_the_most_recent_departures() {
-        let start = chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap().and_hms_opt(0, 0, 0).unwrap();
+        let start = chrono::Utc::now();
         let mut state = PlayerListState::default();
         state.players.push(PlayerListEntry {
             user_id: "usr_here".into(),
