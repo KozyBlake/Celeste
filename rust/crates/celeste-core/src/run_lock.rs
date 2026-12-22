@@ -43,7 +43,8 @@ pub fn release() {
 }
 
 fn try_hold(data_dir: &Path, wait: Duration) -> std::io::Result<Option<File>> {
-    let file = File::options().create(true).append(true).open(data_dir.join(LOCK_FILE))?;
+    // `read`, because Windows won't lock a file opened only for appending.
+    let file = File::options().create(true).read(true).append(true).open(data_dir.join(LOCK_FILE))?;
     let deadline = Instant::now() + wait;
     loop {
         match file.try_lock() {

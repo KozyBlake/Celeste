@@ -257,8 +257,7 @@ pub fn move_target_problem(from: &Path, to: &Path) -> Option<String> {
         "gaud",
         "ex",
     ];
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let (from, target) = (real(from), real(to));
+    let (from, target) = (real_path(from), real_path(to));
     if target == from {
         return Some("That is already the data folder; nothing was moved.".to_string());
     }
@@ -275,6 +274,21 @@ pub fn move_target_problem(from: &Path, to: &Path) -> Option<String> {
         ));
     }
     None
+}
+
+/// `path` with links resolved, whether or not it exists yet. The part that
+/// does is resolved and the rest added back: Windows writes a resolved path
+/// differently (`\\?\C:\`), so one of each never look related.
+fn real_path(path: &Path) -> PathBuf {
+    for parent in path.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(parent) {
+            return match path.strip_prefix(parent) {
+                Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+                _ => real,
+            };
+        }
+    }
+    path.to_path_buf()
 }
 
 fn copy_tree(from: &Path, to: &Path, destination_root: &Path) -> std::io::Result<usize> {
