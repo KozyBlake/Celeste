@@ -16,6 +16,18 @@
 //! [`describe`] returning `None` is a gap, and the test at the bottom of
 //! this file fails with the list of ids that have one.
 
+/// Settings that can only be changed on the computer running Celeste.
+///
+/// Anyone with Manage Server can change Celeste's settings from Discord.
+/// These ones would let a Discord account reach past Discord: an address
+/// Celeste sends data to (an avatar search provider gets every avatar name
+/// Celeste sees), or the switch that keeps a fake join from causing a ban.
+pub const DESKTOP_ONLY: &[&str] = &[
+    "custom_avatar_search_providers",
+    "custom_avatar_search_providers_enabled",
+    "auto_ban_asks_moderator",
+];
+
 /// What `id` does, as a sentence to show beneath its label.
 pub fn describe(id: &str) -> Option<&'static str> {
     Some(match id {
@@ -33,11 +45,12 @@ pub fn describe(id: &str) -> Option<&'static str> {
         "advisory_flag_brief_visit" => "Flags a Visitor or Nuisance-rank account that leaves within a few seconds of joining - often less than one - the way accounts harvesting instances do. Says the rank, account age, group count and avatar Celeste already looked up at join, and posts to Discord under User Brief Visit, or to the User Leave channel when that has none. A new player whose game crashed on load looks the same from outside, so this states what happened and never acts on it.",
         "tts_announce_brief_visit" => "Speaks the brief-visit call-out.",
         "brief_visit_seconds" => "How quickly a Visitor or Nuisance account has to leave for the brief-visit call-out. VRChat's log is timed to the whole second, so a visit shorter than a second counts as 0.",
+        "advisory_flag_raid" => "Warns once when many accounts that are a week old or less, Visitor or Nuisance rank, or in a malicious or nuisance watched group join within 30 seconds. Lists them in the raids folder of your data folder, and posts to Discord under Raid Alert, or to the Instance Enforcement channel if that isn't set. Real newcomers can arrive together and a world can write fake joins, so Celeste never acts on this by itself.",
+        "tts_announce_raid" => "Speaks the raid alert once and leaves out the usual call-outs for the accounts in it. Watched users, watched groups, lookalike names and auto-ban matches are still called out.",
+        "raid_accounts" => "How many such accounts have to join within 30 seconds for a raid alert.",
         "advisory_flag_bot_indicator" => "Flags a player whose VRChat bio advertises an automation service, from the list in bot_bio_markers.json. Celeste never acts on this by itself: a bio is text its owner typed, so it can be a joke or a frame-up as easily as a confession. Reading a bio costs one extra API request per join, made only while this or the matching TTS setting is on.",
         "tts_announce_bot_indicator" => "Speaks a warning, naming the matched string, when a joining player's bio advertises an automation service.",
         "advisory_flag_nuisance_rank" => "Flags players VRChat has marked as a probable nuisance.",
-        "advisory_translate_endpoint" => "LibreTranslate server used to translate advisory text. Leave empty to skip translation.",
-        "advisory_translate_api_key" => "API key for that translation server, if it needs one.",
 
         // ── Spoken announcements ─────────────────────────────────────────
         "tts_announce_watched_users" => "Speaks a warning when a watched user joins.",
@@ -87,8 +100,6 @@ pub fn describe(id: &str) -> Option<&'static str> {
         "audit_polling_interval" => "How often to poll VRChat for new group audit events, in seconds.",
         "update_check_on_launch" => "Asks GitHub once at startup whether a newer Celeste has been released, and shows a note in the status bar if so. Nothing is downloaded or installed. Turn it off to make no request outside VRChat and Discord.",
         "audit_catchup_max_days" => "How much backlog to work through on startup, in days, after Celeste has been closed for a while.",
-        "attempt_avatar_image_match" => "Identifies a player's avatar by matching its image when the name alone is ambiguous. Costs extra API calls.",
-        "training_mode_enabled" => "Routes simulated moderation events to the training channel instead of the real log.",
 
         // ── Discord: pings on moderation events ──────────────────────────
         "discord_ping_instance_warn" => "Mentions the acting moderator when an instance warning is logged.",
@@ -101,7 +112,7 @@ pub fn describe(id: &str) -> Option<&'static str> {
         "discord_ping_outstanding_member_remove" => "Mentions them again if a removal is still untagged and undescribed.",
         "discord_ping_outstanding_user_ban" => "Mentions them again if a ban is still untagged and undescribed.",
         "discord_ping_outstanding_user_unban" => "Mentions them again if an unban is still untagged and undescribed.",
-        "discord_bundle_instance_kick_with_user_ban" => "Posts an instance kick inside the ban thread it caused, rather than as its own entry.",
+        "discord_bundle_instance_kick_with_user_ban" => "Posts a kick in the thread of the ban it came with, instead of in the channel. Only when the same moderator did both within a minute.",
 
         // ── Discord: server ──────────────────────────────────────────────
         "discord_kick_ban_enabled" => "Enables /discord-kick and /discord-ban for moderating the Discord server itself.",
@@ -113,18 +124,12 @@ pub fn describe(id: &str) -> Option<&'static str> {
         "link_vrchat_manual_verify_message" => "Message shown to someone who has to verify manually.",
 
         // ── VRChat reports ───────────────────────────────────────────────
-        "vrchat_report_email" => "Address VRChat replies to when you file a report.",
-        "vrchat_report_template_footer" => "Text appended to the bottom of every generated report.",
 
         // ── Avatar search ────────────────────────────────────────────────
         "custom_avatar_search_providers_enabled" => "Searches your chosen avatar databases instead of the built-in set.",
         "custom_avatar_search_providers" => "Which avatar databases to search.",
 
         // ── Evidence capture ─────────────────────────────────────────────
-        "evidence_enabled" => "Enables evidence capture.",
-        "evidence_capture_enabled" => "Presses the capture hotkey automatically after a moderation action.",
-        "evidence_capture_hotkey" => "The key combination to press.",
-        "evidence_file_path_format" => "Where captures are saved, and how they are named.",
 
         // ── Maintenance ──────────────────────────────────────────────────
         "cache_cleanup_enabled" => "Deletes old caches, logs and temporary audio on a schedule.",
@@ -135,7 +140,6 @@ pub fn describe(id: &str) -> Option<&'static str> {
         "ui_left_player_dim_percent" => "How far to fade players who have left, so they stay readable without competing with the people still present.",
         "ui_accent_headers" => "Tints section headings with your accent colour.",
         "ui_confirm_group_invite" => "Asks before sending a group invite.",
-        "ui_show_during_load" => "Opens the window while Celeste is still starting, rather than when it is ready.",
         "ui_show_cli_tab" => "Shows the CLI tab.",
 
         // ── Remembered answers, not really settings ──────────────────────
@@ -144,7 +148,6 @@ pub fn describe(id: &str) -> Option<&'static str> {
         "tutorial_progress_step" => "Remembers how far you got in the guided tour so Help can offer to resume it.",
         "discord_setup_prompted" => "Remembers that you have been offered Discord setup.",
         "vrchat_setup_prompted" => "Remembers that you have been offered VRChat setup.",
-        "discord_kick_ban_prompted" => "Remembers that you have been asked about the Discord moderation commands.",
 
         // ── Mobile companion (out of scope; hidden in the UI) ────────────
 

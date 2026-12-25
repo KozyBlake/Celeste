@@ -20,7 +20,7 @@ pub mod emitter;
 mod tests_support;
 pub mod listener;
 
-pub use emitter::{
+pub use emitter::{RaidPost,
     AuditEmitter, AvatarSearch, NoAvatarSearch, NoopAuditEmitter, NoopTts, SearchedAvatar,
     PresentPlayer, SpawnedFile, SpawnedProp, TtsSink,
 };

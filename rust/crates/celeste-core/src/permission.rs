@@ -6,13 +6,8 @@
 //! `SelectOption`, `OptionMapping`, `CommandAutoCompleteInteractionEvent`,
 //! reflection over `Class<DE>`) plus Levenshtein-sorted autocomplete. That
 //! framework doesn't have a line-for-line Rust translation — serenity's
-//! command-choice API is shaped differently — so it isn't ported here; it
-//! belongs with the `celeste-discord` command layer (task 5 in PORTING.md),
-//! once there's a concrete serenity-based design for "enum as a slash
-//! command option" to port it *onto* rather than transliterating JDA
-//! generics that don't map over. Only the plain data (id/title lookup) is
-//! ported here, since every other Celeste subsystem needs that regardless of
-//! how Discord command options end up wired.
+//! command-choice API is shaped differently — so `celeste-discord` makes its
+//! choices from the plain data (id/title lookup) here.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CelestePermission {

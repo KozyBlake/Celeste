@@ -12,7 +12,6 @@ tokio.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-thiserror.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 uuid.workspace = true
@@ -29,7 +28,7 @@ unicode-normalization.workspace = true
 unicode-general-category.workspace = true
 deunicode.workspace = true
 zip.workspace = true
-sevenz-rust.workspace = true
+sevenz-rust2.workspace = true
 tar.workspace = true
 flate2.workspace = true
 bzip2.workspace = true
@@ -53,8 +52,9 @@ keyring = { version = "3.6", default-features = false, features = ["apple-native
 # Making the saved-login files readable by the current account only, when
 # the data folder sits outside the user profile.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"

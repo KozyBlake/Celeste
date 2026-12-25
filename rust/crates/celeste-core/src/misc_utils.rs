@@ -31,7 +31,9 @@ pub fn maybe_ellipsis(max_length: usize, value: &str) -> String {
 /// avatar search provider means the matches Celeste shows moderators.
 pub fn is_encrypted_or_local_url(url: &str) -> bool {
     let url = url.trim();
-    if url.len() > "https://".len() && url[..8].eq_ignore_ascii_case("https://") {
+    // `get`, not `url[..8]`: that ends the program when the eighth byte is
+    // in the middle of a character, as in "http://é".
+    if url.len() > "https://".len() && url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")) {
         return true;
     }
     let Some(rest) = url.get(..7).filter(|scheme| scheme.eq_ignore_ascii_case("http://")).map(|_| &url[7..]) else {
@@ -115,5 +117,11 @@ mod tests {
     #[test]
     fn truncates_on_a_char_boundary() {
         assert_eq!(maybe_ellipsis(3, "héllo"), "hé\u{2026}");
+    }
+
+    #[test]
+    fn an_odd_character_in_an_address_is_not_fatal() {
+        assert!(!super::is_encrypted_or_local_url("http://\u{e9}.example"));
+        assert!(!super::is_encrypted_or_local_url("https:/\u{200d}/example.com"));
     }
 }

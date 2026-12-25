@@ -135,6 +135,15 @@ fn next_failure(previous: Option<&FailureState>, base: Duration, now: Instant) -
     }
 }
 
+/// What the avatar databases found between them.
+#[derive(Debug, Default)]
+pub struct AvatarAnswers {
+    pub avatars: Vec<VrcxAvatar>,
+    pub answered: usize,
+    /// How many gave no answer, so that nothing found says nothing.
+    pub silent: usize,
+}
+
 pub struct AvatarSearch {
     client: reqwest::Client,
     state: Mutex<SearchState>,
@@ -181,8 +190,8 @@ impl AvatarSearch {
         }).collect())
     }
 
-    pub async fn search_all(&self, providers: &[String], search: &str) -> Vec<VrcxAvatar> {
-        let mut all = Vec::new();
+    pub async fn search_all(&self, providers: &[String], search: &str) -> AvatarAnswers {
+        let mut all = AvatarAnswers::default();
         for provider in providers {
             // The owner explicitly excluded World Balancer. Filter at the
             // request boundary as well as removing it from defaults so a
@@ -191,8 +200,12 @@ impl AvatarSearch {
             if is_world_balancer(provider) {
                 continue;
             }
-            if let Some(results) = self.search_cached(provider, SEARCH_N, search).await {
-                all.extend(results.iter().cloned());
+            match self.search_cached(provider, SEARCH_N, search).await {
+                Some(results) => {
+                    all.answered += 1;
+                    all.avatars.extend(results.iter().cloned());
+                }
+                None => all.silent += 1,
             }
         }
         all
@@ -215,7 +228,7 @@ impl AvatarSearch {
                     "Skipping this avatar search provider: it is not an https:// address, and a plain http answer can be altered on the way"
                 );
             }
-            return Some(Arc::new(Vec::new()));
+            return None;
         }
         let key = (provider.to_string(), n, search.to_string());
         {
@@ -554,6 +567,7 @@ impl celeste_events::AvatarSearch for ListenerAvatarSearch {
         self.search
             .search_all(&self.providers(), avatar_display_name)
             .await
+            .avatars
             .into_iter()
             // Java filters to exact name equality before treating a result
             // as identification.
@@ -574,6 +588,19 @@ impl celeste_events::AvatarSearch for ListenerAvatarSearch {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// RUSTSEC-2026-0650: about 10 KB of this overflowed the stack, which
+    /// ends the whole program. Going back to an older serde_json crashes here.
+    #[test]
+    fn a_crafted_answer_does_not_end_the_program() {
+        let mut answer = "1".to_string();
+        for _ in 0..16 {
+            let nested = format!("{}{answer}{}", "[".repeat(120), "]".repeat(120));
+            let text = nested.replace('\\', "\\u005c").replace('"', "\\u0022");
+            answer = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let _ = serde_json::from_slice::<Value>(answer.as_bytes());
+    }
 
     #[test]
     fn a_provider_that_keeps_failing_waits_longer_each_time() {

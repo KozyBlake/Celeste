@@ -146,7 +146,9 @@ remove-menu    set-message    set-silent       remove-tag
 /config-set suggested-moderation period-days
 ```
 
-`/settings edit` is the typed editor for everything in [SETTINGS.md](SETTINGS.md).
+`/settings edit` is the typed editor for what is in [SETTINGS.md](SETTINGS.md), except the few settings marked there as only in the desktop app.
+
+The two `time-of-day` commands post the moderation summary and the list of outstanding moderation every day at that time, to the channels set for them with `/set-audit-ex-channel`.
 </details>
 
 <details>
@@ -180,6 +182,7 @@ Some command families are deliberately not included:
 - **The whole `/schedule` family** (25 commands) — VRChat calendar events.
 - **Report templates** (5 `/config-set report-template` commands).
 - **`/submit-evidence`.**
+- **`/set-training-channel`** — Celeste has no training mode.
 - **`/server-restart update-now`** — Celeste ships as a native binary with no self-updater. `/server-restart restart-now` still works.
 
 A test compares the registered commands against a committed inventory on every build, so nothing else can go missing unnoticed.
@@ -199,7 +202,6 @@ The CLI tab (View → CLI, or `Settings → Appearance`) accepts:
 | `logout` | end the VRChat session |
 | `explore` | open the data folder |
 | `importgroups`, `importgroupsjson` | bulk-import watched groups |
-| `restore-advisories`, `translate-advisories` | advisory maintenance |
 | `popup-test`, `vrchatapi-test` | diagnostics |
 | `repair-secure-store` | rebuild the encrypted credential store |
 | `clear` | clear the console |
@@ -210,14 +212,13 @@ The CLI tab (View → CLI, or `Settings → Appearance`) accepts:
 ### Interoperability
 
 Celeste links to the official VRChat website wherever possible — user profiles, group posts, instances and more.
-It can also generate a link that pre-fills the VRChat Help Desk report form from the custom tags on a moderation event, which cuts out a step and a class of transcription mistake.
 
 ---
 
 ### Reliability and health monitoring
 
 - A background watchdog turns silent failure modes into loud, recoverable ones: if the VRChat log goes quiet while the game is running, or the VRChat session expires mid-run, Celeste raises a popup, attempts unattended re-login, and (with `/set-ops-alert-channel`) posts a Discord health alert. A healthy session is never torn down just because it is old.
-- Data files (watched lists, settings, Discord config, moderation tags, …) are written crash-safely and keep the last several dated backups in a `backups/` folder beside each file, so a crash mid-write cannot lose a blocklist.
+- Data files (watched lists, settings, Discord config, moderation tags, …) are written crash-safely and keep dated backups in a `backups/` folder beside each file, the last several and one for each of the last seven days, so a crash mid-write cannot lose a blocklist.
 - After downtime, Celeste catches up on the missed audit log quickly and at most `audit_catchup_max_days` back (default 14, see [SETTINGS.md](SETTINGS.md)), so live moderation posts resume within minutes rather than replaying months of old events.
 - The **Diagnostics** view (Help → *Celeste: Diagnostics…*) shows connectivity, rate-limit and avatar-provider status from cached state, without making extra API calls.
 
@@ -225,7 +226,7 @@ It can also generate a link that pre-fills the VRChat Help Desk report form from
 
 ### Desktop notifications
 
-- Advisories can raise native desktop notifications (Windows Action Center, Linux through the desktop's own notification service, macOS `osascript` — PowerShell is never invoked), configured per category in **Settings → Desktop Notifications**.
+- Advisories can raise native desktop notifications (the Windows notification centre, Linux through the desktop's own notification service, macOS through `osascript`; PowerShell is never invoked), configured per category in **Settings → Desktop Notifications**.
 
 ---
 

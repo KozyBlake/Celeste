@@ -18,9 +18,8 @@
 //!    resolved one layer earlier.
 //! 2. **No training view.** Java keeps a parallel `parkedPlayers` map so
 //!    `ScarletSimulation`'s training mode can show fake rows while the real
-//!    instance carries on underneath. Training mode is deliberately out of
-//!    scope for this port (see PORTING.md's scope section), so there is one
-//!    player map and `clear_instance` always clears it.
+//!    instance carries on underneath. Celeste has no training mode, so there
+//!    is one player map and `clear_instance` always clears it.
 
 use chrono::NaiveDateTime;
 
@@ -35,9 +34,8 @@ pub const NO_PRIORITY: i32 = i32::MIN + 1;
 ///
 /// The full Java type wraps a `VersionedFile`, a `ModelFile` and a
 /// `FileAnalysis`; the remaining fields (upload sizes, platform, version
-/// history) are only read by the avatar-hydration path, which is not ported
-/// yet — see PORTING.md. Extending this struct is the right move when it
-/// lands, rather than inventing a partial model now.
+/// history) are only read by Java's avatar-hydration path, which Celeste
+/// doesn't have.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AvatarBundleInfo {
     pub file_id: Option<String>,
@@ -101,8 +99,13 @@ pub struct ConnectedPlayer {
     avatar_advisory: Option<String>,
     avatar_text_color: Option<(u8, u8, u8)>,
     avatar_priority: i32,
+    vote_kick: bool,
 
     pub is_rejoin_from_prev: bool,
+    /// One of the accounts in a raid alert.
+    pub raider: bool,
+    /// VRChat's log said they were kicked, and they haven't come back.
+    pub kicked: bool,
 }
 
 impl ConnectedPlayer {
@@ -130,7 +133,10 @@ impl ConnectedPlayer {
             avatar_advisory: None,
             avatar_text_color: None,
             avatar_priority: NO_PRIORITY,
+            vote_kick: false,
             is_rejoin_from_prev: false,
+            raider: false,
+            kicked: false,
         }
     }
 
@@ -152,6 +158,12 @@ impl ConnectedPlayer {
         self.rebuild_advisory_and_style();
     }
 
+    /// Whether the instance is voting on kicking them.
+    pub fn set_vote_kick(&mut self, vote_kick: bool) {
+        self.vote_kick = vote_kick;
+        self.rebuild_advisory_and_style();
+    }
+
     pub fn base_advisory(&self) -> Option<&str> {
         self.base_advisory.as_deref()
     }
@@ -169,6 +181,12 @@ impl ConnectedPlayer {
         } else {
             self.priority = self.base_priority;
             self.text_color = self.base_text_color;
+        }
+        if self.vote_kick {
+            // Above people who are only new, below the watched ones.
+            self.advisory = join_advisory_parts(self.advisory.as_deref(), Some("Vote to kick started"));
+            self.priority = self.priority.max(1);
+            self.text_color = self.text_color.or(Some((235, 165, 65)));
         }
     }
 }
@@ -235,6 +253,8 @@ pub struct PlayerJoin {
     /// in the live path `check_player` runs *before* the row is created, so
     /// an update would target a row that does not exist yet and be dropped.
     pub watched_memberships: Vec<crate::watched_membership::WatchedMembership>,
+    /// One of the accounts in a raid alert.
+    pub raider: bool,
 }
 
 impl PlayerJoin {
@@ -255,6 +275,7 @@ impl PlayerJoin {
             avatar_name: None,
             avatar_info: None,
             watched_memberships: Vec::new(),
+            raider: false,
         }
     }
 }
@@ -306,6 +327,8 @@ pub trait CelesteUi: Send + Sync {
     fn active_player_ids(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Raises a notification on this computer's desktop, where there is one.
+    fn desktop_notification(&self, _title: &str, _body: &str) {}
     /// A VRChat session ended without an orderly shutdown. Default no-op
     /// so headless runs and tests stay source-compatible.
     fn report_vrchat_crash(&self, _report: crate::crash_watch::CrashReport) {}

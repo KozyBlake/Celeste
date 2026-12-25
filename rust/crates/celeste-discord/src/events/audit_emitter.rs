@@ -21,18 +21,17 @@
 //! **Not ported, tracked rather than faked:** the "Report <content>" links
 //! on the spawn embeds (Java builds VRChat-Zendesk help-desk URLs through
 //! `VRChatHelpDeskURLs`, a large per-category form-field builder that isn't
-//! ported), and the training-mode
-//! channel split (training mode is out of scope — see PORTING.md).
+//! ported), and the training-mode channel split (Celeste has no training
+//! mode).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::NaiveDateTime;
 use celeste_core::data::CelesteData;
-use celeste_core::settings::Settings;
 use celeste_core::staff_list::StaffList;
 use celeste_core::watched_entities::WatchedEntities;
-use serenity::builder::{CreateActionRow, CreateButton, CreateEmbed, CreateEmbedFooter, CreateMessage, EditMessage};
+use serenity::builder::{CreateActionRow, CreateAttachment, CreateButton, CreateEmbed, CreateEmbedFooter, CreateMessage, EditMessage};
 use serenity::model::id::{ChannelId, MessageId};
 use serenity::model::Colour;
 
@@ -56,6 +55,10 @@ pub mod audit_type {
     pub const SPAWN_PROP: (&str, u32) = ("groupex.instance.user.prop", 0x7F007F);
     pub const INSTANCE_INACTIVE: (&str, u32) = ("groupex.instance.inactive", 0x7F7FFF);
     pub const INSTANCE_ENFORCE: (&str, u32) = ("groupex.instance.enforce", 0xFF0000);
+    /// Celeste's own: many throwaway accounts joining together.
+    pub const RAID: (&str, u32) = ("groupex.instance.raid", 0xFF0000);
+    /// Something Celeste was meant to do by itself and couldn't.
+    pub const ACTION_FAIL: (&str, u32) = ("groupex.action.fail", 0xFF0000);
 }
 
 /// Java's `ScarletDiscord.FOOTER_PREFIX`.
@@ -68,7 +71,6 @@ pub struct DiscordAuditEmitter {
     http: SharedHttp,
     config: Arc<DiscordConfigStore>,
     data: Arc<CelesteData>,
-    settings: Arc<Settings>,
     staff_list: Arc<StaffList>,
     watched_users: Arc<WatchedEntities>,
     playerlists: Arc<tokio::sync::Mutex<HashMap<String, PlayerListState>>>,
@@ -189,7 +191,6 @@ impl DiscordAuditEmitter {
         http: SharedHttp,
         config: Arc<DiscordConfigStore>,
         data: Arc<CelesteData>,
-        settings: Arc<Settings>,
         staff_list: Arc<StaffList>,
         watched_users: Arc<WatchedEntities>,
     ) -> Self {
@@ -197,7 +198,6 @@ impl DiscordAuditEmitter {
             http,
             config,
             data,
-            settings,
             staff_list,
             watched_users,
             playerlists: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -214,7 +214,7 @@ impl DiscordAuditEmitter {
         if trimmed.is_empty() {
             return None;
         }
-        trimmed.parse::<u64>().ok().map(ChannelId::new)
+        crate::data::snowflake(trimmed).map(ChannelId::new)
     }
 
     /// Port of `condEmitEx`: resolve the destination (including the live
@@ -258,6 +258,25 @@ impl DiscordAuditEmitter {
         }
     }
 
+    /// Straight to Discord, not behind the join posts in the outbox: for
+    /// what somebody has to act on while it is happening. Returns whether it
+    /// was posted.
+    async fn send_now(&self, audit_ex: (&str, u32), location: &str, message: CreateMessage) -> bool {
+        let event = Self::readable_event(audit_ex.0);
+        for attempt in 1..=3 {
+            let Some(channel) = self.destination(audit_ex, false, Some(location)).await else { return false };
+            let Some(http) = self.http.read().await.clone() else { return false };
+            let limit = std::time::Duration::from_secs(20);
+            match tokio::time::timeout(limit, channel.send_message(&http, message.clone())).await {
+                Ok(Ok(_)) => return true,
+                Ok(Err(error)) => tracing::warn!(%error, attempt, "Could not post \"{event}\" to Discord"),
+                Err(_) => tracing::warn!(attempt, "Discord took too long to accept \"{event}\""),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        false
+    }
+
     /// Where a post about `location` goes, or `None` when there is nowhere.
     async fn destination(&self, audit_ex: (&str, u32), secret: bool, location: Option<&str>) -> Option<ChannelId> {
         if self.http.read().await.is_none() {
@@ -285,10 +304,10 @@ impl DiscordAuditEmitter {
                 let same_channel = embed_message
                     .channel_snowflake
                     .as_deref()
-                    .and_then(|raw| raw.parse::<u64>().ok())
+                    .and_then(crate::data::snowflake)
                     .is_some_and(|configured| configured == channel_id.get());
                 if same_channel {
-                    if let Some(thread) = embed_message.thread_snowflake.as_deref().and_then(|raw| raw.parse::<u64>().ok())
+                    if let Some(thread) = embed_message.thread_snowflake.as_deref().and_then(crate::data::snowflake)
                     {
                         channel_id = ChannelId::new(thread);
                     }
@@ -403,8 +422,8 @@ impl DiscordAuditEmitter {
     async fn flush_playerlist(&self, location: &str, players: &[PlayerListEntry]) {
         let Some(instance) = self.data.live_instances_get_location_instance_embed_message(location, false) else { return };
         let (Some(thread_id), Some(message_id)) = (
-            instance.thread_snowflake.as_deref().and_then(|id| id.parse::<u64>().ok()),
-            instance.playerlist_message_snowflake.as_deref().and_then(|id| id.parse::<u64>().ok()),
+            instance.thread_snowflake.as_deref().and_then(crate::data::snowflake),
+            instance.playerlist_message_snowflake.as_deref().and_then(crate::data::snowflake),
         ) else { return };
         let Some(http) = self.http.read().await.clone() else { return };
         let embed = self.playerlist_embed(players);
@@ -460,13 +479,6 @@ impl DiscordAuditEmitter {
         if player.left { text.push_str("~~"); }
         text.push('\n');
         text
-    }
-
-    fn requesting_email(&self) -> Option<String> {
-        // Only used by the not-yet-ported help-desk report links; kept so
-        // the setting isn't silently forgotten when they land.
-        let _ = &self.settings;
-        None
     }
 
     /// Java `emitExtendedInstanceInactive`, sent after a previously tracked
@@ -575,11 +587,12 @@ fn push_fitting(text: &mut String, lines: Vec<String>, what: &str) {
 
 /// Java wraps user text in `MarkdownSanitizer.escape`; this escapes the same
 /// active characters so a display name containing `*` or `_` can't reformat
-/// the embed.
+/// the embed, and `<`, which begins what Discord shows as a date, a channel
+/// or somebody's name.
 pub(crate) fn escape_markdown(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
-        if matches!(c, '*' | '_' | '~' | '`' | '>' | '|' | '\\' | '[' | ']' | '(' | ')' | '#' | '-' | '+' | '.' | '!') {
+        if matches!(c, '*' | '_' | '~' | '`' | '<' | '>' | '|' | '\\' | '[' | ']' | '(' | ')' | '#' | '-' | '+' | '.' | '!') {
             out.push('\\');
         }
         out.push(c);
@@ -609,7 +622,7 @@ pub(crate) fn field_value(value: String) -> Option<String> {
 
 /// Text shown inside a `code span`: backticks would end the span early and
 /// let the rest be read as formatting, so they are swapped for a lookalike.
-fn code_span(value: &str, max_chars: usize) -> String {
+pub(crate) fn code_span(value: &str, max_chars: usize) -> String {
     let cleaned: String = value.replace('`', "ˋ");
     let inner = if cleaned.chars().count() > max_chars {
         let mut clipped: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
@@ -619,6 +632,12 @@ fn code_span(value: &str, max_chars: usize) -> String {
         cleaned
     };
     format!("`{inner}`")
+}
+
+/// Text for the inside of a ``` block, which three backticks in a player's
+/// bio would end early.
+pub(crate) fn code_block(value: &str) -> String {
+    value.replace("```", "ˋˋˋ")
 }
 
 /// One line per item, as many as fit in a field, then how many were left
@@ -666,6 +685,21 @@ impl celeste_events::AuditEmitter for DiscordAuditEmitter {
         self.http.read().await.is_some() && self.configured_channel(event_type, false).is_some()
     }
 
+    async fn emit_action_failure(&self, what: &str, user: Option<(&str, &str)>, why: &str) {
+        let mut embed = self
+            .base_embed(audit_type::ACTION_FAIL)
+            .title(format!("Failed: {what}"))
+            .field("Reason", field_value(escape_markdown(why)).unwrap_or_else(|| "*(none given)*".to_string()), false);
+        let mut message = CreateMessage::new();
+        if let Some((id, name)) = user {
+            embed = embed
+                .description(format!("### [{}]({})", escape_markdown(name), user_link(id)))
+                .field("User ID", format!("`{id}`"), false);
+            message = message.components(vec![Self::moderation_buttons(id)]);
+        }
+        self.cond_emit_ex(audit_type::ACTION_FAIL, false, false, None, message.embed(embed)).await;
+    }
+
     async fn emit_auto_ban_request(&self, location: &str, user_id: &str, display_name: &str, matched: &str) -> bool {
         let embed = self
             .base_embed(audit_type::INSTANCE_ENFORCE)
@@ -678,21 +712,36 @@ impl celeste_events::AuditEmitter for DiscordAuditEmitter {
                 escape_markdown(matched),
             ))
             .field("User ID", format!("`{user_id}`"), false);
-        // Straight to Discord, not behind the join posts in the outbox:
-        // somebody has to act on this one while the person is still there.
         let message = CreateMessage::new().embed(embed).components(vec![Self::moderation_buttons(user_id)]);
-        for attempt in 1..=3 {
-            let Some(channel) = self.destination(audit_type::INSTANCE_ENFORCE, false, Some(location)).await else { return false };
-            let Some(http) = self.http.read().await.clone() else { return false };
-            let limit = std::time::Duration::from_secs(20);
-            match tokio::time::timeout(limit, channel.send_message(&http, message.clone())).await {
-                Ok(Ok(_)) => return true,
-                Ok(Err(error)) => tracing::warn!(%error, attempt, "Could not post an auto-ban request"),
-                Err(_) => tracing::warn!(attempt, "Discord took too long to accept an auto-ban request"),
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        self.send_now(audit_type::INSTANCE_ENFORCE, location, message).await
+    }
+
+    async fn emit_raid(&self, location: &str, raid: &celeste_events::RaidPost) -> Option<bool> {
+        let route = if self.configured_channel(audit_type::RAID.0, false).is_some() {
+            audit_type::RAID
+        } else {
+            audit_type::INSTANCE_ENFORCE
+        };
+        self.configured_channel(route.0, false)?;
+        let embed = self.base_embed(audit_type::RAID).title(raid.title).description(format!(
+            "### {}\nIn [a group instance]({}).\n\n{}",
+            escape_markdown(&raid.summary),
+            launch_link(location),
+            raid.advice,
+        ));
+        // Discord takes ten files on one message.
+        let mut parts = raid.files.chunks(10);
+        let attach = |message: CreateMessage, files: &[(String, String)]| {
+            files.iter().fold(message, |message, (name, text)| {
+                message.add_file(CreateAttachment::bytes(text.as_bytes(), name.as_str()))
+            })
+        };
+        let first = attach(CreateMessage::new().embed(embed), parts.next().unwrap_or_default());
+        let mut sent = self.send_now(route, location, first).await;
+        for files in parts {
+            sent &= self.send_now(route, location, attach(CreateMessage::new(), files)).await;
         }
-        false
+        Some(sent)
     }
 
     async fn emit_players_present(&self, location: &str, players: &[celeste_events::PresentPlayer]) {
@@ -886,9 +935,8 @@ impl celeste_events::AuditEmitter for DiscordAuditEmitter {
             .field("Target User ID", format!("`{target_id}`"), false);
         if let (Some(actor_id), Some(actor_name)) = (actor_id, actor_display_name) {
             embed = embed
-                .author(
-                    serenity::builder::CreateEmbedAuthor::new(escape_markdown(actor_name)).url(user_link(actor_id)),
-                )
+                // Not escaped: Discord shows the author line as it is.
+                .author(serenity::builder::CreateEmbedAuthor::new(actor_name).url(user_link(actor_id)))
                 .field("Initiating User ID", format!("`{actor_id}`"), false);
         }
         let mut message = CreateMessage::new().embed(embed);
@@ -924,7 +972,6 @@ impl celeste_events::AuditEmitter for DiscordAuditEmitter {
         if content_id.starts_with("file_") {
             embed = embed.image(format!("https://api.vrchat.cloud/api/1/file/{content_id}/1/file"));
         }
-        let _ = self.requesting_email();
         self.cond_emit_ex(
             audit_type::SPAWN_PEDESTAL,
             false,

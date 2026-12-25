@@ -247,7 +247,7 @@ fn inspect_log(path: &Path) -> Option<ClientLogSession> {
         // Overlapped, so the line split here is whole in the next window.
         end = start + 64 * 1024;
     }
-    let (display_name, user_id) = facts.user.or(signed_in.user)?;
+    let (display_name, user_id) = signed_in.user.or(facts.user)?;
     Some(ClientLogSession {
         file: path.to_path_buf(),
         user_id,
@@ -271,8 +271,17 @@ impl LogFacts {
         use crate::log_tail::LogEventKind;
         let Some((_timestamp, _level, text)) = crate::log_tail::parse_log_line(line) else { return };
         match crate::log_tail::parse_entry_text(text) {
-            Some(LogEventKind::UserAuthenticated { display_name, user_id }) => self.user = Some((display_name, user_id)),
-            Some(LogEventKind::UserJoined { location }) => self.location = Some(Some(location)),
+            // The first only. A world can write such a line too, but not
+            // before the client has signed in.
+            Some(LogEventKind::UserAuthenticated { display_name, user_id }) => {
+                self.user.get_or_insert((display_name, user_id));
+            }
+            Some(LogEventKind::UserJoined { location }) => {
+                self.location = Some(Some(location));
+                // Nobody joins anything after quitting, so that line was a
+                // world's.
+                self.clean_quit = false;
+            }
             Some(LogEventKind::UserLeft) => self.location = Some(None),
             Some(LogEventKind::UserQuit { .. }) => self.clean_quit = true,
             _ => {}
@@ -362,6 +371,24 @@ fn save(path: &Path, slots: &[ManagedClientSlot], keep: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_world_cannot_say_who_a_client_is_or_that_it_has_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("output_log_1.txt");
+        let line = |text: &str| format!("2026.12.24 12:00:00 Debug      -  {text}\n\n");
+        let mut text = line("User Authenticated: Bot (usr_00000000-0000-0000-0000-000000000001)");
+        text += &line("[Behaviour] Joining wrld_1:1~group(grp_1)");
+        text += &line("User Authenticated: Other (usr_00000000-0000-0000-0000-000000000002)");
+        text += &line("VRCApplication: HandleApplicationQuit at 1.0");
+        std::fs::write(&log, &text).unwrap();
+        let read = inspect_log(&log).unwrap();
+        assert_eq!((read.display_name.as_str(), read.clean_quit), ("Bot", true));
+        std::fs::write(&log, text + &line("[Behaviour] Joining wrld_1:2~group(grp_1)")).unwrap();
+        let read = inspect_log(&log).unwrap();
+        assert_eq!((read.display_name.as_str(), read.clean_quit), ("Bot", false));
+        assert_eq!(read.location.as_deref(), Some("wrld_1:2~group(grp_1)"));
+    }
 
     #[test]
     fn profiles_are_unique_and_survive_restart() {

@@ -131,15 +131,14 @@ fn staff_entry_line(
     roles_by_id: &std::collections::HashMap<String, String>,
     linked_snowflake: Option<&str>,
 ) -> String {
-    let name = display_name.unwrap_or(user_id);
+    let name = display_name.map_or_else(|| user_id.to_string(), crate::events::audit_emitter::escape_markdown);
     let mut line = format!("[{name}](<https://vrchat.com/home/user/{user_id}>) `{user_id}`");
     if let Some(member) = member {
         if let Some(joined) = &member.joined_at {
             line.push_str(&format!(" — joined {joined}"));
         }
-        if !member.role_ids.is_empty() {
-            let names: Vec<&str> =
-                member.role_ids.iter().map(|id| roles_by_id.get(id).map(String::as_str).unwrap_or(id.as_str())).collect();
+        if let Some(held) = member.role_ids.as_ref().filter(|held| !held.is_empty()) {
+            let names: Vec<&str> = held.iter().map(|id| roles_by_id.get(id).unwrap_or(id).as_str()).collect();
             line.push_str(&format!(" — roles: {}", names.join(", ")));
         }
     }
@@ -254,7 +253,10 @@ async fn run_add(
     let mut lines = Vec::new();
 
     if let Some(discord_user) = discord_user {
-        if let Some(celeste_data) = { ctx.data.read().await.get::<crate::data::CelesteDataKey>().cloned() } {
+        // Fetched first: in the `if let` it would keep the shared data locked
+        // for everything below.
+        let celeste_data = ctx.data.read().await.get::<crate::data::CelesteDataKey>().cloned();
+        if let Some(celeste_data) = celeste_data {
             celeste_data.link_id_to_snowflake(user_id, &discord_user.id.to_string());
             lines.push(format!("Associating {} with VRChat user [{display_name_md}](<https://vrchat.com/home/user/{user_id}>)", discord_user.mention()));
         }
@@ -268,7 +270,7 @@ async fn run_add(
 
     if let Some(role_id) = role_id {
         let member = context.client.get_group_member(&context.group_id, user_id).await.ok().flatten();
-        let already_has_role = member_already_has_role(member.as_ref().map(|m| m.role_ids.as_slice()), role_id);
+        let already_has_role = member_already_has_role(member.as_ref().and_then(|m| m.role_ids.as_deref()), role_id);
         if already_has_role {
             lines.push(format!("VRChat user [{display_name_md}](<https://vrchat.com/home/user/{user_id}>) already has the role `{role_id}`"));
         } else {
@@ -377,7 +379,7 @@ async fn run_delete(
         // membership lookup actually returns a member that lacks the role; a null lookup
         // still falls through to removeGroupRole.
         let member = context.client.get_group_member(&context.group_id, user_id).await.ok().flatten();
-        let already_lacks_role = member_already_lacks_role(member.as_ref().map(|m| m.role_ids.as_slice()), role_id);
+        let already_lacks_role = member_already_lacks_role(member.as_ref().and_then(|m| m.role_ids.as_deref()), role_id);
         if already_lacks_role {
             lines.push(format!("VRChat user [{display_name_md}](<https://vrchat.com/home/user/{user_id}>) already lacks the role `{role_id}`"));
         } else {
@@ -439,7 +441,7 @@ mod tests {
     #[test]
     fn staff_entry_line_includes_roles_and_linked_discord() {
         let member = celeste_vrchat::models::GroupMember {
-            role_ids: vec!["grol_1".to_string()],
+            role_ids: Some(vec!["grol_1".to_string()]),
             joined_at: Some("2024-01-01T00:00:00Z".to_string()),
             ..Default::default()
         };

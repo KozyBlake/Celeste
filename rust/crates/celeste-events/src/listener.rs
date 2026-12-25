@@ -21,7 +21,7 @@
 //! detection that tells the user their client was launched without the
 //! debug flags.
 //!
-//! Not yet ported, each tracked in PORTING.md rather than faked:
+//! Not ported:
 //!
 //! - **Avatar info hydration** (`maybeHydrateAvatarInfo`,
 //!   `hydrateAvatarInfoFromApi`, `rescanAvatarInfo`) needs the avatar-search
@@ -29,7 +29,7 @@
 //!   ([`CelesteEventListener::rescan_avatar_info`]) and do nothing yet, so
 //!   the avatar *name* shows but its performance rating does not.
 //! - **`ScarletMobile` notifications** are deliberately out of scope for
-//!   this port (see PORTING.md's scope section); Java's `mobile.notify*`
+//!   this port; Java's `mobile.notify*`
 //!   calls have no counterpart here.
 //! - **Splash-screen feedback popups** (`scarlet.splash.queueFeedbackPopup`)
 //!   have no equivalent in the egui UI; those messages go to the log and the
@@ -121,10 +121,8 @@ pub struct ListenerDeps {
 pub struct CelesteEventListener {
     deps: ListenerDeps,
 
-    client_user_display_name: Option<String>,
+    /// Who VRChat's log said signed in, the first time it did this session.
     client_user_id: Option<String>,
-    /// Whether this VRChat session's log has already said who is signed in.
-    authenticated_this_session: bool,
     client_location: Option<String>,
     client_location_prev: Option<String>,
     /// From the `Entering Room:` line that precedes each join.
@@ -145,6 +143,11 @@ pub struct CelesteEventListener {
     deferred_checks: Vec<DeferredCheck>,
     /// How often banning each person has failed here, to stop trying.
     auto_ban_failures: HashMap<String, u32>,
+    /// Whose failed ban Discord has been told about.
+    failed_bans_told: HashSet<String>,
+    failed_bans: celeste_core::gather::Gatherer<FailedBan>,
+    /// Said once: ranks and ages are missing from VRChat's answers.
+    profiles_told: bool,
     /// This is said to be the group's instance and VRChat hasn't been asked.
     group_unconfirmed: bool,
     /// Discord's live player list still has to be told who was here already.
@@ -186,6 +189,15 @@ pub struct CelesteEventListener {
     /// on the next instance.
     log_untrusted: bool,
 
+    /// The group's instance that the log said you left, in case it wasn't
+    /// VRChat that said so.
+    left_behind: Option<LeftBehind>,
+    /// When the log said VRChat was closing.
+    quit_at: Option<NaiveDateTime>,
+    /// Things people spawned and videos they played, whose details have to be
+    /// asked for.
+    spawn_requests: Option<tokio::sync::mpsc::Sender<Spawn>>,
+
     /// One-shot, so a full instance doesn't repeat the warning per player.
     warned_no_vrchat_session: bool,
     seen_api_log_lines: bool,
@@ -199,6 +211,15 @@ pub struct CelesteEventListener {
     /// What each live join's check learned, until that person leaves.
     /// Per-instance, like `rejoins`.
     join_facts: HashMap<String, JoinFacts>,
+    raid: celeste_core::raid_watch::RaidWatch,
+    /// The alert for the raid going on now was spoken, in place of a call-out
+    /// for each account in it.
+    raid_spoken: bool,
+    /// Call-outs about somebody's rank, age or short visits, by account. A
+    /// raid alert takes back the ones still waiting to be spoken.
+    routine_callouts: std::collections::VecDeque<(String, String)>,
+    /// How many of the raid's accounts are in the list on disk.
+    raid_saved: usize,
     /// Each user's watched-group standing, from the check run on join.
     ///
     /// Kept because a crash report names a person and the next question
@@ -229,10 +250,12 @@ const VRCHAT_API_LOGGING_LEVELS: &str = "--log-debug-levels=API;All;Always;Asset
 enum CheckReason {
     /// They were in the instance before Celeste was following it.
     AlreadyHere,
-    /// Their groups could not be read when they joined.
-    GroupsUnread,
+    /// Their groups, profile or both could not be read when they joined.
+    Unread { groups: bool, profile: bool },
     /// They should have been banned, and it failed.
     BanFailed,
+    /// Their row was lost to a fake line, and is being filled in again.
+    Restored,
 }
 
 /// What a check of somebody already in the table says out loud.
@@ -241,16 +264,17 @@ enum Speech {
     Nothing,
     /// Everything a join would.
     Everything,
-    /// Only what wasn't known when they joined and was called out then.
-    Groups,
+    /// Only when there is something in what wasn't known when they joined.
+    /// The rest was called out then.
+    News { groups: bool, profile: bool },
 }
 
 impl CheckReason {
     fn speech(self) -> Speech {
         match self {
             CheckReason::AlreadyHere => Speech::Everything,
-            CheckReason::GroupsUnread => Speech::Groups,
-            CheckReason::BanFailed => Speech::Nothing,
+            CheckReason::Unread { groups, profile } => Speech::News { groups, profile },
+            CheckReason::BanFailed | CheckReason::Restored => Speech::Nothing,
         }
     }
 }
@@ -261,6 +285,37 @@ struct DeferredCheck {
     display_name: String,
     reason: CheckReason,
     attempts: u32,
+    /// When they joined, for somebody Celeste saw join.
+    joined: Option<NaiveDateTime>,
+}
+
+/// See [`CelesteEventListener::left_behind`].
+struct LeftBehind {
+    location: String,
+    world_name: Option<String>,
+    at: NaiveDateTime,
+    /// Who was there, by account.
+    people: HashMap<String, String>,
+    /// Which of them the log has shown leaving since.
+    gone: HashSet<String>,
+    /// How often VRChat has been asked where you are.
+    asked: u32,
+}
+
+/// Something spawned or played, and when and where.
+struct Spawn {
+    timestamp: NaiveDateTime,
+    location: String,
+    what: Spawned,
+}
+
+enum Spawned {
+    Sticker { user_id: String, display_name: String, sticker_id: String },
+    Prop { user_id: String, display_name: String, prop_id: String },
+    Print { print_id: String },
+    /// Only an emoji, once it is known to be one.
+    InventoryItem { user_id: String, inventory_id: String },
+    Video { user_id: Option<String>, display_name: String, url: String, title: String },
 }
 
 /// How often a check that keeps failing is tried, ten seconds apart.
@@ -326,6 +381,129 @@ async fn look_up_avatars(
     }
 }
 
+/// Finds out about what people spawn and play, and passes it on, one at a
+/// time and in order.
+///
+/// Each takes one or two requests to VRChat, and this used to happen in line
+/// with the log. A world's scripts can write as many of these lines as they
+/// like, and the next join, with its alerts and bans, waited behind them all.
+async fn look_up_spawns(
+    mut requests: tokio::sync::mpsc::Receiver<Spawn>,
+    vrchat: SharedVrChat,
+    emitter: Arc<dyn AuditEmitter>,
+    data: Arc<CelesteData>,
+) {
+    let pace = VrcRateLimiter::new(SPAWNS_PER_SECOND, SPAWNS_AT_ONCE);
+    // Who played a video, for those the log has not introduced.
+    let mut found: HashMap<String, String> = HashMap::new();
+    while let Some(Spawn { timestamp, location, what }) = requests.recv().await {
+        pace.acquire().await;
+        let client = vrchat.read().await.clone();
+        let record = |kind, user_id: String, display_name: String, target: String, extra: Option<String>| {
+            data.custom_event_new(kind, log_time_to_utc(timestamp), Some(user_id), Some(display_name), Some(target), extra, None);
+        };
+        match what {
+            Spawned::Sticker { user_id, display_name, sticker_id } => {
+                let file_id = if sticker_id.starts_with("file_") {
+                    Some(sticker_id.clone())
+                } else if let Some(client) = client.filter(|_| sticker_id.starts_with("inv_")) {
+                    let item = client.get_user_inventory_item(&user_id, &sticker_id).await.ok();
+                    item.as_ref()
+                        .and_then(|item| json_str(item, "/imageUrl"))
+                        .and_then(celeste_core::versioned_file::VersionedFile::parse)
+                        .map(|file| file.id)
+                } else {
+                    None
+                };
+                emitter
+                    .emit_user_spawn_sticker(timestamp, &location, &user_id, &display_name, &sticker_id, file_id.as_deref())
+                    .await;
+                record(audit_type::SPAWN_STICKER, user_id, display_name, sticker_id, None);
+            }
+            Spawned::Prop { user_id, display_name, prop_id } => {
+                let prop = match client {
+                    Some(client) => client.get_prop(&prop_id).await.unwrap_or_default(),
+                    None => serde_json::Value::Null,
+                };
+                let spawned = crate::emitter::SpawnedProp {
+                    id: &prop_id,
+                    author_id: json_str(&prop, "/authorId"),
+                    author_name: json_str(&prop, "/authorName"),
+                    image_url: json_nonblank(&prop, "/thumbnailImageUrl").or_else(|| json_nonblank(&prop, "/imageUrl")),
+                };
+                emitter.emit_user_spawn_prop(timestamp, &location, &user_id, &display_name, spawned).await;
+                record(audit_type::SPAWN_PROP, user_id, display_name, prop_id, None);
+            }
+            Spawned::Print { print_id } => {
+                let Some(client) = client else { continue };
+                let print = match client.get_print(&print_id).await {
+                    Ok(print) => print,
+                    Err(error) => {
+                        tracing::warn!(%error, print_id, "Could not resolve spawned print");
+                        continue;
+                    }
+                };
+                let Some(owner_id) = json_str(&print, "/ownerId").map(str::to_string) else { continue };
+                let display_name = name_of(&client, &owner_id).await;
+                let spawned = crate::emitter::SpawnedFile {
+                    id: &print_id,
+                    file_id: json_str(&print, "/files/fileId"),
+                    image_url: json_nonblank(&print, "/files/image"),
+                };
+                emitter.emit_user_spawn_print(timestamp, &location, &owner_id, &display_name, spawned).await;
+                record(audit_type::SPAWN_PRINT, owner_id, display_name, print_id, None);
+            }
+            Spawned::InventoryItem { user_id, inventory_id } => {
+                let Some(client) = client else { continue };
+                let item = match client.get_user_inventory_item(&user_id, &inventory_id).await {
+                    Ok(item) => item,
+                    Err(error) => {
+                        tracing::warn!(%error, user_id, inventory_id, "Could not resolve spawned inventory item");
+                        continue;
+                    }
+                };
+                if !json_str(&item, "/itemType").is_some_and(|kind| kind.eq_ignore_ascii_case("emoji")) {
+                    continue;
+                }
+                let display_name = name_of(&client, &user_id).await;
+                let spawned = crate::emitter::SpawnedFile {
+                    id: &inventory_id,
+                    file_id: json_str(&item, "/metadata/fileId"),
+                    image_url: json_nonblank(&item, "/imageUrl"),
+                };
+                emitter.emit_user_spawn_emoji(timestamp, &location, &user_id, &display_name, spawned).await;
+                record(audit_type::SPAWN_EMOJI, user_id, display_name, inventory_id, None);
+            }
+            Spawned::Video { user_id, display_name, url, title } => {
+                let mut user_id = user_id.or_else(|| found.get(&display_name).cloned());
+                if let (None, Some(client)) = (&user_id, client) {
+                    let results = client.search_users(&display_name, 1, 0).await.unwrap_or_default();
+                    user_id = results
+                        .into_iter()
+                        .find(|result| result.display_name.as_deref() == Some(display_name.as_str()))
+                        .map(|result| result.id);
+                    if let Some(id) = &user_id {
+                        found.insert(display_name.clone(), id.clone());
+                    }
+                }
+                let user_id = user_id.unwrap_or_default();
+                emitter.emit_user_video(timestamp, &location, &user_id, &display_name, &url, &title).await;
+                record(audit_type::USER_VIDEO, user_id, display_name, url, Some(title));
+            }
+        }
+    }
+}
+
+/// Somebody's name, which the join check has usually just read, or their id.
+async fn name_of(client: &VrChatClient, user_id: &str) -> String {
+    client
+        .get_user_cached(user_id, celeste_vrchat::entity_cache::within_1_day())
+        .await
+        .ok()
+        .and_then(|user| user.display_name)
+        .unwrap_or_else(|| user_id.to_string())
+}
+
 /// How long VRChat's own answer about an avatar is waited for before the
 /// databases are asked instead.
 const EXACT_RATING_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -335,6 +513,9 @@ const EXACT_RATING_WAIT: std::time::Duration = std::time::Duration::from_secs(20
 /// bans and join checks.
 const LOOKUPS_AT_ONCE: usize = 150;
 const LOOKUPS_PER_SECOND: f64 = 0.5;
+/// The same for what people spawn and play.
+const SPAWNS_AT_ONCE: f64 = 60.0;
+const SPAWNS_PER_SECOND: f64 = 1.0;
 /// How many may be waiting. No real instance comes near it.
 const MAX_WAITING_LOOKUPS: usize = 300;
 /// Avatar ratings remembered by name, so one long VRChat session can't grow
@@ -432,11 +613,43 @@ struct CheckOutcome {
     auto_ban_matches: Vec<AutoBanGroup>,
     /// Why a match must not be banned, when it must not be. `None` with a
     /// non-empty `auto_ban_matches` is the ban-them case.
-    auto_ban_exempt: Option<String>,
+    auto_ban_exempt: Option<Exemption>,
     /// How many groups the account shows, when they could be read.
     group_count: Option<usize>,
     /// Their groups could not be read, and may be if asked again.
     groups_unread: bool,
+    /// The same for their profile: rank, age and pronouns.
+    profile_unread: bool,
+    callout: Option<Callout>,
+    /// What to raise a desktop notification about, by the setting each has.
+    notices: Vec<Notice>,
+}
+
+/// Something about a player that has a desktop notification of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Notice {
+    WatchedUser,
+    WatchedGroup,
+    NewPlayer,
+    Name,
+    Pronouns,
+}
+
+/// What a join check would say out loud.
+#[derive(Debug, Clone)]
+struct Callout {
+    line: String,
+    chime: Chime,
+    /// Only about their rank, age, pronouns or bio, which a raid has dozens
+    /// of. Watched, lookalike and auto-ban accounts are always called out.
+    routine: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Chime {
+    None,
+    Nuisance,
+    MixedLetters,
 }
 
 /// What the join check learned about someone, kept until they leave so a
@@ -498,11 +711,35 @@ struct GroupChecks {
     staff_group: Option<String>,
     /// Every group the account shows, watched or not.
     total: usize,
+    /// Some of them could not be read, so nothing here says what they are
+    /// not in.
+    incomplete: bool,
 }
 
-/// Group permissions that mean "this account has moderation authority
-/// here", and so must never be auto-banned by it. Deliberately narrow: an
-/// invite or announcement permission is not moderation authority.
+/// Why somebody in an auto-ban group isn't banned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Exemption {
+    /// Because of who they are.
+    Staff(String),
+    /// Because that can't be told yet. It is asked again.
+    Unknown(String),
+}
+
+impl Exemption {
+    fn reason(&self) -> &str {
+        match self {
+            Exemption::Staff(reason) | Exemption::Unknown(reason) => reason,
+        }
+    }
+}
+
+/// Somebody who should have been banned.
+struct FailedBan {
+    user_id: String,
+    display_name: String,
+    why: String,
+}
+
 /// Whether VRChat agrees `location` is an instance of `group_id`. Only a
 /// definite "no" counts: VRChat reporting no such instance, or one that a
 /// different owner holds. When VRChat can't be asked (a network error, a
@@ -530,6 +767,9 @@ const AUTO_BAN_REQUEST_EVENT: &str = "groupex.instance.enforce";
 /// lines that look exactly like VRChat's join lines.
 const MAX_PLAUSIBLE_PRESENT: usize = 100;
 
+/// Group permissions that mean "this account has moderation authority
+/// here", and so must never be auto-banned by it. Deliberately narrow: an
+/// invite or announcement permission is not moderation authority.
 const MODERATOR_PERMISSIONS: &[&str] = &[
     PERMISSION_GROUP_BANS_MANAGE,
     PERMISSION_GROUP_INSTANCE_MODERATE,
@@ -580,7 +820,22 @@ impl CheckOutcome {
             auto_ban_exempt: None,
             group_count: None,
             groups_unread: false,
+            profile_unread: false,
+            callout: None,
+            notices: Vec::new(),
         }
+    }
+}
+
+impl CheckOutcome {
+    /// Why the check has to run again, if it has to.
+    fn unread(&self) -> Option<CheckReason> {
+        let (groups, profile) = (self.groups_unread, self.profile_unread);
+        (groups || profile).then_some(CheckReason::Unread { groups, profile })
+    }
+
+    fn facts(&self) -> JoinFacts {
+        JoinFacts { trust_rank: self.trust_rank, account_age: self.account_age, group_count: self.group_count }
     }
 }
 
@@ -588,9 +843,7 @@ impl CelesteEventListener {
     pub fn new(deps: ListenerDeps) -> Self {
         CelesteEventListener {
             deps,
-            client_user_display_name: None,
             client_user_id: None,
-            authenticated_this_session: false,
             client_location: None,
             client_location_prev: None,
             pending_world_name: None,
@@ -605,6 +858,9 @@ impl CelesteEventListener {
             log_untrusted: false,
             deferred_checks: Vec::new(),
             auto_ban_failures: HashMap::new(),
+            failed_bans_told: HashSet::new(),
+            failed_bans: Default::default(),
+            profiles_told: false,
             group_unconfirmed: false,
             player_list_due: false,
             vrchat_running: celeste_vrchat::launch::any_client_running,
@@ -633,6 +889,13 @@ impl CelesteEventListener {
             crash_watch: celeste_core::crash_watch::CrashWatch::new(),
             rejoins: RejoinTracker::new(),
             join_facts: HashMap::new(),
+            raid: Default::default(),
+            raid_spoken: false,
+            left_behind: None,
+            quit_at: None,
+            spawn_requests: None,
+            routine_callouts: Default::default(),
+            raid_saved: 0,
             seen_moderation_shapes: std::collections::HashSet::new(),
             watched_group_profiles: std::collections::HashMap::new(),
             auto_ban_attempted: HashSet::new(),
@@ -729,10 +992,12 @@ impl CelesteEventListener {
         // A client that crashed never said it left. Everyone it could see
         // used to stay "present" and be counted into the next instance.
         if self.client_location.is_some() {
-            self.log_user_left(false).await;
+            self.log_user_left(false, chrono::Local::now().naive_local()).await;
         }
         self.is_tailer_live = false;
-        self.authenticated_this_session = false;
+        self.client_user_id = None;
+        self.left_behind = None;
+        self.quit_at = None;
         // New VRChat log file = new VRChat session: re-evaluate whether this
         // session was launched with API debug logging.
         self.seen_api_log_lines = false;
@@ -782,36 +1047,40 @@ impl CelesteEventListener {
     }
 
     async fn handle_entry(&mut self, entry: LogEvent) {
-        let LogEvent { preamble, timestamp, kind } = entry;
+        let LogEvent { preamble, mut timestamp, kind } = entry;
         if !preamble {
+            // VRChat writes the time it is. A line from the future is a fake
+            // one, or this computer's clock was just put back.
+            let now = chrono::Local::now().naive_local();
+            if timestamp > now + chrono::Duration::minutes(2) {
+                timestamp = now;
+            }
+            self.doubt_the_quit(timestamp);
             self.confirm_group_instance().await;
         }
         match kind {
             LogEventKind::UserAuthenticated { display_name, user_id } => {
                 // VRChat writes this while signing in, before any world is
-                // loaded. A world's scripts can write the same line, and
-                // believing it would make somebody else "you": that person
-                // then skips the checks Celeste doesn't run on your own
-                // account.
-                if self.authenticated_this_session
-                    && self.client_location.is_some()
-                    && self.client_user_id.as_deref() != Some(user_id.as_str())
-                {
-                    tracing::warn!(
-                        "Ignored a VRChat log line saying {display_name} ({user_id}) is signed in here: nobody can sign in while in an instance, so the world is most likely writing it"
-                    );
-                    return;
+                // loaded. A world's scripts can write the same line, after
+                // one that says you left, and believing it would make
+                // somebody else "you": that person then skips the checks
+                // Celeste doesn't run on your own account. So only the first
+                // one of a session counts. Someone who changes accounts
+                // without restarting VRChat is checked like anybody else.
+                match &self.client_user_id {
+                    None => self.client_user_id = Some(user_id),
+                    Some(known) if *known == user_id => {}
+                    Some(_) => tracing::warn!(
+                        "VRChat's log says {display_name} ({user_id}) signed in as well. Carrying on with the first account: a world can write that line too"
+                    ),
                 }
-                self.authenticated_this_session = true;
-                self.client_user_display_name = Some(display_name);
-                self.client_user_id = Some(user_id);
             }
-            LogEventKind::UserQuit { lifetime_seconds } => self.log_user_quit(lifetime_seconds),
+            LogEventKind::UserQuit { lifetime_seconds } => self.log_user_quit(timestamp, lifetime_seconds),
             LogEventKind::EnteringRoom { world_name } => {
                 self.pending_world_name = Some(world_name);
             }
             LogEventKind::UserJoined { location } => self.log_user_joined(preamble, timestamp, location).await,
-            LogEventKind::UserLeft => self.log_user_left(preamble).await,
+            LogEventKind::UserLeft => self.log_user_left(preamble, timestamp).await,
             LogEventKind::PlayerJoined { display_name, user_id } => {
                 self.log_player_joined(preamble, timestamp, display_name, user_id).await
             }
@@ -857,9 +1126,10 @@ impl CelesteEventListener {
     /// Port of `log_userQuit`: the VRChat session ended, so drop all
     /// per-instance avatar state — nothing may look up avatars for people
     /// from a session that no longer exists.
-    fn log_user_quit(&mut self, lifetime_seconds: f64) {
+    fn log_user_quit(&mut self, timestamp: NaiveDateTime, lifetime_seconds: f64) {
         // The one signal that says this was on purpose.
         self.crash_watch.saw_clean_quit();
+        self.quit_at = Some(timestamp);
         self.display_name_to_avatar_name.clear();
         self.avatar_name_to_display_names.clear();
         self.display_name_to_avatar_bundle_info.clear();
@@ -876,11 +1146,23 @@ impl CelesteEventListener {
         ));
     }
 
+    /// VRChat writes nothing for long after it says it is closing. When it
+    /// carries on, a world wrote that line, and a crash later on would have
+    /// passed for a normal exit.
+    fn doubt_the_quit(&mut self, timestamp: NaiveDateTime) {
+        const CLOSING_SECONDS: i64 = 15;
+        if self.quit_at.is_some_and(|at| (timestamp - at).num_seconds() > CLOSING_SECONDS) {
+            self.quit_at = None;
+            self.crash_watch.still_running();
+            tracing::warn!("VRChat's log said it was closing, and it is still running. The world may be writing fake lines");
+        }
+    }
+
     /// Port of `log_userJoined`.
     async fn log_user_joined(&mut self, preamble: bool, timestamp: NaiveDateTime, location: String) {
         // Joining is leaving, whether or not VRChat logged it.
         if self.client_location.is_some() {
-            self.log_user_left(preamble).await;
+            self.log_user_left(preamble, timestamp).await;
         }
         let last_joined = self.deps.settings.last_instance_joined.get_or_null();
         if preamble {
@@ -912,6 +1194,7 @@ impl CelesteEventListener {
         self.user_ids_join_order.clear();
         self.auto_ban_attempted.clear();
         self.auto_ban_failures.clear();
+        self.failed_bans_told.clear();
         self.log_untrusted = false;
         self.warned_lookups = false;
         self.rejoins.reset();
@@ -983,7 +1266,28 @@ impl CelesteEventListener {
     }
 
     /// Port of `log_userLeft`.
-    async fn log_user_left(&mut self, preamble: bool) {
+    async fn log_user_left(&mut self, preamble: bool, timestamp: NaiveDateTime) {
+        if let Some(accounts) = self.raid.end() {
+            self.raid_over(accounts);
+        }
+        if let Some(location) = self.client_location.clone().filter(|_| !preamble && self.is_in_group_instance && !self.group_unconfirmed) {
+            let people = self
+                .roster
+                .present_user_ids()
+                .into_iter()
+                .map(|user_id| (user_id.clone(), self.roster.display_name_or(&user_id, &user_id)))
+                .collect();
+            self.left_behind = Some(LeftBehind {
+                location,
+                world_name: self.current_world_name.clone(),
+                at: timestamp,
+                people,
+                gone: HashSet::new(),
+                asked: 0,
+            });
+        }
+        self.raid = Default::default();
+        self.routine_callouts.clear();
         self.prev_instance_user_ids = self.roster.present_user_ids().into_iter().collect();
         self.client_location_prev = self.client_location.take();
         self.is_in_group_instance = false;
@@ -1005,6 +1309,7 @@ impl CelesteEventListener {
         self.deferred_checks.clear();
         self.auto_ban_attempted.clear();
         self.auto_ban_failures.clear();
+        self.failed_bans_told.clear();
         // The avatar state belongs to people who are no longer around. The
         // next instance's `Switching` lines rebuild it.
         self.display_name_to_avatar_name.clear();
@@ -1018,6 +1323,85 @@ impl CelesteEventListener {
         }
         self.deps.ui.set_instance(None);
         self.deps.ui.append_cli_output("Left instance");
+    }
+
+    /// Whether somebody leaving shows that you never left the group's
+    /// instance.
+    ///
+    /// A world's scripts can write VRChat's line for moving somewhere else,
+    /// and Celeste then stopped posting and banning until you really did. But
+    /// VRChat only logs people coming and going where you are. So when
+    /// somebody from the group's instance leaves who never came to the new
+    /// one, you are still with them. VRChat is asked where you are; when it
+    /// can't say, three such people settle it.
+    async fn never_left(&mut self, timestamp: NaiveDateTime, user_id: &str) -> bool {
+        const SETTLED_SECONDS: i64 = 30;
+        const ENOUGH: usize = 3;
+        let came_here = self.client_location.is_some() && self.user_id_to_joined.contains_key(user_id);
+        let Some(left) = &mut self.left_behind else { return false };
+        if came_here || (timestamp - left.at).num_seconds() < SETTLED_SECONDS || !left.people.contains_key(user_id) {
+            return false;
+        }
+        left.gone.insert(user_id.to_string());
+        left.asked += 1;
+        let (enough, ask) = (left.gone.len() >= ENOUGH, left.asked <= 5);
+        let actual = if ask { self.vrchat_location().await } else { None };
+        let same = |claimed: Option<&str>| {
+            // World and instance number; what follows can be spelled differently.
+            let place = |location: &str| location.split('~').next().unwrap_or_default().to_string();
+            matches!((&actual, claimed), (Some(actual), Some(claimed)) if place(actual) == place(claimed))
+        };
+        if same(self.client_location.as_deref()) {
+            // VRChat agrees with the move.
+            self.left_behind = None;
+            return false;
+        }
+        same(self.left_behind.as_ref().map(|left| left.location.as_str())) || (actual.is_none() && enough)
+    }
+
+    /// The instance VRChat's servers have your account in, when they say.
+    async fn vrchat_location(&self) -> Option<String> {
+        let (client, user_id) = (self.vrchat().await?, self.client_user_id.clone()?);
+        client.get_user(&user_id).await.ok()?.location.filter(|location| location.starts_with("wrld_"))
+    }
+
+    /// Carries on in the group's instance after a fake line said you left it.
+    fn go_back_to_the_group_instance(&mut self) {
+        let Some(left) = self.left_behind.take() else { return };
+        let message = format!(
+            "VRChat's log said you left your group's instance, but people from it are still coming and going around you, so you are still in {}. The world is most likely writing fake lines. Automatic bans are held back until you change instance.",
+            left.location
+        );
+        tracing::error!("{message}");
+        self.deps.ui.append_cli_output(&message);
+        self.deps.tts.speak_after_nuisance_alert(
+            &marker("fake-log-lines"),
+            "This world is writing fake log lines. You are still in your group's instance. Automatic bans are paused.",
+        );
+        self.client_location = Some(left.location.clone());
+        self.current_world_name = left.world_name.clone();
+        self.is_in_group_instance = true;
+        self.group_unconfirmed = false;
+        self.log_untrusted = true;
+        self.deps.ui.set_instance(Some(InstanceState {
+            location: left.location,
+            world_name: left.world_name,
+            joined: left.at,
+            is_group_instance: true,
+        }));
+        for (user_id, display_name) in left.people {
+            if left.gone.contains(&user_id) || self.roster.is_present(&user_id) {
+                continue;
+            }
+            self.user_id_to_joined.insert(user_id.clone(), log_time_to_utc(left.at));
+            self.user_ids_join_order.push(user_id.clone());
+            self.display_name_to_user_id.insert(display_name.clone(), user_id.clone());
+            let ui = Arc::clone(&self.deps.ui);
+            let join = PlayerJoin::new(user_id.clone(), display_name.clone(), left.at);
+            self.roster.join(&user_id, &display_name, false, move || ui.player_join(false, join));
+            self.defer_check(&user_id, &display_name, CheckReason::Restored, 0, None);
+        }
+        self.deps.ui.fire_sort();
     }
 
     /// Port of `log_playerJoined`.
@@ -1034,6 +1418,7 @@ impl CelesteEventListener {
             self.user_ids_join_order.push(user_id.clone());
         }
         self.user_id_to_joined.insert(user_id.clone(), joined_utc);
+        self.raid.saw_join(timestamp);
         // Only live joins: a catch-up replay of an old log would otherwise
         // manufacture a cycling pattern out of history.
         if !preamble {
@@ -1066,16 +1451,15 @@ impl CelesteEventListener {
             join.is_rejoin_from_prev = is_rejoin_from_prev;
             join.avatar_name = avatar_name.clone();
             self.roster.join(&user_id, &display_name, true, move || ui.player_join(true, join));
-            self.defer_check(&user_id, &display_name, CheckReason::AlreadyHere, 0);
+            self.defer_check(&user_id, &display_name, CheckReason::AlreadyHere, 0, None);
         } else {
             let outcome = self.check_player(None, &display_name, &user_id).await;
+            self.watch_for_raid(timestamp, &display_name, &user_id, &outcome);
+            self.say(&user_id, outcome.callout.as_ref());
+            self.notify(&user_id, &display_name, &outcome);
             self.join_facts.insert(
                 user_id.clone(),
-                JoinFacts {
-                    trust_rank: outcome.trust_rank,
-                    account_age: outcome.account_age,
-                    group_count: outcome.group_count,
-                },
+                outcome.facts(),
             );
             let ui = Arc::clone(&self.deps.ui);
             let mut join = PlayerJoin::new(user_id.clone(), display_name.clone(), timestamp);
@@ -1090,6 +1474,7 @@ impl CelesteEventListener {
             join.account_age = outcome.account_age;
             join.age_verification_status = outcome.age_verification_status.clone();
             join.watched_memberships = outcome.watched_memberships.clone();
+            join.raider = self.raid.is_raider(&user_id);
             self.roster.join(&user_id, &display_name, false, move || {
                 ui.player_join(false, join);
                 // Java's `playerJoin` re-sorts the table for every live
@@ -1098,14 +1483,14 @@ impl CelesteEventListener {
                 // it was inserted and stays there.
                 ui.fire_sort();
             });
-            if outcome.groups_unread {
-                self.defer_check(&user_id, &display_name, CheckReason::GroupsUnread, 0);
+            if let Some(reason) = outcome.unread() {
+                self.defer_check(&user_id, &display_name, reason, 0, Some(timestamp));
             }
             self.enforce_auto_ban(
                 &display_name,
                 &user_id,
                 &outcome.auto_ban_matches,
-                outcome.auto_ban_exempt.as_deref(),
+                outcome.auto_ban_exempt.as_ref(),
             )
             .await;
         }
@@ -1114,6 +1499,10 @@ impl CelesteEventListener {
             self.prev_instance_user_ids.clear();
         }
 
+        let staff = self.deps.staff_list.is_id(&user_id);
+        if !preamble && staff && self.client_user_id.as_deref() != Some(user_id.as_str()) {
+            self.toast(&self.deps.settings.toast_notify_staff, &display_name, "A staff member joined.");
+        }
         if !preamble && self.is_in_group_instance {
             let location = self.client_location.clone().unwrap_or_default();
             self.deps.emitter.emit_user_join(timestamp, &location, &user_id, &display_name).await;
@@ -1126,7 +1515,7 @@ impl CelesteEventListener {
                 None,
                 None,
             );
-            if self.deps.staff_list.is_id(&user_id) {
+            if staff {
                 self.deps.emitter.emit_staff_join(timestamp, &location, &user_id, &display_name).await;
                 self.deps.data.custom_event_new(
                     audit_type::STAFF_JOIN,
@@ -1155,7 +1544,12 @@ impl CelesteEventListener {
         display_name: String,
         user_id: String,
     ) {
+        if !preamble && self.never_left(timestamp, &user_id).await {
+            self.go_back_to_the_group_instance();
+        }
         self.user_ids_join_order.retain(|id| id != &user_id);
+        // The raid's own list says how often each of them came.
+        let raider = self.covered_by_raid_alert(&user_id);
 
         // Harvesting bots join, record who is present and what they are
         // wearing, and leave again, on the order of a minute. That shape
@@ -1172,7 +1566,8 @@ impl CelesteEventListener {
         // game is crashing on load looks identical from out here, and that
         // person needs help rather than suspicion.
         if !preamble {
-            if let Some(pattern) = self.rejoins.record_leave(&user_id, &display_name, timestamp) {
+            let pattern = self.rejoins.record_leave(&user_id, &display_name, timestamp);
+            if let Some(pattern) = pattern.filter(|_| !raider) {
                 let counted = pattern.describe();
                 if self.deps.settings.advisory_flag_rejoin_pattern.get() {
                     self.deps.ui.append_cli_output(&format!(
@@ -1180,8 +1575,8 @@ impl CelesteEventListener {
                     ));
                 }
                 if self.deps.settings.announce_rejoin_pattern.get() {
-                    self.deps.tts.speak(
-                        &marker("rejoin"),
+                    self.say_routine(
+                        &user_id,
                         &format!(
                             "{} {counted}.",
                             celeste_core::names::sanitize_name_for_speech(&display_name)
@@ -1208,7 +1603,7 @@ impl CelesteEventListener {
             if let (Some(facts), Some(joined)) = (facts, self.user_id_to_joined.get(&user_id).copied()) {
                 let seconds = (log_time_to_utc(timestamp) - joined).num_seconds().max(0);
                 let threshold = i64::from(self.deps.settings.brief_visit_seconds.get());
-                if is_brief_visit(facts.trust_rank, seconds, threshold) {
+                if !raider && is_brief_visit(facts.trust_rank, seconds, threshold) {
                     let avatar = self.display_name_to_avatar_name.get(&display_name).cloned();
                     let summary = describe_brief_visit(&facts, seconds, avatar.as_deref());
                     if self.deps.settings.advisory_flag_brief_visit.get() {
@@ -1224,8 +1619,8 @@ impl CelesteEventListener {
                         }
                     }
                     if self.deps.settings.announce_brief_visit.get() {
-                        self.deps.tts.speak(
-                            &marker("brief"),
+                        self.say_routine(
+                            &user_id,
                             &format!(
                                 "Brief visit, {}, {summary}.",
                                 celeste_core::names::sanitize_name_for_speech(&display_name)
@@ -1258,6 +1653,10 @@ impl CelesteEventListener {
             }
         });
 
+        let staff = self.deps.staff_list.is_id(&user_id);
+        if !preamble && staff && self.client_user_id.as_deref() != Some(user_id.as_str()) {
+            self.toast(&self.deps.settings.toast_notify_staff, &display_name, "A staff member left.");
+        }
         if !preamble && self.is_in_group_instance {
             let location = self.client_location.clone().unwrap_or_default();
             let left_utc = log_time_to_utc(timestamp);
@@ -1271,7 +1670,7 @@ impl CelesteEventListener {
                 None,
                 None,
             );
-            if self.deps.staff_list.is_id(&user_id) {
+            if staff {
                 self.deps.emitter.emit_staff_leave(timestamp, &location, &user_id, &display_name).await;
                 self.deps.data.custom_event_new(
                     audit_type::STAFF_LEAVE,
@@ -1294,6 +1693,7 @@ impl CelesteEventListener {
         display_name: String,
         avatar_display_name: String,
     ) {
+        let (display_name, avatar_display_name) = self.who_switched(display_name, avatar_display_name);
         // Remember who loaded last, in case this session is about to stop
         // without shutting down. A crasher avatar is the last thing the
         // client manages to load.
@@ -1382,6 +1782,25 @@ impl CelesteEventListener {
                 let check = self.is_in_group_instance;
                 self.request_avatar(timestamp, &display_name, &id, &avatar_display_name, check, true).await;
             }
+        }
+    }
+
+    /// Whose name ends where in "Switching <name> to avatar <avatar>".
+    ///
+    /// Either can hold " to avatar " itself. An avatar called "foo to avatar
+    /// bar" used to put the split in the wrong place, and its wearer went
+    /// unchecked. The log has nearly always introduced the player by then, so
+    /// the split that gives a name it knows is the right one.
+    fn who_switched(&self, display_name: String, avatar_name: String) -> (String, String) {
+        const BETWEEN: &str = " to avatar ";
+        if !avatar_name.contains(BETWEEN) {
+            return (display_name, avatar_name);
+        }
+        let whole = format!("{display_name}{BETWEEN}{avatar_name}");
+        let known = whole.match_indices(BETWEEN).find(|(at, _)| self.display_name_to_user_id.contains_key(&whole[..*at]));
+        match known {
+            Some((at, _)) => (whole[..at].to_string(), whole[at + BETWEEN.len()..].to_string()),
+            None => (display_name, avatar_name),
         }
     }
 
@@ -1601,6 +2020,10 @@ impl CelesteEventListener {
                 self.deps.tts.speak(&marker("wa"), &line);
             }
         }
+        if let Some(entity) = watched_avatar.as_ref().filter(|_| still_wearing && avatar_advisory_wanted) {
+            let advisory = watched_avatar_advisory(entity.message.as_deref());
+            self.toast(&self.deps.settings.toast_notify_watched_avatars, display_name, &advisory);
+        }
 
         if discord_wanted {
             // Discord shows only as many matches as fit in one field, so the
@@ -1671,23 +2094,36 @@ impl CelesteEventListener {
             self.deferred_checks = queued;
             return;
         }
-        let queued = std::mem::take(&mut self.deferred_checks);
         // After a crash the log still ends with people in an instance.
         // They are only called out and banned if somebody is there now.
-        let running = if queued.iter().any(|check| check.reason == CheckReason::AlreadyHere) {
+        let running = if self.deferred_checks.iter().any(|check| check.reason == CheckReason::AlreadyHere) {
             let running = self.vrchat_running;
             tokio::task::spawn_blocking(running).await.unwrap_or(false)
         } else {
             true
         };
-        for check in queued {
-            let DeferredCheck { user_id, display_name, reason, attempts } = check;
+        // Taken out one at a time: should one crash, the others still wait.
+        for _ in 0..self.deferred_checks.len() {
+            if self.deferred_checks.is_empty() {
+                break;
+            }
+            let DeferredCheck { user_id, display_name, reason, attempts, joined } = self.deferred_checks.remove(0);
             if !self.is_player_present(&user_id) {
                 continue;
             }
             let act = reason != CheckReason::AlreadyHere || running;
             let speech = if act { reason.speech() } else { Speech::Nothing };
             let outcome = self.check_player(Some(speech), &display_name, &user_id).await;
+            if let Some(joined) = joined {
+                // They joined before Celeste could tell who they are.
+                self.watch_for_raid(joined, &display_name, &user_id, &outcome);
+                self.join_facts.insert(user_id.clone(), outcome.facts());
+            }
+            self.say(&user_id, outcome.callout.as_ref());
+            if act {
+                self.notify(&user_id, &display_name, &outcome);
+            }
+            let raider = self.raid.is_raider(&user_id);
             // Not a preamble update: the row is already on screen, and the
             // answer can arrive long after the log was caught up, so each one
             // has to re-sort the list itself.
@@ -1698,14 +2134,23 @@ impl CelesteEventListener {
                 player.trust_rank = outcome.trust_rank;
                 player.account_age = outcome.account_age;
                 player.age_verification_status = outcome.age_verification_status.clone();
+                player.raider |= raider;
             });
-            if outcome.groups_unread {
+            if let Some(unread) = outcome.unread() {
+                // What is known has been said now.
+                let said = act && matches!(reason, CheckReason::Unread { .. } | CheckReason::AlreadyHere);
+                let reason = if said { unread } else { reason };
                 if attempts + 1 < MAX_CHECK_ATTEMPTS {
-                    self.defer_check(&user_id, &display_name, reason, attempts + 1);
+                    self.defer_check(&user_id, &display_name, reason, attempts + 1, joined);
                 } else {
-                    let message = format!(
-                        "Could not read which groups {display_name} ({user_id}) is in, so they were not checked against the watched or auto-ban groups."
-                    );
+                    let message = match unread {
+                        CheckReason::Unread { groups: false, .. } => format!(
+                            "Could not read the profile of {display_name} ({user_id}), so their rank, age and pronouns were not checked."
+                        ),
+                        _ => format!(
+                            "Could not read which groups {display_name} ({user_id}) is in, so they were not checked against the watched or auto-ban groups."
+                        ),
+                    };
                     tracing::warn!("{message}");
                     self.deps.ui.append_cli_output(&message);
                 }
@@ -1715,7 +2160,7 @@ impl CelesteEventListener {
                     &display_name,
                     &user_id,
                     &outcome.auto_ban_matches,
-                    outcome.auto_ban_exempt.as_deref(),
+                    outcome.auto_ban_exempt.as_ref(),
                 )
                 .await;
             }
@@ -1723,24 +2168,282 @@ impl CelesteEventListener {
     }
 
     /// Queues a check, in place of any already waiting for the same person.
-    fn defer_check(&mut self, user_id: &str, display_name: &str, reason: CheckReason, attempts: u32) {
+    fn defer_check(
+        &mut self,
+        user_id: &str,
+        display_name: &str,
+        reason: CheckReason,
+        attempts: u32,
+        joined: Option<NaiveDateTime>,
+    ) {
         self.deferred_checks.retain(|check| check.user_id != user_id);
         self.deferred_checks.push(DeferredCheck {
             user_id: user_id.to_string(),
             display_name: display_name.to_string(),
             reason,
             attempts,
+            joined,
         });
     }
 
-    /// Lets a ban that failed for a reason that may pass be tried again.
-    fn retry_auto_ban(&mut self, user_id: &str, display_name: &str) {
+    fn say(&mut self, user_id: &str, callout: Option<&Callout>) {
+        let Some(Callout { line, chime, routine }) = callout else { return };
+        if *routine && self.covered_by_raid_alert(user_id) {
+            return;
+        }
+        let marker = marker("join");
+        if *routine {
+            self.remember_routine(user_id, &marker);
+        }
+        match chime {
+            Chime::Nuisance => self.deps.tts.speak_after_nuisance_alert(&marker, line),
+            Chime::MixedLetters => self.deps.tts.speak_mixed_character_name_alert(&marker, line),
+            Chime::None => self.deps.tts.speak(&marker, line),
+        }
+    }
+
+    /// One desktop notification for everything a join check found that has a
+    /// switch of its own turned on.
+    fn notify(&self, user_id: &str, display_name: &str, outcome: &CheckOutcome) {
+        let settings = &self.deps.settings;
+        let routine = |notice: &Notice| matches!(notice, Notice::NewPlayer | Notice::Pronouns);
+        let wanted = outcome.notices.iter().any(|notice| {
+            let setting = match notice {
+                Notice::WatchedUser => &settings.toast_notify_watched_users,
+                Notice::WatchedGroup => &settings.toast_notify_watched_groups,
+                Notice::NewPlayer => &settings.toast_notify_new_players,
+                Notice::Name => &settings.toast_notify_mixed_character_names,
+                Notice::Pronouns => &settings.toast_notify_suspicious_pronouns,
+            };
+            setting.get() && !(routine(notice) && self.raid.is_raider(user_id))
+        });
+        if wanted && settings.notify_desktop_enabled.get() {
+            self.deps.ui.desktop_notification(display_name, outcome.advisory.as_deref().unwrap_or("Joined the lobby."));
+        }
+    }
+
+    fn toast(&self, setting: &celeste_core::settings::file_valued::FileValued<bool>, title: &str, body: &str) {
+        if self.deps.settings.notify_desktop_enabled.get() && setting.get() {
+            self.deps.ui.desktop_notification(title, body);
+        }
+    }
+
+    fn say_routine(&mut self, user_id: &str, line: &str) {
+        let marker = marker("visit");
+        self.remember_routine(user_id, &marker);
+        self.deps.tts.speak(&marker, line);
+    }
+
+    fn remember_routine(&mut self, user_id: &str, marker: &str) {
+        const KEEP: usize = 300;
+        self.routine_callouts.push_back((user_id.to_string(), marker.to_string()));
+        if self.routine_callouts.len() > KEEP {
+            self.routine_callouts.pop_front();
+        }
+    }
+
+    /// Whether the raid alert was spoken in place of what would be said
+    /// about this account.
+    fn covered_by_raid_alert(&self, user_id: &str) -> bool {
+        self.raid_spoken && self.raid.is_raider(user_id)
+    }
+
+    /// Whether this join makes it a raid, and if so says it once.
+    fn watch_for_raid(&mut self, timestamp: NaiveDateTime, display_name: &str, user_id: &str, outcome: &CheckOutcome) {
+        let settings = &self.deps.settings;
+        if !settings.advisory_flag_raid.get()
+            || self.client_user_id.as_deref() == Some(user_id)
+            || self.deps.staff_list.is_id(user_id)
+        {
+            return;
+        }
+        let who = celeste_core::raid_watch::Arrival {
+            account_age: outcome.account_age,
+            trust_rank: outcome.trust_rank,
+            in_bad_group: outcome
+                .watched_memberships
+                .iter()
+                .any(|group| matches!(group.kind.as_str(), "MALICIOUS" | "NUISANCE")),
+        };
+        let threshold = settings.raid_accounts.get().clamp(3, 80) as usize;
+        let now = std::time::Instant::now();
+        let Some(start) = self.raid.record_join(user_id, display_name, timestamp, now, who, threshold) else { return };
+
+        let written = start.written();
+        tracing::warn!("{written}");
+        self.deps.ui.append_cli_output(&format!("\u{26a0} {written} Nothing has been done about it."));
+        self.raid_spoken = self.deps.settings.announce_raid.get();
+        if self.raid_spoken {
+            // They would otherwise all be read out before the alert.
+            let raid = &self.raid;
+            let (covered, others): (std::collections::VecDeque<_>, _) =
+                std::mem::take(&mut self.routine_callouts).into_iter().partition(|(id, _)| raid.is_raider(id));
+            self.routine_callouts = others;
+            self.deps.tts.withdraw(&covered.into_iter().map(|(_, marker)| marker).collect::<Vec<_>>());
+            self.deps.tts.speak_after_nuisance_alert(&marker("raid"), &start.spoken());
+        }
+        // The one joining now has no row yet, and gets its mark with it.
+        for raider in self.raid.accounts().iter().filter(|raider| raider.user_id != user_id) {
+            self.deps.ui.player_update(false, &raider.user_id, &mut |player| player.raider = true);
+        }
+        self.raid_saved = 0;
+        self.save_raid(self.raid.accounts());
+        self.post_raid(
+            "Possible raid",
+            written,
+            "Celeste has done nothing about it. The full list follows when it is over.",
+            Vec::new(),
+        );
+    }
+
+    /// Keeps the raid's list on disk up to date, and closes it when it is
+    /// over.
+    fn follow_raid(&mut self, now: std::time::Instant) {
+        if !self.deps.settings.advisory_flag_raid.get() {
+            // Turned off in the middle of one. The list so far is on disk.
+            self.raid.end();
+        }
+        if self.raid.accounts().len() > self.raid_saved {
+            self.raid_saved = self.raid.accounts().len();
+            self.save_raid(self.raid.accounts());
+        }
+        if let Some(accounts) = self.raid.end_if_over(now) {
+            self.raid_over(accounts);
+        }
+    }
+
+    /// What there is to finish before Celeste closes. A raid's list was only
+    /// posted once it was over, so closing in the middle of one lost it.
+    async fn close(&mut self) {
+        if let Some(posted) = self.raid.end().and_then(|accounts| self.raid_over(accounts)) {
+            let _ = posted.await;
+        }
+    }
+
+    fn raid_over(&self, accounts: Vec<celeste_core::raid_watch::Raider>) -> Option<tokio::task::JoinHandle<()>> {
+        let saved = match self.save_raid(&accounts) {
+            Some(folder) => format!("The list is in {}.", folder.display()),
+            None => "The list could not be saved.".to_string(),
+        };
+        let message = format!("The raid is over: {} accounts took part.", accounts.len());
+        tracing::info!("{message}");
+        // The names in it may have been written there to get those people
+        // banned, so it isn't handed out ready to paste.
+        if self.log_untrusted {
+            self.deps.ui.append_cli_output(&format!(
+                "{message} {saved} Don't ban from it: this world has been writing fake join lines, so people in it may never have been here."
+            ));
+            return self.post_raid(
+                "Raid over",
+                message,
+                "The list is not attached: this world has been writing fake join lines into VRChat's log, so people in it may never have been here. It is in the `raids` folder of Celeste's data folder.",
+                Vec::new(),
+            );
+        }
+        self.deps.ui.append_cli_output(&format!("{message} {saved} Check it before banning: a real newcomer may be in it."));
+        let ids = celeste_core::raid_watch::id_lists(&accounts);
+        let several = ids.len() > 1;
+        let mut files = vec![("raid-details.tsv".to_string(), celeste_core::raid_watch::details(&accounts))];
+        files.extend(ids.into_iter().enumerate().map(|(number, list)| {
+            (if several { format!("raid-ids-{}.txt", number + 1) } else { "raid-ids.txt".to_string() }, list)
+        }));
+        self.post_raid(
+            "Raid over",
+            message,
+            "The ids are attached, ready for `/vrchat-user-ban-multi`, in as many files as its form needs. Read the details first: real newcomers can arrive in the middle of a raid, and joins are read from VRChat's log, which a world can write fake lines into.",
+            files,
+        )
+    }
+
+    /// Writes the ids alone, for pasting, and the same accounts with their
+    /// details. Returns the folder.
+    fn save_raid(&self, accounts: &[celeste_core::raid_watch::Raider]) -> Option<std::path::PathBuf> {
+        use celeste_core::{file_backups::write_keep, raid_watch};
+        let folder = self.deps.settings.data_dir.join("raids");
+        let name = accounts.first()?.first_joined.format("raid-%Y-%m-%d-%H%M%S");
+        // An empty line where the ban form is full.
+        let ids = raid_watch::id_lists(accounts).join("\n");
+        let saved = write_keep(&folder.join(format!("{name}-ids.txt")), &ids, 0)
+            .and_then(|()| write_keep(&folder.join(format!("{name}-details.tsv")), &raid_watch::details(accounts), 0));
+        if let Err(error) = saved {
+            tracing::warn!(%error, "Could not save the raid's list");
+            return None;
+        }
+        raid_watch::forget_old_lists(&folder);
+        Some(folder)
+    }
+
+    fn post_raid(
+        &self,
+        title: &'static str,
+        summary: String,
+        advice: &'static str,
+        files: Vec<(String, String)>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if !self.is_in_group_instance {
+            return None;
+        }
+        let post = crate::emitter::RaidPost { title, summary, advice, files };
+        let (emitter, ui) = (self.deps.emitter.clone(), self.deps.ui.clone());
+        let location = self.client_location.clone().unwrap_or_default();
+        // In its own task: Discord may take a while.
+        Some(tokio::spawn(async move {
+            if emitter.emit_raid(&location, &post).await == Some(false) {
+                ui.append_cli_output(&format!("\"{title}\" could not be posted to Discord. The list is in the raids folder."));
+            }
+        }))
+    }
+
+    /// Lets a ban that failed for a reason that may pass be tried again, and
+    /// says in Discord when it won't be.
+    async fn retry_auto_ban(&mut self, user_id: &str, display_name: &str, why: &str) {
         self.auto_ban_attempted.remove(user_id);
         let failures = self.auto_ban_failures.entry(user_id.to_string()).or_default();
         *failures += 1;
-        if *failures < MAX_BAN_ATTEMPTS {
-            self.defer_check(user_id, display_name, CheckReason::BanFailed, 0);
+        if *failures >= MAX_BAN_ATTEMPTS {
+            self.auto_ban_failed(user_id, display_name, why).await;
+        } else if !self.deferred_checks.iter().any(|check| check.user_id == user_id) {
+            // Any check that is waiting already tries the ban as well.
+            self.defer_check(user_id, display_name, CheckReason::BanFailed, 0, None);
         }
+    }
+
+    /// Tells Discord about a ban that failed: once for each person, and
+    /// everybody after the first together. In a raid that is most of it.
+    async fn auto_ban_failed(&mut self, user_id: &str, display_name: &str, why: &str) {
+        if !self.failed_bans_told.insert(user_id.to_string()) {
+            return;
+        }
+        let failed = FailedBan { user_id: user_id.to_string(), display_name: display_name.to_string(), why: why.to_string() };
+        if let Some(first) = self.failed_bans.add(failed, std::time::Instant::now()) {
+            self.post_failed_bans(&[first]).await;
+        }
+    }
+
+    async fn post_failed_bans(&self, failed: &[FailedBan]) {
+        const LISTED: usize = 10;
+        match failed {
+            [] => {}
+            [one] => {
+                self.deps.emitter.emit_action_failure("Automatic ban", Some((&one.user_id, &one.display_name)), &one.why).await;
+            }
+            [first, ..] => {
+                let people: Vec<String> = failed.iter().map(|ban| format!("{} ({})", ban.display_name, ban.user_id)).collect();
+                let why: String = first.why.chars().take(300).collect();
+                let text = format!("{why}\n{}", celeste_core::gather::first_lines(&people, LISTED));
+                self.deps.emitter.emit_action_failure(&format!("Automatic ban of {} people", failed.len()), None, &text).await;
+            }
+        }
+    }
+
+    async fn follow_failed_bans(&mut self, now: std::time::Instant) {
+        let failed = self.failed_bans.take_due(now);
+        self.post_failed_bans(&failed).await;
+    }
+
+    /// Whether there is anything to do that no line in the log will wake.
+    fn has_something_waiting(&self) -> bool {
+        self.has_pending_checks() || !self.ratings_due.is_empty() || self.raid.is_active() || self.failed_bans.is_waiting()
     }
 
     /// Whether any catch-up check is still waiting for a VRChat client.
@@ -1787,6 +2490,7 @@ impl CelesteEventListener {
             let wanted = self.deps.settings.advisory_show_mixed_character_names.get();
             if wanted {
                 add_advisory(&mut advisories, Some(&celeste_core::names::mixed_letter_advisory(display_name)));
+                outcome.notices.push(Notice::Name);
             }
             // Part of the one combined call-out rather than a call-out of
             // its own, so the name is said once with everything else known
@@ -1806,6 +2510,7 @@ impl CelesteEventListener {
             let speak = !quiet && self.deps.settings.announce_mixed_character_names.get();
             if let Some(likeness) = self.lookalike_of(user_id, display_name) {
                 add_advisory(&mut advisories, Some(&format!("Name looks like {likeness}")));
+                outcome.notices.push(Notice::Name);
                 if speak {
                     tts_parts.push(format!(
                         "Name looks like {}.",
@@ -1816,6 +2521,7 @@ impl CelesteEventListener {
             }
             if celeste_core::names::has_hidden_characters(display_name) {
                 add_advisory(&mut advisories, Some("Hidden characters in name"));
+                outcome.notices.push(Notice::Name);
                 if speak {
                     tts_parts.push("Hidden characters in name.".to_string());
                     mixed_chime = true;
@@ -1831,6 +2537,7 @@ impl CelesteEventListener {
                 if wanted {
                     add_advisory(&mut advisories, watched_user.message.as_deref());
                     outcome.priority = outcome.priority.max(watched_user.priority);
+                    outcome.notices.push(Notice::WatchedUser);
                 }
                 if !quiet && wanted && self.deps.settings.announce_watched_users.get() {
                     if let Some(message) = watched_user.message.as_deref() {
@@ -1874,6 +2581,10 @@ impl CelesteEventListener {
                         "Could not look up {user_id} for join checks, so their trust rank, \
                          account age and pronouns will be blank: {err}"
                     );
+                    outcome.profile_unread = !celeste_vrchat::entity_cache::is_not_found(&err);
+                    if outcome.profile_unread {
+                        add_advisory(&mut advisories, Some("Profile not checked yet"));
+                    }
                     None
                 }
             },
@@ -1900,7 +2611,13 @@ impl CelesteEventListener {
 
         // check groups
         let checked_groups = match self.group_checks_of(user_id).await {
-            Ok(checked) => Some(checked),
+            Ok(checked) => {
+                if checked.incomplete {
+                    outcome.groups_unread = true;
+                    add_advisory(&mut advisories, Some("Groups not checked yet"));
+                }
+                Some(checked)
+            }
             Err(GroupsUnread { ask_again, asked }) => {
                 outcome.groups_unread = ask_again;
                 if asked && ask_again {
@@ -1973,6 +2690,9 @@ impl CelesteEventListener {
                     };
                     tts_parts.push(end_dot(&clause));
                 }
+                if show_groups {
+                    outcome.notices.push(Notice::WatchedGroup);
+                }
                 outcome.priority = outcome.priority.max(first.group.priority);
             }
             if show_groups {
@@ -1996,9 +2716,10 @@ impl CelesteEventListener {
             let staff_group = checked_groups
                 .as_ref()
                 .and_then(|checked| checked.staff_group.clone());
-            let exemption = self.auto_ban_exemption(user_id, staff_group).await;
+            let incomplete = checked_groups.as_ref().is_some_and(|checked| checked.incomplete);
+            let exemption = self.auto_ban_exemption(user_id, staff_group, incomplete).await;
             let advisory = match &exemption {
-                Some(reason) => format!("AUTO-BAN GROUP: {labels} - NOT BANNED, {reason}"),
+                Some(exempt) => format!("AUTO-BAN GROUP: {labels} - NOT BANNED, {}", exempt.reason()),
                 None => format!("AUTO-BAN GROUP: {labels}"),
             };
             add_advisory(&mut advisories, Some(&advisory));
@@ -2008,9 +2729,15 @@ impl CelesteEventListener {
             outcome.auto_ban_matches = auto_ban_matches;
         }
 
+        let before_profile = tts_parts.len();
         if let Some(user) = &user {
             outcome.age_verification_status = user.age_verification_status.clone();
-            outcome.trust_rank = TrustRank::of(Some(&user.tags));
+            outcome.trust_rank = TrustRank::of(user.tags.as_deref());
+            if (user.tags.is_none() || user.date_joined.is_none()) && !std::mem::replace(&mut self.profiles_told, true) {
+                let message = format!("VRChat's answer about {display_name} has no rank or no account age that Celeste can read. If the table shows none for anybody, VRChat has changed something, and new accounts and ranks can't be checked until Celeste is updated.");
+                tracing::warn!("{message}");
+                self.deps.ui.append_cli_output(&message);
+            }
             outcome.pronouns = user.pronouns.clone();
 
             // check new user
@@ -2030,6 +2757,7 @@ impl CelesteEventListener {
                             &mut advisories,
                             Some(&format!("New account: {days} {unit}")),
                         );
+                        outcome.notices.push(Notice::NewPlayer);
                     }
                     if !quiet && announce_new {
                         tts_parts.push(format!("New, {days} {unit}."));
@@ -2051,10 +2779,12 @@ impl CelesteEventListener {
                             &mut advisories,
                             Some("\u{26a0} Suspicious pronouns"),
                         );
+                        outcome.notices.push(Notice::Pronouns);
                     }
                     if !quiet && wanted && self.deps.settings.announce_suspicious_pronouns.get() {
                         let label = "Suspicious pronouns";
-                        tts_parts.push(format!("{label}: {}", end_dot(user.pronouns.as_deref().unwrap_or(""))));
+                        let pronouns = user.pronouns.as_deref().unwrap_or_default();
+                        tts_parts.push(format!("{label}: {}", end_dot(&celeste_core::names::sanitize_text_for_speech(pronouns))));
                     }
                 }
             }
@@ -2130,9 +2860,22 @@ impl CelesteEventListener {
             }
         }
 
+        let profile_news = tts_parts.len() > before_profile;
+
         // One combined callout, e.g. "Vex joined the lobby. Watched groups:
         // Raiders, Trolls. New, 5 days."
-        let news = present != Some(Speech::Groups) || outcome.watched_memberships.iter().any(|group| !group.silent);
+        // The groups that could be read were called out the first time.
+        let still_incomplete = checked_groups.as_ref().is_some_and(|checked| checked.incomplete);
+        let news = match present {
+            Some(Speech::News { groups, profile }) => {
+                let news = (groups && !still_incomplete && outcome.watched_memberships.iter().any(|group| !group.silent)) || (profile && profile_news);
+                if !news {
+                    outcome.notices.clear();
+                }
+                news
+            }
+            _ => true,
+        };
         if !quiet && news && !tts_parts.is_empty() {
             let mut line = format!(
                 "{} {} the lobby.",
@@ -2143,14 +2886,18 @@ impl CelesteEventListener {
                 line.push(' ');
                 line.push_str(part);
             }
-            let marker = marker("join");
-            if nuisance_chime {
-                self.deps.tts.speak_after_nuisance_alert(&marker, &line);
-            } else if mixed_chime {
-                self.deps.tts.speak_mixed_character_name_alert(&marker, &line);
-            } else {
-                self.deps.tts.speak(&marker, &line);
-            }
+            outcome.callout = Some(Callout {
+                line,
+                chime: match (nuisance_chime, mixed_chime) {
+                    (true, _) => Chime::Nuisance,
+                    (_, true) => Chime::MixedLetters,
+                    _ => Chime::None,
+                },
+                routine: !mixed_chime
+                    && outcome.auto_ban_matches.is_empty()
+                    && self.deps.watched_users.get_watched_entity(user_id).is_none_or(|watched| watched.silent)
+                    && outcome.watched_memberships.iter().all(|group| group.silent),
+            });
         }
 
         outcome.advisory = format_advisories(&advisories);
@@ -2168,8 +2915,7 @@ impl CelesteEventListener {
     ///
     /// Java additionally repeats the lookup under each configured alternate
     /// VRChat account, so a membership hidden from the main account can
-    /// still be seen. Alt accounts aren't ported (see PORTING.md), so this
-    /// is the primary account's view only.
+    /// still be seen. Celeste has one account, so this is its view only.
     async fn group_checks_of(
         &self,
         user_id: &str,
@@ -2195,8 +2941,12 @@ impl CelesteEventListener {
         let mut watched: Vec<WatchedGroupHit> = Vec::new();
         let mut auto_ban = Vec::new();
         let mut staff_group = None;
+        let mut incomplete = false;
         for membership in groups {
-            let Some(group_id) = membership.group_id.clone() else { continue };
+            let Some(group_id) = membership.group_id.clone() else {
+                incomplete = true;
+                continue;
+            };
 
             if let Some(mut group) = self.deps.auto_ban_groups.get(&group_id) {
                 if let Some(name) = membership.name.as_deref() {
@@ -2248,6 +2998,7 @@ impl CelesteEventListener {
         watched.sort_by_key(|hit| (hit.group.silent, std::cmp::Reverse((hit.group.priority, hit.group.critical))));
         auto_ban.sort_by(|left, right| left.id.cmp(&right.id));
         Ok(GroupChecks {
+            incomplete,
             watched,
             auto_ban,
             staff_group,
@@ -2255,12 +3006,6 @@ impl CelesteEventListener {
         })
     }
 
-    /// Whether Celeste has been told where moderators come from, which is
-    /// the precondition for banning anyone automatically.
-    ///
-    /// One source is enough: an owner who keeps a real staff list should not
-    /// also have to tag a group, and an owner who runs staff through a
-    /// moderation group should not have to maintain a list.
     /// Who this name is made to look like, as "staff member X" or "watched
     /// user X", when a different account with a lookalike name is on the
     /// staff list or the watched-users list.
@@ -2285,6 +3030,12 @@ impl CelesteEventListener {
             .map(|name| format!("watched user {name}"))
     }
 
+    /// Whether Celeste has been told where moderators come from, which is
+    /// the precondition for banning anyone automatically.
+    ///
+    /// One source is enough: an owner who keeps a real staff list should not
+    /// also have to tag a group, and an owner who runs staff through a
+    /// moderation group should not have to maintain a list.
     fn auto_ban_configured(&self) -> bool {
         !self.deps.staff_list.get_ids().is_empty()
             || self.deps.watched_groups.has_staff_group()
@@ -2306,38 +3057,43 @@ impl CelesteEventListener {
         &self,
         user_id: &str,
         staff_group: Option<String>,
-    ) -> Option<String> {
+        incomplete: bool,
+    ) -> Option<Exemption> {
         // Asked first so the row never claims a ban the gate forbids. The
         // enforcer repeats the check to name the commands that fix it; the
         // condition itself lives in one place.
         if !self.auto_ban_configured() {
-            return Some("automatic ban is not configured".to_string());
+            return Some(Exemption::Staff("automatic ban is not configured".to_string()));
         }
         if self.deps.staff_list.is_id(user_id) {
-            return Some("on the staff list".to_string());
+            return Some(Exemption::Staff("on the staff list".to_string()));
         }
         if let Some(group) = staff_group {
-            return Some(format!("in the staff group {group}"));
+            return Some(Exemption::Staff(format!("in the staff group {group}")));
+        }
+        // "Could not check" is not "no". Erring towards the ban would ban a
+        // moderator because a lookup failed, and a ban is the harder thing
+        // to undo.
+        if incomplete {
+            return Some(Exemption::Unknown("not all of their groups could be read".to_string()));
         }
         let group_id = self.group_id()?;
-        let client = self.vrchat().await?;
+        let Some(client) = self.vrchat().await else {
+            return Some(Exemption::Unknown("Celeste is not signed into VRChat".to_string()));
+        };
         match client
             .user_has_any_group_permission(&group_id, user_id, MODERATOR_PERMISSIONS)
             .await
         {
-            Ok(true) => Some("holds moderator permissions in the group".to_string()),
+            Ok(true) => Some(Exemption::Staff("holds moderator permissions in the group".to_string())),
             Ok(false) => None,
             Err(error) => {
-                // "Could not check" is not "no". Erring towards the ban here
-                // would ban a moderator because a lookup failed, and a ban is
-                // the harder thing to undo, so a failure exempts and says so
-                // on the row.
                 tracing::warn!(
                     %user_id,
                     %error,
                     "Could not check group permissions for an automatic-ban match; not banning"
                 );
-                Some("group permissions could not be checked".to_string())
+                Some(Exemption::Unknown("group permissions could not be checked".to_string()))
             }
         }
     }
@@ -2398,7 +3154,7 @@ impl CelesteEventListener {
         display_name: &str,
         user_id: &str,
         matches: &[AutoBanGroup],
-        exempt: Option<&str>,
+        exempt: Option<&Exemption>,
     ) {
         if matches.is_empty() || !self.is_in_group_instance {
             return;
@@ -2425,10 +3181,18 @@ impl CelesteEventListener {
             .map(|group| group.last_seen_name.as_deref().unwrap_or(&group.id))
             .collect::<Vec<_>>()
             .join(", ");
-        if let Some(reason) = exempt {
-            let message = format!("Automatic ban skipped for {display_name} ({user_id}): {reason}. Matched: {matched_labels}.");
-            tracing::warn!("{message}");
-            self.deps.ui.append_cli_output(&message);
+        if let Some(exemption) = exempt {
+            let reason = exemption.reason();
+            // It is tried several times, and said once.
+            if !self.auto_ban_failures.contains_key(user_id) {
+                let message = format!("Automatic ban skipped for {display_name} ({user_id}): {reason}. Matched: {matched_labels}.");
+                tracing::warn!("{message}");
+                self.deps.ui.append_cli_output(&message);
+            }
+            if matches!(exemption, Exemption::Unknown(_)) {
+                let why = format!("Celeste could not tell whether they are one of your moderators: {reason}.");
+                self.retry_auto_ban(user_id, display_name, &why).await;
+            }
             return;
         }
         if self.log_untrusted {
@@ -2482,7 +3246,7 @@ impl CelesteEventListener {
             let message = format!("Automatic ban could not run for {display_name} ({user_id}): Celeste is not signed into VRChat. Matched: {matched_labels}.");
             tracing::warn!("{message}");
             self.deps.ui.append_cli_output(&message);
-            self.retry_auto_ban(user_id, display_name);
+            self.retry_auto_ban(user_id, display_name, "Celeste is not signed into VRChat.").await;
             return;
         };
         let preflight = match self.auto_ban_preflight(&client, &group_id).await {
@@ -2491,7 +3255,7 @@ impl CelesteEventListener {
                 let message = format!("Automatic ban could not run for {display_name} ({user_id}): {reason}");
                 tracing::warn!("{message}");
                 self.deps.ui.append_cli_output(&message);
-                self.retry_auto_ban(user_id, display_name);
+                self.retry_auto_ban(user_id, display_name, &reason).await;
                 return;
             }
         };
@@ -2507,6 +3271,7 @@ impl CelesteEventListener {
             tracing::warn!("{message}");
             self.deps.ui.append_cli_output(&message);
             self.auto_ban_attempted.remove(user_id);
+            self.auto_ban_failed(user_id, display_name, &format!("{account} does not have permission to manage bans in this group.")).await;
             return;
         }
 
@@ -2542,11 +3307,12 @@ impl CelesteEventListener {
                         &marker("auto-ban"),
                         "Automatic ban failed. Celeste no longer has permission to ban in this group.",
                     );
+                    self.auto_ban_failed(user_id, display_name, "The VRChat account signed into Celeste can no longer manage bans in this group.").await;
                 } else {
                     let message = format!("Automatic group ban failed for {display_name} ({user_id}) in {group_id}; matched: {matched_labels}. VRChat reported: {error}");
                     tracing::error!("{message}");
                     self.deps.ui.append_cli_output(&message);
-                    self.retry_auto_ban(user_id, display_name);
+                    self.retry_auto_ban(user_id, display_name, &format!("VRChat reported: {error}")).await;
                 }
             }
         }
@@ -2580,6 +3346,9 @@ impl CelesteEventListener {
             Some(user_id) => format!("{display_name} ({user_id}) was kicked from the instance; VRChat does not record who did it."),
             None => format!("{display_name} was kicked from the instance; VRChat does not record who did it."),
         });
+        if let Some(user_id) = &user_id {
+            self.deps.ui.player_update(false, user_id, &mut |player| player.kicked = true);
+        }
         // A group-role kick writes `group.instance.kick`; a VRChat-side one
         // writes nothing. Asking either way costs one poll and saves up to
         // a minute when there is something to find.
@@ -2675,6 +3444,13 @@ impl CelesteEventListener {
             self.deps.tts.speak(&marker("vtk"), &line);
         }
 
+        if self.deps.settings.advisory_show_votes_to_kick.get() {
+            if let Some(user_id) = &user_id {
+                self.deps.ui.player_update(false, user_id, &mut |player| player.set_vote_kick(true));
+            }
+        }
+        self.toast(&self.deps.settings.toast_notify_votes_to_kick, &target_display_name, "A vote to kick them has started.");
+
         // Discord/group audit output and Celeste's stored group-moderation
         // history remain scoped to the configured group's instances.
         if !self.is_in_group_instance {
@@ -2744,35 +3520,7 @@ impl CelesteEventListener {
         if preamble || !self.is_in_group_instance {
             return;
         }
-        let location = self.client_location.clone().unwrap_or_default();
-        let file_id = if sticker_id.starts_with("file_") {
-            Some(sticker_id.clone())
-        } else if sticker_id.starts_with("inv_") {
-            match self.vrchat().await {
-                Some(client) => client
-                    .get_user_inventory_item(&user_id, &sticker_id)
-                    .await
-                    .ok()
-                    .and_then(|item| item.get("imageUrl").and_then(serde_json::Value::as_str).map(str::to_string))
-                    .and_then(|url| celeste_core::versioned_file::VersionedFile::parse(&url).map(|file| file.id)),
-                None => None,
-            }
-        } else {
-            None
-        };
-        self.deps
-            .emitter
-            .emit_user_spawn_sticker(timestamp, &location, &user_id, &display_name, &sticker_id, file_id.as_deref())
-            .await;
-        self.deps.data.custom_event_new(
-            audit_type::SPAWN_STICKER,
-            log_time_to_utc(timestamp),
-            Some(user_id),
-            Some(display_name),
-            Some(sticker_id),
-            None,
-            None,
-        );
+        self.look_up_spawn(timestamp, Spawned::Sticker { user_id, display_name, sticker_id });
     }
 
     /// Port of `log_playerSpawnProp`.
@@ -2782,40 +3530,20 @@ impl CelesteEventListener {
             return;
         }
         let display_name = self.roster.display_name_or(&user_id, &user_id);
-        let location = self.client_location.clone().unwrap_or_default();
-        let prop = match self.vrchat().await {
-            Some(client) => client.get_prop(&prop_id).await.ok(),
-            None => None,
-        };
-        let author_id = prop.as_ref().and_then(|value| json_str(value, "/authorId"));
-        let author_name = prop.as_ref().and_then(|value| json_str(value, "/authorName"));
-        let image_url = prop.as_ref().and_then(|value| {
-            json_nonblank(value, "/thumbnailImageUrl").or_else(|| json_nonblank(value, "/imageUrl"))
+        self.look_up_spawn(timestamp, Spawned::Prop { user_id, display_name, prop_id });
+    }
+
+    /// Sends something off to be looked up and posted.
+    fn look_up_spawn(&mut self, timestamp: NaiveDateTime, what: Spawned) {
+        let (vrchat, emitter, data) = (self.deps.vrchat.clone(), self.deps.emitter.clone(), self.deps.data.clone());
+        let requests = self.spawn_requests.get_or_insert_with(|| {
+            let (sender, receiver) = tokio::sync::mpsc::channel(MAX_WAITING_LOOKUPS);
+            tokio::spawn(look_up_spawns(receiver, vrchat, emitter, data));
+            sender
         });
-        self.deps
-            .emitter
-            .emit_user_spawn_prop(
-                timestamp,
-                &location,
-                &user_id,
-                &display_name,
-                crate::emitter::SpawnedProp {
-                    id: &prop_id,
-                    author_id,
-                    author_name,
-                    image_url,
-                },
-            )
-            .await;
-        self.deps.data.custom_event_new(
-            audit_type::SPAWN_PROP,
-            log_time_to_utc(timestamp),
-            Some(user_id),
-            Some(display_name),
-            Some(prop_id),
-            None,
-            None,
-        );
+        let spawn = Spawn { timestamp, location: self.client_location.clone().unwrap_or_default(), what };
+        let sent = requests.try_send(spawn).map_err(|error| matches!(error, TrySendError::Full(_)));
+        self.lookup_sent(sent);
     }
 
     /// Port of `log_apiRequest`.
@@ -2834,11 +3562,12 @@ impl CelesteEventListener {
 
         if !preamble && self.is_in_group_instance {
             if let Some(print_id) = api_print_id(rest) {
-                self.log_spawn_print_from_api(timestamp, print_id).await;
+                self.look_up_spawn(timestamp, Spawned::Print { print_id: print_id.to_string() });
                 return;
             }
             if let Some((user_id, inventory_id)) = api_inventory_item(rest) {
-                self.log_spawn_emoji_from_api(timestamp, user_id, inventory_id).await;
+                let (user_id, inventory_id) = (user_id.to_string(), inventory_id.to_string());
+                self.look_up_spawn(timestamp, Spawned::InventoryItem { user_id, inventory_id });
                 return;
             }
         }
@@ -2896,94 +3625,12 @@ impl CelesteEventListener {
             return;
         }
         let message = if too_many {
-            "VRChat's log names far more avatars than an instance can hold. The world may be writing fake lines; some avatars won't be looked up."
+            "VRChat's log names far more avatars, props and videos than an instance can hold. The world may be writing fake lines; some won't be looked up."
         } else {
-            "Avatar lookups have stopped; restart Celeste to get them back."
+            "Avatar and prop lookups have stopped; restart Celeste to get them back."
         };
         tracing::warn!("{message}");
         self.deps.ui.append_cli_output(message);
-    }
-
-    async fn log_spawn_print_from_api(&mut self, timestamp: NaiveDateTime, print_id: &str) {
-        let Some(client) = self.vrchat().await else { return };
-        let print = match client.get_print(print_id).await {
-            Ok(print) => print,
-            Err(error) => {
-                tracing::warn!(%error, print_id, "Could not resolve spawned print");
-                return;
-            }
-        };
-        let Some(owner_id) = json_str(&print, "/ownerId").map(str::to_string) else { return };
-        let display_name = client
-            .get_user(&owner_id)
-            .await
-            .ok()
-            .and_then(|user| user.display_name)
-            .unwrap_or_else(|| owner_id.clone());
-        let file_id = json_str(&print, "/files/fileId");
-        let image_url = json_nonblank(&print, "/files/image");
-        let location = self.client_location.clone().unwrap_or_default();
-        self.deps
-            .emitter
-            .emit_user_spawn_print(
-                timestamp,
-                &location,
-                &owner_id,
-                &display_name,
-                crate::emitter::SpawnedFile { id: print_id, file_id, image_url },
-            )
-            .await;
-        self.deps.data.custom_event_new(
-            audit_type::SPAWN_PRINT,
-            log_time_to_utc(timestamp),
-            Some(owner_id),
-            Some(display_name),
-            Some(print_id.to_string()),
-            None,
-            None,
-        );
-    }
-
-    async fn log_spawn_emoji_from_api(&mut self, timestamp: NaiveDateTime, user_id: &str, inventory_id: &str) {
-        let Some(client) = self.vrchat().await else { return };
-        let item = match client.get_user_inventory_item(user_id, inventory_id).await {
-            Ok(item) => item,
-            Err(error) => {
-                tracing::warn!(%error, user_id, inventory_id, "Could not resolve spawned inventory item");
-                return;
-            }
-        };
-        if !json_str(&item, "/itemType").is_some_and(|kind| kind.eq_ignore_ascii_case("emoji")) {
-            return;
-        }
-        let display_name = client
-            .get_user(user_id)
-            .await
-            .ok()
-            .and_then(|user| user.display_name)
-            .unwrap_or_else(|| user_id.to_string());
-        let file_id = json_str(&item, "/metadata/fileId");
-        let image_url = json_nonblank(&item, "/imageUrl");
-        let location = self.client_location.clone().unwrap_or_default();
-        self.deps
-            .emitter
-            .emit_user_spawn_emoji(
-                timestamp,
-                &location,
-                user_id,
-                &display_name,
-                crate::emitter::SpawnedFile { id: inventory_id, file_id, image_url },
-            )
-            .await;
-        self.deps.data.custom_event_new(
-            audit_type::SPAWN_EMOJI,
-            log_time_to_utc(timestamp),
-            Some(user_id.to_string()),
-            Some(display_name),
-            Some(inventory_id.to_string()),
-            None,
-            None,
-        );
     }
 
     /// Port of the `analysis/file_...` branch of `log_apiRequest`: apply the
@@ -3035,33 +3682,15 @@ impl CelesteEventListener {
         if preamble || !self.is_in_group_instance {
             return;
         }
-        let mut user_id = self.display_name_to_user_id.get(&display_name).cloned();
-        if user_id.is_none() {
-            if let Some(client) = self.vrchat().await {
-                if let Ok(results) = client.search_users(&display_name, 1, 0).await {
-                    user_id = results
-                        .into_iter()
-                        .find(|result| result.display_name.as_deref() == Some(display_name.as_str()))
-                        .map(|result| result.id);
-                }
-            }
-            if let Some(found) = &user_id {
-                self.display_name_to_user_id.insert(display_name.clone(), found.clone());
-            }
-        }
-        let user_id = user_id.unwrap_or_default();
-        let location = self.client_location.clone().unwrap_or_default();
-        self.deps.emitter.emit_user_video(timestamp, &location, &user_id, &display_name, &url, &title).await;
-        self.deps.data.custom_event_new(
-            audit_type::USER_VIDEO,
-            log_time_to_utc(timestamp),
-            Some(user_id),
-            Some(display_name),
-            Some(url),
-            Some(title),
-            None,
-        );
+        let user_id = self.display_name_to_user_id.get(&display_name).cloned();
+        self.look_up_spawn(timestamp, Spawned::Video { user_id, display_name, url, title });
     }
+}
+
+/// A database's rating in VRChat's wording, or `None` for anything else: it
+/// is somebody else's website, and what it says is shown as VRChat's rating.
+fn known_rating(text: &str) -> Option<&'static str> {
+    ["Excellent", "Good", "Medium", "Poor", "VeryPoor"].into_iter().find(|known| known.eq_ignore_ascii_case(text.trim()))
 }
 
 /// Port of `maybeHydrateAvatarInfo`'s fallback: with no `[API]` lines to
@@ -3071,14 +3700,8 @@ impl CelesteEventListener {
 ///
 /// Java additionally identifies the exact avatar by the user's current
 /// avatar *image* file; VRChat's API no longer exposes that field (see
-/// the 1.21.0 migration note in PORTING.md), so that pass can't run here
+/// removed in its 1.21.0), so that pass can't run here
 /// and this is the name-match pass only.
-/// A database's rating in VRChat's wording, or `None` for anything else: it
-/// is somebody else's website, and what it says is shown as VRChat's rating.
-fn known_rating(text: &str) -> Option<&'static str> {
-    ["Excellent", "Good", "Medium", "Poor", "VeryPoor"].into_iter().find(|known| known.eq_ignore_ascii_case(text.trim()))
-}
-
 async fn rate_avatar(
     client: Option<Arc<VrChatClient>>,
     found: &[crate::emitter::SearchedAvatar],
@@ -3161,10 +3784,40 @@ async fn rate_avatar(
     AvatarRating::Known(first)
 }
 
+/// Lets whoever ends Celeste wait for a listener to finish.
+#[derive(Clone)]
+pub struct Closer(tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>);
+
+/// The other end of a [`Closer`], for [`run`].
+pub struct Closing(tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>);
+
+pub fn closer() -> (Closer, Closing) {
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    (Closer(sender), Closing(receiver))
+}
+
+impl Closer {
+    /// Returns at once unless there is something to finish, and after a few
+    /// seconds whatever happens.
+    pub async fn close(&self) {
+        const LONGEST: std::time::Duration = std::time::Duration::from_secs(5);
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let close = async {
+            if self.0.send(done).await.is_ok() {
+                let _ = finished.await;
+            }
+        };
+        if tokio::time::timeout(LONGEST, close).await.is_err() {
+            tracing::warn!("Closing without waiting any longer for the last post to Discord");
+        }
+    }
+}
+
 /// Drains the tailer's events into a listener until the tailer stops.
 pub async fn run(
     mut listener: CelesteEventListener,
     mut events: tokio::sync::mpsc::UnboundedReceiver<TailerEvent>,
+    mut closing: Closing,
 ) {
     // Checks still waiting on a VRChat sign-in, or to be tried again, can't
     // rely on the log to wake this up: a quiet instance writes nothing, and
@@ -3173,19 +3826,48 @@ pub async fn run(
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let Some(mut avatars) = listener.avatar_answers.1.take() else { return };
     let Some(mut analyses) = listener.analysis_answers.1.take() else { return };
+    let mut guard = Guard { ui: listener.deps.ui.clone(), told: None };
     loop {
         tokio::select! {
             event = events.recv() => match event {
-                Some(event) => listener.handle(event).await,
+                Some(event) => guard.step(listener.handle(event)).await,
                 None => return,
             },
-            Some(answer) = avatars.recv() => listener.avatar_answered(answer).await,
-            Some(answer) = analyses.recv() => listener.analysis_answered(answer),
-            _ = retry.tick(), if listener.has_pending_checks() || !listener.ratings_due.is_empty() => {
-                listener.send_due_ratings();
-                listener.retry_pending_checks().await;
+            Some(done) = closing.0.recv() => {
+                guard.step(listener.close()).await;
+                let _ = done.send(());
+                return;
+            }
+            Some(answer) = avatars.recv() => guard.step(listener.avatar_answered(answer)).await,
+            Some(answer) = analyses.recv() => guard.step(async { listener.analysis_answered(answer) }).await,
+            _ = retry.tick(), if listener.has_something_waiting() => {
+                let now = std::time::Instant::now();
+                guard.step(async { listener.follow_raid(now) }).await;
+                guard.step(async { listener.send_due_ratings() }).await;
+                guard.step(listener.follow_failed_bans(now)).await;
+                guard.step(listener.retry_pending_checks()).await;
             }
         }
+    }
+}
+
+/// Keeps a crash in one step from ending all of them. The table would stay
+/// open with nothing behind it: no alerts, no bans, and nobody told.
+struct Guard {
+    ui: Arc<dyn CelesteUi>,
+    told: Option<std::time::Instant>,
+}
+
+impl Guard {
+    async fn step(&mut self, work: impl std::future::Future<Output = ()>) {
+        const TOLD_AGAIN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+        if celeste_core::jobs::survive(work).await.is_some() || self.told.is_some_and(|told| told.elapsed() < TOLD_AGAIN) {
+            return;
+        }
+        // The panic is in the log. What it was doing is lost, and the next
+        // step goes on as usual.
+        self.told = Some(std::time::Instant::now());
+        self.ui.append_cli_output("Something made Celeste stumble while following VRChat's log. It carries on, and the details are in its own log.");
     }
 }
 
@@ -3235,7 +3917,6 @@ fn end_dot(value: &str) -> String {
     }
 }
 
-/// Port of `addAdvisory`.
 /// One watched-group match plus the membership facts behind it.
 #[derive(Debug, Clone)]
 pub struct WatchedGroupHit {
@@ -3283,6 +3964,7 @@ pub fn watched_group_advisory(hit: &WatchedGroupHit) -> Option<String> {
     }
 }
 
+/// Port of `addAdvisory`.
 fn add_advisory(advisories: &mut Vec<String>, advisory: Option<&str>) {
     let Some(advisory) = advisory else { return };
     let trimmed = advisory.trim();
@@ -3348,7 +4030,7 @@ mod tests {
     use super::*;
     use crate::tests_support::{RecordingEmitter, RecordingTts, RecordingUi};
     use celeste_vrchat::log_tail::{LogEvent, LogEventKind, TailerEvent};
-    use wiremock::{matchers::{body_json, method, path}, Mock, MockServer, ResponseTemplate};
+    use wiremock::{matchers::{body_json, method, path, path_regex}, Mock, MockServer, ResponseTemplate};
 
     const GROUP_ID: &str = "grp_11111111-1111-1111-1111-111111111111";
     const GROUP_LOCATION: &str =
@@ -3359,7 +4041,7 @@ mod tests {
     /// group location now asks about.
     async fn mount_group_instance(server: &MockServer) {
         Mock::given(method("GET"))
-            .and(wiremock::matchers::path_regex("^/instances/"))
+            .and(path_regex("^/instances/"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ownerId": GROUP_ID})))
             .mount(server)
             .await;
@@ -3426,6 +4108,23 @@ mod tests {
             let answers = self.listener.avatar_answers.1.as_mut().unwrap();
             let answer = tokio::time::timeout(std::time::Duration::from_secs(10), answers.recv()).await.unwrap().unwrap();
             self.listener.avatar_answered(answer).await;
+        }
+    }
+
+    impl Harness {
+        /// Waits for something posted from the background.
+        async fn wait_for(&self, event: &str) {
+            for _ in 0..500 {
+                if self.emitter.events().iter().any(|posted| posted == event) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("{event} never came: {:?}", self.emitter.events());
+        }
+
+        async fn log(&mut self, seconds: i64, kind: LogEventKind) {
+            self.listener.handle(entry(false, seconds, kind)).await;
         }
     }
 
@@ -3752,33 +4451,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_automatic_ban_is_tried_again() {
+    async fn a_failed_automatic_ban_is_tried_again_and_reported_when_given_up() {
         const BANS: &str = "/groups/grp_11111111-1111-1111-1111-111111111111/bans";
-        let server = MockServer::start().await;
-        mount_group_instance(&server).await;
-        mount_groups(&server, "usr_bad", &["grp_99999999-9999-9999-9999-999999999999"]).await;
-        let json = |value| ResponseTemplate::new(200).set_body_json(value);
-        Mock::given(path("/auth/user")).respond_with(json(serde_json::json!({"id": "usr_bot"}))).mount(&server).await;
-        Mock::given(path(format!("/groups/{GROUP_ID}")))
-            .respond_with(json(serde_json::json!({"id": GROUP_ID, "name": "G", "ownerId": "usr_bot", "memberCount": 1, "roles": []})))
-            .mount(&server)
-            .await;
-        Mock::given(path(format!("/groups/{GROUP_ID}/members/usr_bad")))
-            .respond_with(json(serde_json::json!({"groupId": GROUP_ID, "userId": "usr_bad", "roleIds": []})))
-            .mount(&server)
-            .await;
-        Mock::given(method("POST")).and(path(BANS)).respond_with(ResponseTemplate::new(500)).up_to_n_times(1).mount(&server).await;
-        Mock::given(method("POST")).and(path(BANS)).respond_with(json(serde_json::json!({"userId": "usr_bad"}))).expect(1).mount(&server).await;
-        let mut h = harness(true);
-        h.listener.deps.staff_list.add_id("usr_staff");
-        h.listener.deps.auto_ban_groups.add("grp_99999999-9999-9999-9999-999999999999").unwrap();
-        sign_in(&h, &server).await;
-        h.listener.handle(entry(false, 1, joined(GROUP_LOCATION))).await;
-        h.listener.handle(entry(false, 2, player_joined("Bad", "usr_bad"))).await;
-        assert!(h.listener.has_pending_checks());
-        h.listener.retry_pending_checks().await;
-        assert!(!h.listener.has_pending_checks());
-        server.verify().await;
+        for (failures, reported) in [(1, false), (100, true)] {
+            let server = MockServer::start().await;
+            mount_group_instance(&server).await;
+            mount_groups(&server, "usr_bad", &["grp_99999999-9999-9999-9999-999999999999"]).await;
+            let json = |value| ResponseTemplate::new(200).set_body_json(value);
+            Mock::given(path("/auth/user")).respond_with(json(serde_json::json!({"id": "usr_bot"}))).mount(&server).await;
+            Mock::given(path(format!("/groups/{GROUP_ID}")))
+                .respond_with(json(serde_json::json!({"id": GROUP_ID, "name": "G", "ownerId": "usr_bot", "memberCount": 1, "roles": []})))
+                .mount(&server)
+                .await;
+            Mock::given(path(format!("/groups/{GROUP_ID}/members/usr_bad")))
+                .respond_with(json(serde_json::json!({"groupId": GROUP_ID, "userId": "usr_bad", "roleIds": []})))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST")).and(path(BANS)).respond_with(ResponseTemplate::new(500)).up_to_n_times(failures).mount(&server).await;
+            Mock::given(method("POST")).and(path(BANS)).respond_with(json(serde_json::json!({"userId": "usr_bad"}))).expect(u64::from(!reported)).mount(&server).await;
+            let mut h = harness(true);
+            h.listener.deps.staff_list.add_id("usr_staff");
+            h.listener.deps.auto_ban_groups.add("grp_99999999-9999-9999-9999-999999999999").unwrap();
+            sign_in(&h, &server).await;
+            h.listener.handle(entry(false, 1, joined(GROUP_LOCATION))).await;
+            h.listener.handle(entry(false, 2, player_joined("Bad", "usr_bad"))).await;
+            assert!(h.listener.has_pending_checks());
+            let mut tries = 1;
+            while h.listener.has_pending_checks() {
+                h.listener.retry_pending_checks().await;
+                tries += 1;
+            }
+            assert_eq!(tries, if reported { MAX_BAN_ATTEMPTS } else { 2 });
+            server.verify().await;
+            let failed = h.emitter.events().iter().filter(|event| *event == "failed:Automatic ban:usr_bad").count();
+            assert_eq!(failed, usize::from(reported));
+        }
     }
 
     fn at(secs: i64) -> NaiveDateTime {
@@ -3927,7 +4634,7 @@ mod tests {
         ));
         let emitter = h.emitter.clone();
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-        let worker = tokio::spawn(run(h.listener, receiver));
+        let worker = tokio::spawn(run(h.listener, receiver, closer().1));
 
         let batch_queued_at = std::time::Instant::now();
         sender
@@ -4355,6 +5062,175 @@ mod tests {
         assert!(!h.emitter.events().iter().any(|event| event.starts_with("brief_visit:")));
     }
 
+    fn raider(number: usize) -> (String, String) {
+        (format!("raider{number}"), format!("usr_{number:08}-aaaa-bbbb-cccc-dddddddddddd"))
+    }
+
+    /// Signed in, with `count` accounts made today ready to join, and
+    /// somebody ordinary having joined long before.
+    async fn before_a_raid(server: &MockServer, count: usize) -> Harness {
+        mount_group_instance(server).await;
+        for number in 0..count {
+            mount_profile(server, &raider(number).1, serde_json::json!([]), 0).await;
+        }
+        let mut h = harness(true);
+        sign_in(&h, server).await;
+        h.listener.handle(entry(false, 100, joined(GROUP_LOCATION))).await;
+        h.listener.handle(entry(false, 101, player_joined("Host", "usr_host"))).await;
+        h
+    }
+
+    #[tokio::test]
+    async fn a_raid_is_called_out_once_and_listed() {
+        const HIT: &str = "usr_99999999-9999-9999-9999-999999999999";
+        let server = MockServer::start().await;
+        let mut h = before_a_raid(&server, 14).await;
+        mount_profile(&server, HIT, serde_json::json!([]), 0).await;
+        h.listener.deps.watched_users.add_watched_entity(celeste_core::watched_entities::WatchedEntity {
+            message: Some("Known raider".to_string()),
+            ..celeste_core::watched_entities::WatchedEntity::new(HIT)
+        });
+        for number in 0..14 {
+            let (name, id) = raider(number);
+            h.listener.handle(entry(false, 1000, player_joined(&name, &id))).await;
+        }
+        h.listener.handle(entry(false, 1001, player_joined("Hit", HIT))).await;
+        for number in 0..14 {
+            let (name, id) = raider(number);
+            h.listener.handle(entry(false, 1001, player_left(&name, &id))).await;
+        }
+
+        // The nine before it were still waiting, and are taken back.
+        let spoken = h.tts.spoken();
+        assert_eq!(spoken.len(), 2, "{spoken:?}");
+        assert_eq!(
+            spoken[0],
+            "[nuisance chime] 10 new accounts joined within a second."
+        );
+        assert!(spoken[1].starts_with("Hit joined the lobby. Known raider."));
+        // Every one of them is marked in the list, those before the alert too.
+        assert!((0..14).all(|number| h.ui.player(&raider(number).1).unwrap().raider));
+        assert!(h.ui.player(HIT).unwrap().raider && !h.ui.player("usr_host").unwrap().raider);
+        tokio::task::yield_now().await;
+        assert!(h.emitter.events().contains(&"raid:Possible raid:0".to_string()));
+        assert!(!h.emitter.events().iter().any(|event| event.starts_with("brief_visit:")));
+
+        // Leaving the instance ends it.
+        h.listener.handle(entry(false, 1100, LogEventKind::UserLeft)).await;
+        tokio::task::yield_now().await;
+        assert!(h.ui.calls().cli.iter().any(|line| line.starts_with("The raid is over: 15 accounts took part.")));
+        assert!(!h.listener.raid.is_active());
+        let lists: Vec<_> = std::fs::read_dir(h.listener.deps.settings.data_dir.join("raids"))
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .collect();
+        assert_eq!(lists.len(), 2);
+        let ids = lists.iter().find(|path| path.to_string_lossy().ends_with("-ids.txt")).unwrap();
+        assert_eq!(std::fs::read_to_string(ids).unwrap().lines().count(), 15);
+    }
+
+    /// VRChat writes the kick just before the leave.
+    #[tokio::test]
+    async fn a_kick_is_marked_on_the_row_and_a_plain_leave_is_not() {
+        let server = MockServer::start().await;
+        let mut h = before_a_raid(&server, 2).await;
+        for number in 0..2 {
+            let (name, id) = raider(number);
+            h.listener.handle(entry(false, 1000, player_joined(&name, &id))).await;
+        }
+        let kicked = LogEventKind::PlayerKicked { display_name: raider(0).0 };
+        h.listener.handle(entry(false, 1001, kicked)).await;
+        for number in 0..2 {
+            let (name, id) = raider(number);
+            h.listener.handle(entry(false, 1001, player_left(&name, &id))).await;
+        }
+        let row = |number| h.ui.player(&raider(number).1).unwrap();
+        assert!(row(0).kicked && row(0).left.is_some());
+        assert!(!row(1).kicked && row(1).left.is_some());
+        assert!(!row(0).raider, "two accounts are no raid");
+    }
+
+    #[tokio::test]
+    async fn a_raid_over_is_posted_with_its_list() {
+        let server = MockServer::start().await;
+        let mut h = before_a_raid(&server, 10).await;
+        for number in 0..10 {
+            let (name, id) = raider(number);
+            h.listener.handle(entry(false, 1000, player_joined(&name, &id))).await;
+        }
+        assert!(h.listener.raid.is_active());
+        let now = std::time::Instant::now();
+        h.listener.follow_raid(now + std::time::Duration::from_secs(60));
+        assert!(h.listener.raid.is_active());
+        h.listener.follow_raid(now + std::time::Duration::from_secs(200));
+        assert!(!h.listener.raid.is_active());
+        tokio::task::yield_now().await;
+        assert!(h.emitter.events().contains(&"raid:Raid over:10".to_string()));
+    }
+
+    /// Closing in the middle of a raid used to lose the post with its list.
+    #[tokio::test]
+    async fn closing_celeste_posts_the_raid_so_far() {
+        let server = MockServer::start().await;
+        let mut h = before_a_raid(&server, 10).await;
+        for number in 0..10 {
+            let (name, id) = raider(number);
+            h.log(1000, player_joined(&name, &id)).await;
+        }
+        let emitter = h.emitter.clone();
+        let (closer, closing) = closer();
+        let (_log, events) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(run(h.listener, events, closing));
+        closer.close().await;
+        assert!(emitter.events().contains(&"raid:Raid over:10".to_string()), "{:?}", emitter.events());
+        // Nobody left to answer.
+        closer.close().await;
+    }
+
+    #[tokio::test]
+    async fn turning_the_raid_alert_off_ends_the_one_going_on() {
+        let server = MockServer::start().await;
+        let mut h = before_a_raid(&server, 10).await;
+        for number in 0..10 {
+            let (name, id) = raider(number);
+            h.log(1000, player_joined(&name, &id)).await;
+        }
+        h.listener.deps.settings.announce_raid.set(Some(false), "test");
+        assert!(h.listener.covered_by_raid_alert(&raider(0).1), "it was spoken, so they stay quiet");
+        h.listener.deps.settings.advisory_flag_raid.set(Some(false), "test");
+        h.listener.follow_raid(std::time::Instant::now());
+        assert!(!h.listener.raid.is_active());
+    }
+
+    /// Somebody could be named in fake join lines to get them banned.
+    #[tokio::test]
+    async fn a_raid_in_a_log_that_cannot_be_trusted_is_not_handed_out_for_banning() {
+        let server = MockServer::start().await;
+        let mut h = before_a_raid(&server, 10).await;
+        for number in 0..10 {
+            let (name, id) = raider(number);
+            h.listener.handle(entry(false, 1000, player_joined(&name, &id))).await;
+        }
+        h.listener.log_untrusted = true;
+        h.listener.handle(entry(false, 1100, LogEventKind::UserLeft)).await;
+        tokio::task::yield_now().await;
+        assert!(h.emitter.events().contains(&"raid:Raid over:0".to_string()));
+        assert!(h.ui.calls().cli.iter().any(|line| line.contains("Don't ban from it")));
+    }
+
+    #[tokio::test]
+    async fn without_the_spoken_alert_everybody_is_still_called_out() {
+        let server = MockServer::start().await;
+        let mut h = before_a_raid(&server, 12).await;
+        h.listener.deps.settings.announce_raid.set(Some(false), "test");
+        for number in 0..12 {
+            let (name, id) = raider(number);
+            h.listener.handle(entry(false, 1000, player_joined(&name, &id))).await;
+        }
+        assert!(h.listener.raid.is_active());
+        assert_eq!(h.tts.spoken().len(), 12);
+    }
+
     #[tokio::test]
     async fn rejoining_the_same_instance_is_flagged_as_a_rejoin() {
         let mut h = harness(true);
@@ -4424,15 +5300,234 @@ mod tests {
         h.listener.handle(entry(false, 102, player_joined("Вlakе", "usr_spoof"))).await;
         assert!(h.ui.player("usr_spoof").unwrap().advisory.is_some());
 
-        // Signing in as someone else, from the login screen, still counts,
-        // and so does a new VRChat session after a crash left no exit line.
+        // Nor after a line saying you left, which it can write as well.
         h.listener.handle(entry(false, 110, LogEventKind::UserLeft)).await;
         h.listener.handle(entry(false, 111, auth("usr_other"))).await;
-        assert_eq!(h.listener.client_user_id.as_deref(), Some("usr_other"));
+        assert_eq!(h.listener.client_user_id.as_deref(), Some("usr_self"));
+        // A new VRChat session starts over.
         h.listener.handle(entry(false, 112, joined(GROUP_LOCATION))).await;
         h.listener.handle(TailerEvent::Init { file: "output_log_new.txt".into() }).await;
-        h.listener.handle(entry(false, 113, auth("usr_self"))).await;
-        assert_eq!(h.listener.client_user_id.as_deref(), Some("usr_self"));
+        h.listener.handle(entry(false, 113, auth("usr_other"))).await;
+        assert_eq!(h.listener.client_user_id.as_deref(), Some("usr_other"));
+    }
+
+    fn signed_in_as(id: &str) -> LogEventKind {
+        LogEventKind::UserAuthenticated { display_name: "me".into(), user_id: id.into() }
+    }
+
+    /// Where VRChat says your account is.
+    async fn mount_whereabouts(server: &MockServer, location: &str) {
+        Mock::given(method("GET"))
+            .and(path("/users/usr_me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "usr_me", "location": location})))
+            .mount(server)
+            .await;
+    }
+
+    /// You, Ann, Ben, Cat and Dee are in the group's instance, and the log
+    /// says you moved to a private one.
+    async fn moved_away(server: &MockServer) -> Harness {
+        mount_group_instance(server).await;
+        let mut h = harness(true);
+        sign_in(&h, server).await;
+        h.log(90, signed_in_as("usr_me")).await;
+        h.log(100, joined(GROUP_LOCATION)).await;
+        for (name, id) in [("me", "usr_me"), ("Ann", "usr_ann"), ("Ben", "usr_ben"), ("Cat", "usr_cat"), ("Dee", "usr_dee")] {
+            h.log(101, player_joined(name, id)).await;
+        }
+        h.log(500, joined(PRIVATE_LOCATION)).await;
+        h
+    }
+
+    /// One such line from a world used to switch Celeste off for the group's
+    /// instance until you really left it.
+    #[tokio::test]
+    async fn a_fake_line_about_moving_does_not_lose_the_group_instance() {
+        let server = MockServer::start().await;
+        mount_whereabouts(&server, GROUP_LOCATION).await;
+        let mut h = moved_away(&server).await;
+        h.log(510, player_joined("Early", "usr_early")).await;
+        assert!(!h.listener.is_in_group_instance);
+        h.log(600, player_left("Ann", "usr_ann")).await;
+
+        assert!(h.listener.is_in_group_instance && h.listener.log_untrusted);
+        assert_eq!(h.listener.client_location.as_deref(), Some(GROUP_LOCATION));
+        assert!(h.ui.calls().instance.as_ref().unwrap().is_group_instance);
+        let mut here = h.listener.roster.present_user_ids();
+        here.sort();
+        assert_eq!(here, ["usr_ben", "usr_cat", "usr_dee", "usr_early", "usr_me"]);
+        assert!(h.tts.spoken().iter().any(|line| line.contains("still in your group's instance")));
+        assert!(h.emitter.events().contains(&"user_leave:usr_ann".to_string()));
+        h.log(610, player_joined("New", "usr_new")).await;
+        assert!(h.emitter.events().contains(&"user_join:usr_new".to_string()));
+        // The rows are filled in again, with nothing said a second time.
+        let said = h.tts.spoken().len();
+        h.listener.retry_pending_checks().await;
+        assert_eq!(h.tts.spoken().len(), said);
+    }
+
+    /// Without VRChat's word for it, it takes three.
+    #[tokio::test]
+    async fn several_people_leaving_the_old_instance_say_so_too() {
+        let server = MockServer::start().await;
+        mount_whereabouts(&server, "private").await;
+        let mut h = moved_away(&server).await;
+        h.log(600, player_left("Ann", "usr_ann")).await;
+        h.log(601, player_left("Ben", "usr_ben")).await;
+        assert!(!h.listener.is_in_group_instance);
+        h.log(602, player_left("Cat", "usr_cat")).await;
+        assert!(h.listener.is_in_group_instance);
+        assert_eq!(h.listener.roster.present_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn really_moving_is_never_taken_back() {
+        for whereabouts in [PRIVATE_LOCATION, "private", "traveling"] {
+            let server = MockServer::start().await;
+            mount_whereabouts(&server, whereabouts).await;
+            let mut h = moved_away(&server).await;
+            // The rest of the room, logged around the move.
+            for (name, id) in [("Ann", "usr_ann"), ("Ben", "usr_ben"), ("Cat", "usr_cat"), ("Dee", "usr_dee")] {
+                h.log(505, player_left(name, id)).await;
+            }
+            // Friends who came along and went again.
+            for (name, id) in [("Ann", "usr_ann"), ("Ben", "usr_ben"), ("Cat", "usr_cat")] {
+                h.log(700, player_joined(name, id)).await;
+                h.log(900, player_left(name, id)).await;
+            }
+            assert!(!h.listener.is_in_group_instance, "{whereabouts}");
+            assert_eq!(h.listener.client_location.as_deref(), Some(PRIVATE_LOCATION));
+        }
+    }
+
+    /// The crash after it passed for a normal exit.
+    #[tokio::test]
+    async fn a_fake_quit_line_does_not_hide_a_crash() {
+        for (carries_on, reported) in [(true, true), (false, false)] {
+            let mut h = harness(true);
+            h.log(100, joined(PRIVATE_LOCATION)).await;
+            h.listener.handle(caught_up()).await;
+            h.log(200, LogEventKind::UserQuit { lifetime_seconds: 5.0 }).await;
+            h.log(205, LogEventKind::UserLeft).await;
+            if carries_on {
+                h.log(300, player_joined("A", "usr_a")).await;
+            }
+            assert_eq!(h.listener.crash_watch.finish().is_some(), reported);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_avatar_named_like_the_line_itself_is_still_somebodys() {
+        let mut h = harness(true);
+        h.log(100, joined(PRIVATE_LOCATION)).await;
+        h.log(101, player_joined("Mallory", "usr_m")).await;
+        h.log(101, player_joined("a to avatar b", "usr_b")).await;
+        for (line, id, avatar) in [
+            ("Switching Mallory to avatar foo to avatar bar", "usr_m", "foo to avatar bar"),
+            ("Switching a to avatar b to avatar Robot", "usr_b", "Robot"),
+            ("Switching Mallory to avatar Robot", "usr_m", "Robot"),
+        ] {
+            let kind = celeste_vrchat::log_tail::parse_entry_text(&format!("[Behaviour] {line}")).unwrap();
+            h.log(102, kind).await;
+            assert_eq!(h.ui.player(id).unwrap().avatar_name.as_deref(), Some(avatar), "{line}");
+        }
+    }
+
+    /// One failed lookup used to leave the rank unknown for as long as they
+    /// stayed, with nothing said and nothing counted towards a raid.
+    #[tokio::test]
+    async fn a_profile_that_could_not_be_read_is_asked_for_again() {
+        let server = MockServer::start().await;
+        mount_group_instance(&server).await;
+        let mut h = harness(true);
+        h.listener.deps.settings.raid_accounts.set(Some(3), "test");
+        for number in 0..3 {
+            let id = raider(number).1;
+            Mock::given(method("GET"))
+                .and(path(format!("/users/{id}")))
+                .respond_with(ResponseTemplate::new(500))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            mount_profile(&server, &id, serde_json::json!(["system_probable_troll"]), 0).await;
+        }
+        sign_in(&h, &server).await;
+        h.log(100, joined(GROUP_LOCATION)).await;
+        h.log(101, player_joined("Host", "usr_host")).await;
+        for number in 0..3 {
+            let (name, id) = raider(number);
+            h.log(1000, player_joined(&name, &id)).await;
+        }
+        let row = |h: &Harness, number| h.ui.player(&raider(number).1).unwrap();
+        assert!(row(&h, 0).advisory.unwrap().contains("Profile not checked yet"));
+        assert!(!h.listener.raid.is_active());
+
+        h.listener.retry_pending_checks().await;
+        assert_eq!(row(&h, 0).trust_rank, TrustRank::Nuisance);
+        assert!(!row(&h, 0).advisory.unwrap().contains("not checked"));
+        assert!(h.listener.raid.is_active(), "counted from when they joined");
+        assert!((0..3).all(|number| row(&h, number).raider));
+        assert!(!h.listener.deferred_checks.iter().any(|check| check.user_id != "usr_host"));
+        assert!(h.tts.spoken().iter().any(|line| line.contains("3 new accounts joined within a second")), "{:?}", h.tts.spoken());
+    }
+
+    #[tokio::test]
+    async fn what_a_late_profile_says_is_called_out_once() {
+        let server = MockServer::start().await;
+        let id = raider(0).1;
+        Mock::given(method("GET"))
+            .and(path(format!("/users/{id}")))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_profile(&server, &id, serde_json::json!(["system_probable_troll"]), 0).await;
+        let mut h = harness(true);
+        sign_in(&h, &server).await;
+        h.log(100, joined(PRIVATE_LOCATION)).await;
+        h.log(200, player_joined("Q", &id)).await;
+        assert!(h.tts.spoken().is_empty());
+        h.listener.retry_pending_checks().await;
+        h.listener.retry_pending_checks().await;
+        let spoken = h.tts.spoken();
+        assert_eq!(spoken.len(), 1, "{spoken:?}");
+        assert!(spoken[0].contains("Q is in the lobby.") && spoken[0].contains("Nuisance rank"));
+    }
+
+    #[tokio::test]
+    async fn desktop_notifications_follow_their_switches() {
+        for (on, group, expected) in [(false, true, 0), (true, true, 1), (true, false, 0)] {
+            let server = MockServer::start().await;
+            mount_groups(&server, "usr_bad", &["grp_bad"]).await;
+            let mut h = harness(true);
+            h.listener.deps.settings.notify_desktop_enabled.set(Some(on), "test");
+            h.listener.deps.settings.toast_notify_watched_groups.set(Some(group), "test");
+            let mut watched = celeste_core::watched_groups::WatchedGroup::new("grp_bad");
+            watched.message = Some("Bad".into());
+            h.listener.deps.watched_groups.add_watched_group(watched);
+            sign_in(&h, &server).await;
+            h.log(100, joined(PRIVATE_LOCATION)).await;
+            h.log(101, player_joined("B", "usr_bad")).await;
+            h.log(101, player_joined("Nobody", "usr_nobody")).await;
+            let raised = h.ui.calls().notifications.clone();
+            assert_eq!(raised.len(), expected, "{raised:?}");
+            assert!(raised.iter().all(|text| text.starts_with("B: ") && text.contains("Bad")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vote_to_kick_marks_the_row_unless_that_is_off() {
+        for on in [true, false] {
+            let mut h = harness(true);
+            h.listener.deps.settings.advisory_show_votes_to_kick.set(Some(on), "test");
+            h.listener.deps.settings.notify_desktop_enabled.set(Some(true), "test");
+            h.log(100, joined(PRIVATE_LOCATION)).await;
+            h.log(101, player_joined("T", "usr_t")).await;
+            h.log(102, LogEventKind::VtkInit { target_display_name: "T".into(), actor_display_name: None }).await;
+            let row = h.ui.player("usr_t").unwrap();
+            assert_eq!(row.advisory.is_some_and(|text| text.contains("Vote to kick started")), on);
+            assert_eq!(h.ui.calls().notifications, ["T: A vote to kick them has started."]);
+        }
     }
 
     /// A watched user's message becomes the row advisory and is spoken.
@@ -4736,10 +5831,36 @@ mod tests {
                 .await;
         }
 
+        // They are looked up in the background, in order.
+        h.wait_for("emoji:usr_owner:inv_emoji").await;
         assert_eq!(
             h.emitter.events(),
             vec!["print:usr_owner:prnt_1".to_string(), "emoji:usr_owner:inv_emoji".to_string()]
         );
+    }
+
+    /// A world can write any number of these lines, and the next join used to
+    /// wait for every answer.
+    #[tokio::test]
+    async fn a_flood_of_spawns_and_videos_does_not_hold_up_the_next_join() {
+        let server = MockServer::start().await;
+        mount_group_instance(&server).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404).set_delay(std::time::Duration::from_millis(200)))
+            .mount(&server)
+            .await;
+        let mut h = harness(true);
+        sign_in(&h, &server).await;
+        h.listener.handle(entry(false, 100, joined(GROUP_LOCATION))).await;
+        let started = std::time::Instant::now();
+        for number in 0..500 {
+            let url = format!("https://api.vrchat.cloud/api/1/prints/prnt_{number}");
+            h.listener.handle(entry(false, 101, LogEventKind::ApiRequest { index: 1, method: "GET".into(), url })).await;
+            let video = LogEventKind::VideoLoad { display_name: format!("nobody{number}"), url: "https://x.test".into(), title: "t".into() };
+            h.listener.handle(entry(false, 101, video)).await;
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(h.listener.warned_lookups, "and it is said that some were left out");
     }
 
     /// The Groups column is filled on the live join path.
@@ -4901,6 +6022,185 @@ mod tests {
         // A duplicate log line must not issue a second external action.
         h.listener.handle(entry(false, 102, player_joined("Target", MEMBER))).await;
         server.verify().await;
+    }
+
+    const BAD_GROUP: &str = "grp_99999999-9999-9999-9999-999999999999";
+
+    /// Signed in as `usr_bot`, with automatic bans set up, `owner` owning the
+    /// group, and everybody VRChat is asked about being in `groups` and
+    /// having `member` as their membership here.
+    async fn ready_to_ban(server: &MockServer, owner: &str, groups: serde_json::Value, member: serde_json::Value) -> Harness {
+        let json = |value| ResponseTemplate::new(200).set_body_json(value);
+        mount_group_instance(server).await;
+        Mock::given(path_regex("^/users/[^/]+/groups$")).respond_with(json(groups)).mount(server).await;
+        Mock::given(path("/auth/user")).respond_with(json(serde_json::json!({"id": "usr_bot"}))).mount(server).await;
+        Mock::given(path(format!("/groups/{GROUP_ID}")))
+            .respond_with(json(serde_json::json!({
+                "id": GROUP_ID, "name": "G", "ownerId": owner, "memberCount": 1,
+                "roles": [{"id": "grol_mod", "name": "Moderator", "permissions": ["group-bans-manage"]}]
+            })))
+            .mount(server)
+            .await;
+        Mock::given(path_regex("/members/")).respond_with(json(member)).mount(server).await;
+        Mock::given(method("POST")).and(path_regex("/bans$")).respond_with(json(serde_json::json!({"userId": "usr"}))).mount(server).await;
+        let mut h = harness(true);
+        h.listener.deps.staff_list.add_id("usr_staff");
+        h.listener.deps.auto_ban_groups.add(BAD_GROUP).unwrap();
+        sign_in(&h, server).await;
+        h.log(1, joined(GROUP_LOCATION)).await;
+        h
+    }
+
+    async fn bans(server: &MockServer) -> usize {
+        let requests = server.received_requests().await.unwrap();
+        requests.iter().filter(|request| request.method.as_str() == "POST" && request.url.path().ends_with("/bans")).count()
+    }
+
+    /// An answer Celeste couldn't read was taken for "no roles", and a
+    /// moderator in an auto-ban group was banned.
+    #[tokio::test]
+    async fn a_moderator_is_not_banned_because_their_roles_cannot_be_read() {
+        let groups = serde_json::json!([{"groupId": BAD_GROUP, "name": "Raiders"}]);
+        for (member, banned, reported) in [
+            (serde_json::json!({"userId": "usr_a", "roleIds": ["grol_mod"]}), 0, 0),
+            (serde_json::json!({"userId": "usr_a", "roleIds": []}), 1, 0),
+            (serde_json::json!({"userId": "usr_a"}), 0, 1),
+            (serde_json::json!({"userId": "usr_a", "roleIds": null}), 0, 1),
+            (serde_json::json!({"userId": "usr_a", "roleIds": [{"id": "grol_mod"}]}), 0, 1),
+            (serde_json::json!({"userId": "usr_a", "roleIds": ["grol_new"]}), 0, 1),
+        ] {
+            let server = MockServer::start().await;
+            let mut h = ready_to_ban(&server, "usr_bot", groups.clone(), member.clone()).await;
+            h.log(2, player_joined("A", "usr_a")).await;
+            while h.listener.has_pending_checks() {
+                h.listener.retry_pending_checks().await;
+            }
+            assert_eq!(bans(&server).await, banned, "{member}");
+            let told = h.emitter.events().iter().filter(|event| *event == "failed:Automatic ban:usr_a").count();
+            assert_eq!(told, reported, "{member}");
+        }
+    }
+
+    /// Everybody used to look clean when VRChat's list of groups changed.
+    #[tokio::test]
+    async fn groups_that_cannot_be_read_are_asked_for_again() {
+        for unreadable in [serde_json::json!({"groupId": {"id": BAD_GROUP}}), serde_json::json!(BAD_GROUP)] {
+            let server = MockServer::start().await;
+            let member = serde_json::json!({"userId": "usr_a", "roleIds": []});
+            let mut h = ready_to_ban(&server, "usr_bot", serde_json::json!([unreadable, {"groupId": "grp_watched"}]), member).await;
+            h.listener.deps.watched_groups.add_watched_group(celeste_core::watched_groups::WatchedGroup::new("grp_watched"));
+            h.log(2, player_joined("A", "usr_a")).await;
+            let row = h.ui.player("usr_a").unwrap();
+            assert!(row.advisory.unwrap().contains("Groups not checked yet"));
+            assert_eq!(row.watched_memberships.len(), 1, "the one that could be read still counts");
+            let spoken = h.tts.spoken().len();
+            assert!(h.listener.has_pending_checks());
+            while h.listener.has_pending_checks() {
+                h.listener.retry_pending_checks().await;
+            }
+            assert_eq!(h.tts.spoken().len(), spoken, "not called out again at every try");
+            assert!(h.ui.calls().cli.iter().any(|line| line.contains("Could not read which groups A")));
+        }
+    }
+
+    /// Unreadable ranks made everybody a Visitor, and a party of regulars a
+    /// raid.
+    #[tokio::test]
+    async fn a_rank_that_cannot_be_read_is_unknown() {
+        for (tags, rank) in [
+            (serde_json::json!(["system_trust_veteran"]), TrustRank::Trusted),
+            (serde_json::json!([]), TrustRank::Visitor),
+            (serde_json::Value::Null, TrustRank::Unknown),
+            (serde_json::json!([{"tag": "system_trust_veteran"}]), TrustRank::Unknown),
+        ] {
+            let server = MockServer::start().await;
+            mount_group_instance(&server).await;
+            for number in 0..12 {
+                let id = raider(number).1;
+                let profile = serde_json::json!({"id": id, "displayName": "Regular", "tags": tags, "date_joined": "2019-01-01"});
+                Mock::given(path(format!("/users/{id}"))).respond_with(ResponseTemplate::new(200).set_body_json(profile)).mount(&server).await;
+                mount_groups(&server, &id, &[]).await;
+            }
+            let mut h = harness(true);
+            sign_in(&h, &server).await;
+            h.log(100, joined(GROUP_LOCATION)).await;
+            h.log(101, player_joined("Host", "usr_host")).await;
+            for number in 0..12 {
+                let (name, id) = raider(number);
+                h.log(1000, player_joined(&name, &id)).await;
+            }
+            assert_eq!(h.ui.player(&raider(0).1).unwrap().trust_rank, rank);
+            assert_eq!(h.listener.raid.is_active(), rank == TrustRank::Visitor);
+            let told = h.ui.calls().cli.iter().filter(|line| line.contains("no rank or no account age")).count();
+            assert_eq!(told, usize::from(rank == TrustRank::Unknown), "once, not for each of them");
+        }
+    }
+
+    /// Without permission to ban, each raider at each join was a message.
+    #[tokio::test]
+    async fn failed_bans_are_told_once_for_each_person_and_together() {
+        let server = MockServer::start().await;
+        let groups = serde_json::json!([{"groupId": BAD_GROUP, "name": "Raiders"}]);
+        let mut h = ready_to_ban(&server, "usr_owner", groups, serde_json::json!({"userId": "usr", "roleIds": []})).await;
+        for round in 0..4 {
+            for number in 0..5 {
+                let (display_name, user_id) = raider(number);
+                h.log(10 + round * 10, player_joined(&display_name, &user_id)).await;
+                h.log(15 + round * 10, LogEventKind::PlayerLeft { display_name, user_id }).await;
+            }
+        }
+        let told = |h: &Harness| h.emitter.events().into_iter().filter(|event| event.starts_with("failed:")).collect::<Vec<_>>();
+        assert_eq!(told(&h), [format!("failed:Automatic ban:{}", raider(0).1)]);
+        assert!(h.listener.has_something_waiting());
+        h.listener.follow_failed_bans(std::time::Instant::now() + celeste_core::gather::TOGETHER).await;
+        assert_eq!(told(&h)[1..], ["failed:Automatic ban of 4 people:"]);
+        assert!(!h.listener.has_something_waiting());
+    }
+
+    /// Only new log lines were guarded. A crash in a check that was waiting
+    /// ended the listener, and with it every alert and ban, without a word.
+    #[tokio::test]
+    async fn a_crash_in_a_waiting_check_does_not_end_the_listener() {
+        let server = MockServer::start().await;
+        mount_group_instance(&server).await;
+        let mut h = harness(true);
+        sign_in(&h, &server).await;
+        h.listener.handle(entry(true, 1, joined(GROUP_LOCATION))).await;
+        h.listener.handle(entry(true, 2, player_joined("Odd", "usr_odd"))).await;
+        h.listener.handle(entry(true, 3, player_joined("Next", "usr_next"))).await;
+        h.ui.calls().crashes_on = Some("usr_odd".to_string());
+        let ui = h.ui.clone();
+        let (log, events) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(h.listener, events, closer().1));
+        for _ in 0..500 {
+            if ui.calls().cli.iter().any(|line| line.contains("stumble")) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(ui.calls().cli.iter().filter(|line| line.contains("stumble")).count(), 1);
+        log.send(entry(false, 5, player_joined("Later", "usr_later"))).unwrap();
+        drop(log);
+        worker.await.unwrap();
+        assert!(ui.player("usr_later").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_crash_loses_only_the_check_it_was_in() {
+        let server = MockServer::start().await;
+        mount_group_instance(&server).await;
+        let mut h = harness(true);
+        sign_in(&h, &server).await;
+        h.listener.handle(entry(true, 1, joined(GROUP_LOCATION))).await;
+        // Catching up is over only with the next live line, which would run
+        // the checks: they are looked at before that.
+        for (second, id) in [(2, "usr_odd"), (3, "usr_next")] {
+            h.listener.handle(entry(true, second, player_joined(id, id))).await;
+        }
+        h.ui.calls().crashes_on = Some("usr_odd".to_string());
+        assert!(celeste_core::jobs::survive(h.listener.run_deferred_checks()).await.is_none());
+        let left: Vec<_> = h.listener.deferred_checks.iter().map(|check| check.user_id.clone()).collect();
+        assert_eq!(left, ["usr_next"]);
     }
 
     #[tokio::test]

@@ -1,0 +1,21 @@
+# Published warnings `cargo audit` is told to pass over, each because nothing
+# can be done about it here yet. Any other fails the check, so a new one is
+# noticed. Look at this list when songbird is updated.
+[advisories]
+ignore = [
+    # Discord's encrypted voice, through songbird and davey. They need newer
+    # versions than either accepts so far.
+    "RUSTSEC-2026-0207", # libcrux-sha3
+    "RUSTSEC-2026-0208", # libcrux-sha3
+    "RUSTSEC-2026-0212", # libcrux-secrets
+    "RUSTSEC-2026-0293", # ringbuf
+    "RUSTSEC-2026-0387", # crypto-bigint
+    "RUSTSEC-2026-0620", # curve25519-dalek
+    # Named in Cargo.lock by those same libraries for options Celeste doesn't
+    # turn on, so none of it is built in.
+    "RUSTSEC-2026-0124", # libcrux-chacha20poly1305
+    "RUSTSEC-2026-0209", # libcrux-aesgcm
+    "RUSTSEC-2026-0211", # libcrux-aesgcm
+    "RUSTSEC-2026-0330", # libcrux-kem
+    "RUSTSEC-2026-0331", # libcrux-kem
+]

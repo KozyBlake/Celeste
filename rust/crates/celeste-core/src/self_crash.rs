@@ -407,8 +407,9 @@ pub fn report_path(data_dir: &Path, started_at: DateTime<Utc>) -> PathBuf {
 /// establishes that a run died and when it started, which is worth
 /// recording even with nothing to say about the end.
 pub fn write_report(data_dir: &Path, marker: &RunMarker) -> std::io::Result<PathBuf> {
-    let log = std::fs::read_to_string(&marker.log_file).unwrap_or_default();
-    let findings = examine(&log);
+    // A log cut off by a crash can end in the middle of a letter.
+    let log = std::fs::read(&marker.log_file).unwrap_or_default();
+    let findings = examine(&String::from_utf8_lossy(&log));
     let path = report_path(data_dir, marker.started_at);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -454,6 +455,18 @@ mod tests {
         assert_eq!(findings.sightings[2].rating, "Unknown");
         assert_eq!(findings.errors.len(), 1, "the X11 error should be surfaced");
         assert!(findings.errors[0].contains("X11 server closed the connection"));
+    }
+
+    #[test]
+    fn a_log_cut_off_in_the_middle_of_a_letter_is_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_file = dir.path().join("celeste_log.txt");
+        let mut log = REAL_TAIL.as_bytes().to_vec();
+        log.extend("\n娜".as_bytes().split_last().unwrap().1);
+        std::fs::write(&log_file, log).unwrap();
+        let report = write_report(dir.path(), &RunMarker { log_file, ..marker() }).unwrap();
+        let report = std::fs::read_to_string(report).unwrap();
+        assert!(report.contains("X11 server closed") && !report.contains("The log was empty"), "{report}");
     }
 
     /// Non-ASCII display names are the norm in VRChat, and byte-slicing a

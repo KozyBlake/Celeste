@@ -1,6 +1,5 @@
 //! Port of the non-report-template `/config-set` command groups.
 
-use chrono::{NaiveTime, TimeZone, Utc};
 use serenity::builder::{
     CreateAutocompleteResponse, CreateCommand, CreateCommandOption, CreateInteractionResponse,
 };
@@ -10,6 +9,7 @@ use serenity::model::application::{
 };
 
 use crate::data::SettingsKey;
+use crate::events::schedule::Daily;
 
 pub const NAME: &str = "config-set";
 
@@ -229,26 +229,10 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
             )
         }
         ("moderation-summary", "time-of-day") => {
-            let next = match next_time_of_day(leaf_options) {
-                Ok(next) => next,
-                Err(message) => return super::reply_ephemeral(ctx, command, &message).await,
-            };
-            settings.next_mod_summary.set(Some(next));
-            format!(
-                "Set mod summary generation time: next summary at <t:{}:f>",
-                (next + chrono::Duration::hours(24)).timestamp()
-            )
+            daily_report(ctx, &settings, leaf_options, Daily::Summary).await
         }
         ("outstanding-moderation", "time-of-day") => {
-            let next = match next_time_of_day(leaf_options) {
-                Ok(next) => next,
-                Err(message) => return super::reply_ephemeral(ctx, command, &message).await,
-            };
-            settings.next_outstanding_mod.set(Some(next));
-            format!(
-                "Set outstanding mod summary generation time: next summary at <t:{}:f>",
-                (next + chrono::Duration::hours(24)).timestamp()
-            )
+            daily_report(ctx, &settings, leaf_options, Daily::Outstanding).await
         }
         _ => return super::reply_ephemeral(ctx, command, "Unknown configuration action.").await,
     };
@@ -265,55 +249,29 @@ fn integer_option(options: &[ResolvedOption<'_>], name: &str) -> Option<i64> {
         })
 }
 
-fn next_time_of_day(options: &[ResolvedOption<'_>]) -> Result<chrono::DateTime<Utc>, String> {
-    let zone_name = string_option(options, "time-zone-id")
-        .ok_or_else(|| "A `time-zone-id` option is required.".to_string())?;
-    let time_text = string_option(options, "time-of-day")
-        .ok_or_else(|| "A `time-of-day` option is required.".to_string())?;
-    let time = NaiveTime::parse_from_str(time_text, "%H:%M")
-        .or_else(|_| NaiveTime::parse_from_str(time_text, "%H:%M:%S"))
-        .map_err(|_| format!("Invalid time of day `{time_text}`"))?;
-    if let Ok(zone) = zone_name.parse::<chrono_tz::Tz>() {
-        return next_in_zone(&zone, time, zone_name);
-    }
-    if let Some(offset) = parse_fixed_offset(zone_name) {
-        return next_in_zone(&offset, time, zone_name);
-    }
-    Err(format!("Invalid time zone/offset `{zone_name}`"))
-}
-
-fn next_in_zone<T: TimeZone>(
-    zone: &T,
-    time: NaiveTime,
-    zone_name: &str,
-) -> Result<chrono::DateTime<Utc>, String> {
-    let now = Utc::now();
-    let local_now = now.with_timezone(zone);
-    let local = local_now.date_naive().and_time(time);
-    let mut next = zone
-        .from_local_datetime(&local)
-        .earliest()
-        .ok_or_else(|| format!("The local time `{time}` does not exist in `{zone_name}`"))?
-        .with_timezone(&Utc);
-    if next < now {
-        next += chrono::Duration::hours(24);
-    }
-    Ok(next)
-}
-
-fn parse_fixed_offset(value: &str) -> Option<chrono::FixedOffset> {
-    let sign = match value.as_bytes().first()? {
-        b'+' => 1,
-        b'-' => -1,
-        _ => return None,
+/// Sets when a daily report is posted, and says so, and where.
+async fn daily_report(
+    ctx: &Context,
+    settings: &celeste_core::settings::Settings,
+    options: &[ResolvedOption<'_>],
+    daily: Daily,
+) -> String {
+    let (Some(time), Some(zone)) = (string_option(options, "time-of-day"), string_option(options, "time-zone-id")) else {
+        return "Both `time-zone-id` and `time-of-day` are required.".to_string();
     };
-    let (hours, minutes) = value[1..].split_once(':')?;
-    let hours: i32 = hours.parse().ok()?;
-    let minutes: i32 = minutes.parse().ok()?;
-    if hours > 23 || minutes > 59 {
-        return None;
+    let next = match daily.set(settings, time, zone) {
+        Ok(next) => next.timestamp(),
+        Err(message) => return message,
+    };
+    let config = { ctx.data.read().await.get::<crate::data::DiscordConfigKey>().cloned() };
+    match config.and_then(|config| daily.channel(&config)) {
+        Some(channel) => format!("It will be posted every day to <#{channel}>, next at <t:{next}:f>."),
+        None => format!(
+            "The time is set, next at <t:{next}:f>, but nothing will be posted until it has a channel. Give \"{}\" one with `/{}`.",
+            super::set_event_channel::title(daily.event_type()),
+            super::set_event_channel::EXTENDED_NAME,
+        ),
     }
-    chrono::FixedOffset::east_opt(sign * (hours * 3600 + minutes * 60))
 }
 
 fn string_option<'a>(options: &'a [ResolvedOption<'a>], name: &str) -> Option<&'a str> {
@@ -329,29 +287,6 @@ fn string_option<'a>(options: &'a [ResolvedOption<'a>], name: &str) -> Option<&'
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_named_time_zone() {
-        let zone: chrono_tz::Tz = "America/New_York".parse().unwrap();
-        assert_eq!(zone.name(), "America/New_York");
-    }
-
-    #[test]
-    fn parses_java_style_fixed_offsets() {
-        assert_eq!(
-            super::parse_fixed_offset("+05:30")
-                .unwrap()
-                .local_minus_utc(),
-            19_800
-        );
-        assert_eq!(
-            super::parse_fixed_offset("-04:00")
-                .unwrap()
-                .local_minus_utc(),
-            -14_400
-        );
-        assert!(super::parse_fixed_offset("UTC").is_none());
-    }
 
     #[test]
     fn time_autocomplete_matches_javas_hour_and_five_minute_choices() {

@@ -71,10 +71,16 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
         ).await,
     };
 
+    // The stored thread may be the very thing that is gone.
+    let stored = metadata.thread_snowflake.as_deref().and_then(crate::data::snowflake).map(ChannelId::new);
+    let stored = match stored {
+        Some(id) => ctx.http.get_channel(id).await.is_ok().then_some(id),
+        None => None,
+    };
     let thread_id = if let Some(thread) = message.thread.as_ref() {
         thread.id
-    } else if let Some(id) = metadata.thread_snowflake.as_deref().and_then(|id| id.parse::<u64>().ok()) {
-        ChannelId::new(id)
+    } else if let Some(id) = stored {
+        id
     } else {
         match message.channel_id.create_thread_from_message(
             &ctx.http,
@@ -97,7 +103,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
     metadata.message_snowflake = Some(message.id.get().to_string());
     metadata.thread_snowflake = Some(thread_id.get().to_string());
 
-    let existing_aux = match metadata.aux_message_snowflake.as_deref().and_then(|id| id.parse::<u64>().ok()) {
+    let existing_aux = match metadata.aux_message_snowflake.as_deref().and_then(crate::data::snowflake) {
         Some(id) => thread_id.message(&ctx.http, id).await.ok(),
         None => None,
     };

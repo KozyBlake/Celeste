@@ -384,11 +384,11 @@ pub(crate) async fn refresh_aux_message(
         metadata
             .thread_snowflake
             .as_deref()
-            .and_then(|id| id.parse::<u64>().ok()),
+            .and_then(crate::data::snowflake),
         metadata
             .aux_message_snowflake
             .as_deref()
-            .and_then(|id| id.parse::<u64>().ok()),
+            .and_then(crate::data::snowflake),
     ) else {
         return;
     };

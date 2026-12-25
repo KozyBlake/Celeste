@@ -112,7 +112,9 @@ chmod 755 "$appdir/AppRun"
 
 mkdir -p "$(dirname "$output")"
 rm -f "$output"
+# APPIMAGE_RUNTIME names the runtime to put at the start of the file. Without
+# it, appimagetool downloads the newest one.
 ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGETOOL:-appimagetool}" \
-    --no-appstream "$appdir" "$output"
+    --no-appstream ${APPIMAGE_RUNTIME:+--runtime-file "$APPIMAGE_RUNTIME"} "$appdir" "$output"
 
 echo "$output"

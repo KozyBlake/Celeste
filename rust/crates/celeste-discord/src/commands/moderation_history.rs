@@ -146,7 +146,7 @@ pub async fn run_query_target(ctx: &Context, command: &CommandInteraction) -> se
     };
     let display_name = user.display_name.unwrap_or_else(|| vrc_id.clone());
     let display_name_md = crate::events::audit_emitter::escape_markdown(&display_name);
-    let to = Utc::now();
+    let to = context.client.now();
     let from = to - Duration::days(days_back);
     let entries = match context
         .client
@@ -275,7 +275,7 @@ pub async fn run_query_actor(ctx: &Context, command: &CommandInteraction) -> ser
     if should_redact(ctx, &command.user.id.to_string(), &vrc_id).await {
         return no_actor_history(ctx, command, &display_name, &vrc_id).await;
     }
-    let to = Utc::now();
+    let to = context.client.now();
     let from = to - Duration::days(days_back);
     let entries = match context
         .client
@@ -374,7 +374,7 @@ pub async fn run_actor_summary(
         )
         .await;
     }
-    let to = Utc::now();
+    let to = context.client.now();
     let from = to - Duration::days(3652);
     let mut counts = Vec::new();
     for (label, event_type) in [
@@ -563,10 +563,12 @@ pub async fn run_moderation_log(
         }
         let mut line = format!("<t:{}:f> **{title}**", created_at.timestamp());
         if let Some(actor) = actor.filter(|value| !value.is_empty()) {
-            line.push_str(&format!(" by {actor}"));
+            line.push_str(&format!(" by {}", crate::events::audit_emitter::escape_markdown(actor)));
         }
+        // Names in VRChat's sentence are as their owners typed them, and
+        // this thread is public.
         match (
-            description.map(str::trim).filter(|value| !value.is_empty()),
+            description.map(str::trim).filter(|value| !value.is_empty()).map(crate::events::audit_emitter::escape_markdown),
             meta.some_url(),
         ) {
             (Some(description), Some(url)) => line.push_str(&format!(": [{description}]({url})")),

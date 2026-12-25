@@ -1,0 +1,77 @@
+name: Checks
+
+# Runs the tests on Linux, the lints, and a look at the libraries for
+# published security warnings. Nothing here builds or publishes a download,
+# and the release doesn't wait for it: a red mark is something to look at.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Tests and lints on Linux
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    env:
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore Cargo cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/target/
+          key: ${{ runner.os }}-cargo-checks-v1-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-checks-v1-
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config libssl-dev libasound2-dev
+
+      - name: Run the tests
+        run: cargo test --workspace --locked
+
+      # A new version of Rust can bring new lints, so this can turn red with
+      # no change here.
+      - name: Run the lints
+        if: success() || failure()
+        run: |
+          rustup component add clippy
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  libraries:
+    name: Security warnings for libraries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rust/.cargo/audit.toml lists the ones nothing can be done about yet.
+      - name: Look for published warnings
+        working-directory: rust
+        run: |
+          cargo install cargo-audit --locked --version 0.23.0
+          cargo audit

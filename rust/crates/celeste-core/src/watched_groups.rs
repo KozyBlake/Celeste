@@ -188,6 +188,8 @@ pub struct ImportCount {
     pub added: usize,
     /// Already on the list, and left as they were.
     pub kept: usize,
+    /// Left out, having no id that could be on the list.
+    pub ignored: usize,
 }
 
 impl std::fmt::Display for ImportCount {
@@ -195,6 +197,9 @@ impl std::fmt::Display for ImportCount {
         write!(f, "{} added", self.added)?;
         if self.kept > 0 {
             write!(f, "; {} already on the list and left as they were", self.kept)?;
+        }
+        if self.ignored > 0 {
+            write!(f, "; {} left out because the id isn't valid", self.ignored)?;
         }
         Ok(())
     }
@@ -207,18 +212,43 @@ pub struct WatchedGroups {
     unknown: Vec<serde_json::Value>,
 }
 
+/// An id as VRChat writes them, so a stray space or capital letter in a file
+/// or a spreadsheet costs nobody their entry.
+pub(crate) fn tidy_id(id: &str) -> String {
+    id.trim().to_ascii_lowercase()
+}
+
+/// Splits a list that was read into the entries whose id is valid, by id, and
+/// the rest as they were written. Those can't be used, but they hold notes
+/// somebody typed, and go back into the file with the others.
+pub(crate) fn usable<T: serde::Serialize>(
+    loaded: Vec<T>,
+    unknown: &mut Vec<serde_json::Value>,
+    id_of: fn(&mut T) -> &mut String,
+    valid: impl Fn(&str) -> bool,
+) -> HashMap<String, T> {
+    let mut entries = HashMap::new();
+    for mut entry in loaded {
+        let id = tidy_id(id_of(&mut entry));
+        if valid(&id) {
+            id_of(&mut entry).clone_from(&id);
+            entries.insert(id, entry);
+        } else {
+            tracing::warn!("Leaving out a watched entry whose id isn't valid: {id}");
+            unknown.extend(serde_json::to_value(&entry));
+        }
+    }
+    entries
+}
+
 impl WatchedGroups {
     /// Port of the constructor + `load()`: only entries whose `id` starts
-    /// with `grp_` are kept, matching Java's filter (defends against a
+    /// with `grp_` are used, matching Java's filter (defends against a
     /// hand-edited or legacy-imported file carrying a stray/malformed id).
     pub fn open(dir: &Path, file_name: &str) -> Self {
         let file = dir.join(file_name);
-        let (loaded, unknown) = crate::file_backups::read_list::<WatchedGroup>(&file);
-        let groups = loaded
-            .into_iter()
-            .filter(|g| g.id.starts_with("grp_"))
-            .map(|g| (g.id.clone(), g))
-            .collect();
+        let (loaded, mut unknown) = crate::file_backups::read_list::<WatchedGroup>(&file);
+        let groups = usable(loaded, &mut unknown, |group| &mut group.id, |id| id.starts_with("grp_"));
         let list = WatchedGroups {
             file,
             groups: Mutex::new(groups),
@@ -283,7 +313,7 @@ impl WatchedGroups {
     /// array entries are ignored, just as they are when loading the file.
     pub fn import_json(&self, input: &[u8]) -> Result<ImportCount> {
         let groups: Vec<Option<WatchedGroup>> =
-            serde_json::from_slice(input).context("parsing watched groups JSON")?;
+            serde_json::from_slice(without_mark(input)).context("parsing watched groups JSON")?;
         Ok(self.import_groups(groups.into_iter().flatten()))
     }
 
@@ -305,7 +335,7 @@ impl WatchedGroups {
                 );
             }
             let mut group = WatchedGroup::new(&record[0]);
-            group.r#type = legacy_type(&record[1]);
+            group.r#type = imported_type(&record[1]);
             group.critical = record[3].eq_ignore_ascii_case("true");
             group.message = Some(record[4].to_string());
             for tag in record[5]
@@ -325,7 +355,12 @@ impl WatchedGroups {
         let mut count = ImportCount::default();
         {
             let mut current = self.groups.lock().unwrap_or_else(|e| e.into_inner());
-            for group in groups.into_iter().filter(|group| group.id.starts_with("grp_")) {
+            for mut group in groups {
+                group.id = tidy_id(&group.id);
+                if !group.id.starts_with("grp_") {
+                    count.ignored += 1;
+                    continue;
+                }
                 match current.entry(group.id.clone()) {
                     std::collections::hash_map::Entry::Occupied(_) => count.kept += 1,
                     std::collections::hash_map::Entry::Vacant(slot) => {
@@ -429,9 +464,10 @@ impl WatchedGroups {
     /// to catch the case where memory and disk disagree, which counting
     /// memory twice cannot do.
     pub fn persisted_removed_count(&self) -> Option<usize> {
-        let raw = std::fs::read_to_string(&self.file).ok()?;
-        let parsed: Vec<WatchedGroup> = serde_json::from_str(&raw).ok()?;
-        Some(parsed.iter().filter(|group| group.is_removed()).count())
+        let raw = std::fs::read(&self.file).ok()?;
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(crate::file_backups::plain_text(&raw)?).ok()?;
+        let groups = parsed.into_iter().filter_map(|entry| serde_json::from_value::<WatchedGroup>(entry).ok());
+        Some(groups.filter(WatchedGroup::is_removed).count())
     }
 
     /// Clears the mark after a group answers again, returning whether it
@@ -485,18 +521,53 @@ impl WatchedGroups {
     }
 }
 
-fn legacy_type(value: &str) -> WatchedGroupType {
-    match value {
+/// A type out of a spreadsheet: one of the names Celeste uses, or the one it
+/// had in the old Excel list.
+pub(crate) fn imported_type(value: &str) -> WatchedGroupType {
+    let value = value.trim().to_ascii_uppercase();
+    WatchedGroupType::ALL.into_iter().find(|kind| kind.as_str() == value).unwrap_or(match value.as_str() {
         "TOXIC" => WatchedGroupType::Malicious,
         "WATCH" => WatchedGroupType::Nuisance,
         "SPECIAL" => WatchedGroupType::Community,
         "PARTNER" => WatchedGroupType::Affiliated,
         _ => WatchedGroupType::Other,
-    }
+    })
+}
+
+/// JSON somebody picked, without the mark a Windows editor may have put at
+/// its start.
+pub(crate) fn without_mark(input: &[u8]) -> &[u8] {
+    input.strip_prefix("\u{feff}".as_bytes()).unwrap_or(input)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_entry_with_a_wrong_id_keeps_its_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("watched_groups.json");
+        std::fs::write(&file, r#"[{"id":" GRP_A","notes":"mine"},{"id":"gpr_b","notes":"typed by hand"}]"#).unwrap();
+        let groups = WatchedGroups::open(dir.path(), "watched_groups.json");
+        assert_eq!(groups.get_watched_group("grp_a").unwrap().notes.as_deref(), Some("mine"));
+        assert_eq!(groups.get_all().len(), 1);
+        groups.add_watched_group(WatchedGroup::new("grp_c"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("typed by hand"));
+    }
+
+    #[test]
+    fn a_spreadsheet_import_keeps_its_types_and_says_what_it_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let groups = WatchedGroups::open(dir.path(), "watched_groups.json");
+        let count = groups
+            .import_legacy_csv(b"id,type,x,critical,message,tags\nGRP_a,Malicious,,true,m,\ngrp_b,WATCH,,,m,\n")
+            .unwrap();
+        assert_eq!(count, ImportCount { added: 2, kept: 0, ignored: 1 });
+        assert_eq!(count.to_string(), "2 added; 1 left out because the id isn't valid");
+        assert_eq!(groups.get_watched_group("grp_a").unwrap().r#type, WatchedGroupType::Malicious);
+        assert_eq!(groups.get_watched_group("grp_b").unwrap().r#type, WatchedGroupType::Nuisance);
+        assert_eq!(groups.import_json("\u{feff}[{\"id\":\"grp_d\"}]".as_bytes()).unwrap().added, 1);
+    }
+
     /// A real watch list that has been running a while hits this with over
     /// a hundred dead groups at once. The count the pass reports has to be
     /// the count the file ends up holding -- a summary line that overstates
@@ -736,7 +807,7 @@ mod tests {
         original.notes = Some("mine".into());
         groups.add_watched_group(original);
         let count = groups.import_json(br#"[{"id":"grp_one","priority":9},{"id":"grp_two"}]"#).unwrap();
-        assert_eq!(count, ImportCount { added: 1, kept: 1 });
+        assert_eq!(count, ImportCount { added: 1, kept: 1, ignored: 0 });
         assert_eq!(groups.get_watched_group("grp_one").unwrap().notes.as_deref(), Some("mine"));
         assert_eq!(count.to_string(), "1 added; 1 already on the list and left as they were");
     }

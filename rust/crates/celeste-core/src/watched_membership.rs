@@ -43,7 +43,7 @@ impl WatchedMembership {
 /// panel wants MALICIOUS at the top every time, in the same place,
 /// regardless of what else the account happens to be in.
 pub fn group_by_kind(memberships: &[WatchedMembership]) -> Vec<(String, Vec<WatchedMembership>)> {
-    const ORDER: [&str; 6] = ["MALICIOUS", "NUISANCE", "OTHER", "UNKNOWN", "COMMUNITY", "AFFILIATED"];
+    const ORDER: [&str; 7] = ["MALICIOUS", "NUISANCE", "OTHER", "UNKNOWN", "COMMUNITY", "AFFILIATED", "STAFF"];
     let mut out: Vec<(String, Vec<WatchedMembership>)> = Vec::new();
     for kind in ORDER {
         let mut matching: Vec<WatchedMembership> =
@@ -83,6 +83,14 @@ mod tests {
             hidden: false,
             critical,
             silent: false,
+        }
+    }
+
+    #[test]
+    fn every_type_there_is_has_a_place_of_its_own() {
+        for kind in crate::watched_groups::WatchedGroupType::ALL {
+            let sections = group_by_kind(&[m(kind.as_str(), "Any", false)]);
+            assert_eq!(sections[0].0, kind.as_str());
         }
     }
 

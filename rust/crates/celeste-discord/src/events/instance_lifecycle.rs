@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use crate::data::SharedVrChatClient;
 use crate::events::audit_emitter::DiscordAuditEmitter;
+use celeste_events::AuditEmitter;
 
 pub async fn run(
     vrchat: SharedVrChatClient,
@@ -26,10 +27,12 @@ pub async fn run(
     ui: Arc<dyn CelesteUi>,
 ) {
     let mut auto_close = AutoCloseTracker::default();
+    // Closing is tried again every minute, and one post about it is enough.
+    let mut reported = HashSet::new();
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         let Some(client) = vrchat.read().await.clone() else { continue };
-        maybe_auto_close_bot_instance(&client, &settings, &emitter, ui.as_ref(), &mut auto_close).await;
+        maybe_auto_close_bot_instance(&client, &settings, &emitter, ui.as_ref(), &mut auto_close, &mut reported).await;
         let Some(group_id) = settings
             .store
             .get_string(celeste_vrchat::client::GROUP_ID_KEY)
@@ -42,7 +45,8 @@ pub async fn run(
         let check_inactive = settings
             .last_instances_check
             .get_or_supply()
-            .is_none_or(|last| now > last + Duration::minutes(5));
+            // A time from when this PC's clock was ahead counts as none.
+            .is_none_or(|last| now > last + Duration::minutes(5) || last > now + Duration::minutes(5));
         if check_inactive {
             // Java advances the cursor before attempting the API call, so a
             // temporary failure does not turn into a tight retry loop.
@@ -60,7 +64,7 @@ pub async fn run(
         if check_inactive {
             reconcile_inactive(&instances, &client, &data, &emitter).await;
         }
-        enforce_instances(&instances, &client, &settings, &emitter, ui.as_ref()).await;
+        enforce_instances(&instances, &client, &settings, &emitter, ui.as_ref(), &mut reported).await;
     }
 }
 
@@ -141,7 +145,7 @@ fn newly_opened_location(
         .cloned()
 }
 
-pub async fn launch_client_into_instance_if_enabled(
+pub(crate) async fn launch_client_into_instance_if_enabled(
     client: &celeste_vrchat::client::VrChatClient,
     settings: &Settings,
     location: &str,
@@ -235,6 +239,7 @@ async fn maybe_auto_close_bot_instance(
     emitter: &DiscordAuditEmitter,
     ui: &dyn CelesteUi,
     tracker: &mut AutoCloseTracker,
+    reported: &mut HashSet<String>,
 ) {
     let minutes = settings.auto_close_bot_instance_minutes.get();
     let Some(instance) = ui.current_instance() else {
@@ -304,6 +309,10 @@ async fn maybe_auto_close_bot_instance(
         }
         Err(error) => {
             tracing::warn!(%error, location = instance.location, world_name, "Failed to auto-close idle bot instance");
+            if reported.insert(instance.location.clone()) {
+                let why = format!("Closing the empty instance of {world_name}: {error}");
+                emitter.emit_action_failure("Close an instance only the bot is in", None, &why).await;
+            }
         }
     }
     tracker.reset();
@@ -351,6 +360,7 @@ async fn enforce_instances(
     settings: &Settings,
     emitter: &DiscordAuditEmitter,
     ui: &dyn CelesteUi,
+    reported: &mut HashSet<String>,
 ) {
     let age_state = settings.enforce_instances_18_plus.get();
     let list_state = settings.enforce_instances_worlds.get();
@@ -383,6 +393,10 @@ async fn enforce_instances(
             }
             Err(error) => {
                 tracing::warn!(%error, location, world_name, reason, "Failed to close group instance by enforcement policy");
+                if reported.insert(location.to_string()) {
+                    let why = format!("Closing an instance of {world_name} ({reason}): {error}");
+                    emitter.emit_action_failure("Close an instance by your rules", None, &why).await;
+                }
             }
         }
     }

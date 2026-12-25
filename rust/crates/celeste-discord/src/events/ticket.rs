@@ -38,9 +38,6 @@ const MAX_CHANNEL_AGE: chrono::Duration = chrono::Duration::minutes(30);
 /// its own opening message) a moment later.
 const CHANNEL_CREATE_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Port of `ticketToolAutoRespondedChannels`: channels already responded in,
-/// so neither trigger can double-post. Java holds this on the JDA client
-/// instance; this is the same per-process set.
 /// Whether a channel was made recently enough to be a ticket just opened.
 /// Discord ids carry their creation time, so this needs no lookup.
 fn channel_is_new(channel: ChannelId, now_unix: i64) -> bool {
@@ -49,6 +46,9 @@ fn channel_is_new(channel: ChannelId, now_unix: i64) -> bool {
     now_unix - channel.created_at().unix_timestamp() <= MAX_CHANNEL_AGE.num_seconds()
 }
 
+/// Port of `ticketToolAutoRespondedChannels`: channels already responded in,
+/// so neither trigger can double-post. Java holds this on the JDA client
+/// instance; this is the same per-process set.
 fn responded_channels() -> &'static Mutex<HashSet<ChannelId>> {
     static RESPONDED: OnceLock<Mutex<HashSet<ChannelId>>> = OnceLock::new();
     RESPONDED.get_or_init(|| Mutex::new(HashSet::new()))
@@ -82,12 +82,12 @@ impl TicketConfig {
             "discord.guild_id",
         )
         .get_or_null()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .and_then(crate::data::snowflake)
         .map(GuildId::new);
         let category_id = config
             .json("ticketToolCategorySf")
             .and_then(|value| value.as_str().map(str::to_string))
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .and_then(crate::data::snowflake)
             .map(ChannelId::new);
         // An invalid stored regex disables name matching rather than
         // matching everything, which is the safe direction for something
@@ -160,8 +160,8 @@ pub async fn on_channel_create(ctx: &Context, channel: &GuildChannel) {
 ///
 /// The other half of that method (capturing a moderator's first message in
 /// a moderation thread as the audit entry's description) depends on
-/// `moderationThreadSf2auditId`, which belongs to the not-yet-ported
-/// moderation-thread tracking — see PORTING.md.
+/// `moderationThreadSf2auditId`, which Celeste doesn't keep: a description is
+/// set with the button in the thread.
 pub async fn on_message(ctx: &Context, message: &Message) {
     let Some(guild_id) = message.guild_id else { return };
     if message.author.id == ctx.cache.current_user().id {

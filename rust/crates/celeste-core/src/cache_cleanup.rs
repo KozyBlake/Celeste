@@ -23,10 +23,10 @@ fn modified_before(path: &Path, cutoff: SystemTime) -> bool {
         .is_ok_and(|modified| modified < cutoff)
 }
 
-fn known_celeste_log(name: &str) -> bool {
-    ["celeste_log_", "scarlet_log_"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix) && name.ends_with(".txt"))
+fn crash_report(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("celeste_crash_") && name.ends_with(".txt"))
 }
 
 fn known_vrchat_log(name: &str) -> bool {
@@ -41,14 +41,6 @@ fn regular_files(dir: &Path) -> Vec<PathBuf> {
         .map(|entry| entry.path())
         .filter(|path| path.is_file())
         .collect()
-}
-
-fn newest_matching(dir: &Path, predicate: fn(&str) -> bool) -> Option<PathBuf> {
-    regular_files(dir)
-        .into_iter()
-        .filter(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(predicate))
-        // These log families contain sortable timestamps in their names.
-        .max_by(|left, right| left.file_name().cmp(&right.file_name()))
 }
 
 /// Builds a deletion plan without touching anything. This is shared by the
@@ -69,22 +61,24 @@ pub fn collect_eligible(data_dir: &Path, vrchat_log_dir: &Path, cutoff: SystemTi
     }
 
     let celeste_logs = data_dir.join("logs");
-    let protected_celeste = newest_matching(&celeste_logs, known_celeste_log);
-    result.extend(regular_files(&celeste_logs).into_iter().filter(|path| {
-        path.file_name().and_then(|name| name.to_str()).is_some_and(known_celeste_log)
-            && protected_celeste.as_ref() != Some(path)
+    let logs = regular_files(&celeste_logs);
+    // Their names hold sortable timestamps.
+    let protected = logs.iter().max_by_key(|path| crate::log::log_stamp(path)).cloned();
+    result.extend(logs.into_iter().filter(|path| {
+        (crash_report(path) || crate::log::log_stamp(path).is_some())
+            && protected.as_ref() != Some(path)
             && modified_before(path, cutoff)
     }));
 
     // This is an intentional extension beyond ScarletCacheCleanup: the
     // owner specifically wants old VRChat client logs included. Protecting
     // the newest timestamped log makes this safe while VRChat is running.
-    let protected_vrchat = newest_matching(vrchat_log_dir, known_vrchat_log);
-    result.extend(regular_files(vrchat_log_dir).into_iter().filter(|path| {
-        path.file_name().and_then(|name| name.to_str()).is_some_and(known_vrchat_log)
-            && protected_vrchat.as_ref() != Some(path)
-            && modified_before(path, cutoff)
-    }));
+    let mut vrchat_logs = regular_files(vrchat_log_dir);
+    vrchat_logs.retain(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(known_vrchat_log));
+    let protected_vrchat = vrchat_logs.iter().max_by(|left, right| left.file_name().cmp(&right.file_name())).cloned();
+    result.extend(
+        vrchat_logs.into_iter().filter(|path| protected_vrchat.as_ref() != Some(path) && modified_before(path, cutoff)),
+    );
 
     result.sort();
     result.dedup();
@@ -129,9 +123,12 @@ mod tests {
         let live_celeste = data.path().join("logs/celeste_log_2026-01-02_00-00-00.txt");
         let unrelated = data.path().join("logs/notes.txt");
         let cache = data.path().join("caches/usr/usr_1");
+        // An older log under the old name, which sorts after the new one.
+        let scarlet = data.path().join("logs/scarlet_log_2025-01-01_00-00-00.txt");
+        let crash = data.path().join("logs/celeste_crash_2026-01-01_00-00-00.txt");
         let old_vrc = vrc.path().join("output_log_2026-01-01_00-00-00.txt");
         let live_vrc = vrc.path().join("output_log_2026-01-02_00-00-00.txt");
-        for path in [&old_celeste, &live_celeste, &unrelated, &cache, &old_vrc, &live_vrc] {
+        for path in [&old_celeste, &live_celeste, &scarlet, &crash, &unrelated, &cache, &old_vrc, &live_vrc] {
             std::fs::write(path, b"old").unwrap();
         }
 
@@ -141,6 +138,7 @@ mod tests {
             SystemTime::now() + Duration::from_secs(1),
         );
         assert!(eligible.contains(&old_celeste));
+        assert!(eligible.contains(&scarlet) && eligible.contains(&crash));
         assert!(eligible.contains(&old_vrc));
         assert!(eligible.contains(&cache));
         assert!(!eligible.contains(&live_celeste));

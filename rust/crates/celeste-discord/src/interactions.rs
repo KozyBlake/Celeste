@@ -368,6 +368,8 @@ async fn handle_group_request(
             let name = context.client.get_user_cached(target_id, celeste_vrchat::entity_cache::within_1_day()).await.ok()
                 .and_then(|user| user.display_name)
                 .unwrap_or_else(|| target_id.to_string());
+            // Shown to the whole channel, and whoever asks to join picks it.
+            let name = crate::events::audit_emitter::escape_markdown(&name);
             match context.client.respond_group_join_request(
                 &context.group_id,
                 target_id,
@@ -402,7 +404,7 @@ async fn handle_import_watched_groups(
     let Some((_, message_id)) = split_custom_id(&interaction.data.custom_id) else {
         return ephemeral_component(ctx, interaction, "Invalid source message.").await;
     };
-    let Ok(message_id) = message_id.parse::<u64>() else {
+    let Some(message_id) = crate::data::snowflake(message_id) else {
         return ephemeral_component(ctx, interaction, "Invalid source message.").await;
     };
     let message = match interaction.channel_id.message(&ctx.http, message_id).await {
@@ -525,7 +527,8 @@ async fn handle_audit_edit_component(
             format!("input-desc:{audit_id}"),
         )
         .placeholder("Event description")
-        .required(true);
+        .required(true)
+        .max_length(description_room(metadata.entry_description.as_deref()));
         if let Some(description) = metadata.entry_description {
             input = input.value(description);
         }
@@ -594,6 +597,25 @@ async fn handle_audit_snapshot(
     if !data.audit_entry_metadata_exists(audit_id) {
         return ephemeral_component(ctx, interaction, "Failed to find the audit event.").await;
     }
+    // A channel anybody can read shows them the event, not the profile and
+    // groups that were saved with it.
+    let user_id = interaction.user.id.to_string();
+    let denial = crate::commands::tag::tag_access_denial_for(
+        ctx,
+        interaction.member.as_ref(),
+        &user_id,
+        interaction.channel.as_ref().map(|channel| channel.kind),
+        &data,
+        audit_id,
+    );
+    if denial.await.is_some() {
+        return ephemeral_component(
+            ctx,
+            interaction,
+            "Only the people who can tag this event can open what was saved with it: those who can send messages in this thread.",
+        )
+        .await;
+    }
     let metadata = data.audit_entry_metadata(audit_id);
     let (label, snapshot) = match operation {
         "view-snapshot-user" => ("user", metadata.snapshot_target_user),
@@ -614,7 +636,7 @@ async fn handle_audit_snapshot(
         interaction.create_followup(
             &ctx.http,
             CreateInteractionResponseFollowup::new()
-                .content(format!("### Snapshot: {label} ({}/{})\n```json\n{page}\n```", index + 1, pages.len()))
+                .content(format!("### Snapshot: {label} ({}/{})\n```json\n{}\n```", index + 1, pages.len(), crate::events::audit_emitter::code_block(page)))
                 .ephemeral(true),
         ).await?;
     }
@@ -708,12 +730,15 @@ async fn handle_potential_avatar_matches(
     ).await?;
     let mut embeds = Vec::new();
     for id in ids {
-        let Ok(avatar) = client.get_avatar(&id).await else { continue };
+        // Whoever sees the post can press this as often as they like, and
+        // fresh answers would come out of what bans and join checks use.
+        let fresh_enough = celeste_vrchat::entity_cache::within_1_day();
+        let Ok(avatar) = client.get_avatar_cached(&id, fresh_enough).await else { continue };
         let mut embed = CreateEmbed::new()
-            .title(avatar.name)
+            .title(crate::events::audit_emitter::escape_markdown(&avatar.name))
             .url(format!("https://vrchat.com/home/avatar/{}", avatar.id));
         if let Some(description) = avatar.description.filter(|value| !value.is_empty()) {
-            embed = embed.description(description);
+            embed = embed.description(crate::events::audit_emitter::escape_markdown(&description));
         }
         if let Some(image) = avatar.image_url.filter(|value| !value.is_empty()) {
             embed = embed.thumbnail(image);
@@ -924,7 +949,7 @@ fn parse_legacy_discord_member_action(
         "discord-kick-confirm" => MemberAction::Kick,
         _ => return None,
     };
-    let target_id = parts.next()?.parse().ok()?;
+    let target_id = crate::data::snowflake(parts.next()?)?;
     let reason = parts.next().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
     Some((action, target_id, reason))
 }
@@ -1026,14 +1051,6 @@ async fn handle_watched_remove(
     let ComponentInteractionDataKind::StringSelect { values } = &interaction.data.kind else {
         return ephemeral_component(ctx, interaction, "Expected watched entries to remove.").await;
     };
-    let name = match kind {
-        "group" => crate::commands::watched_group::NAME,
-        "user" => crate::commands::watched_user::NAME,
-        _ => crate::commands::watched_avatar::NAME,
-    };
-    if !crate::handler::may_run_slash(ctx, interaction.guild_id, interaction.member.as_ref(), name, "remove-menu").await {
-        return ephemeral_component(ctx, interaction, format!("You do not have permission to use `/{name} remove-menu`.")).await;
-    }
     let mut removed = 0usize;
     match kind {
         "group" => {
@@ -1477,6 +1494,22 @@ fn parse_duration_millis(input: &str) -> Option<i64> {
     (millis > 0 && millis <= MAX_TIMED_BAN_MILLIS).then_some(millis)
 }
 
+/// The longest description a moderation entry takes. It goes into one Discord
+/// message of 2000 characters, below the moderator and the tags. A longer one
+/// was accepted, and then never shown: the message was refused, and a new
+/// ban's thread went without its buttons.
+const MAX_DESCRIPTION: u16 = 1200;
+
+/// How long a description may get when it is edited. One from before that
+/// limit can be longer, and with only its start in the form, saving it threw
+/// the rest away.
+fn description_room(now: Option<&str>) -> u16 {
+    // The most Discord has room for in a form, which is where it came from.
+    const MOST: usize = 4000;
+    let length = now.map_or(0, |text| text.encode_utf16().count());
+    length.clamp(usize::from(MAX_DESCRIPTION), MOST) as u16
+}
+
 /// The longest timed ban accepted. Anything meant to last longer than five
 /// years is a permanent ban, which is what the Ban button is for.
 const MAX_TIMED_BAN_MILLIS: i64 = 5 * 365 * 86_400_000;
@@ -1490,7 +1523,7 @@ fn format_duration(millis: i64) -> String {
     if days > 0 { output.push_str(&format!("{days}d")); }
     if hours > 0 { output.push_str(&format!("{hours}h")); }
     if minutes > 0 && days == 0 { output.push_str(&format!("{minutes}m")); }
-    if output.is_empty() { output = format!("{total_minutes}m"); }
+    if output.is_empty() { output = format!("{}s", millis / 1000); }
     output
 }
 
@@ -1564,7 +1597,7 @@ async fn perform_timed_ban(
         Err(message) => return (message, true),
     };
     let name = match context.client.get_user_cached(target_id, celeste_vrchat::entity_cache::within_1_day()).await {
-        Ok(user) => user.display_name.unwrap_or_else(|| target_id.to_string()),
+        Ok(user) => crate::events::audit_emitter::escape_markdown(user.display_name.as_deref().unwrap_or(target_id)),
         Err(error) => return (format!("No VRChat user found with id {target_id} ({error})"), true),
     };
     let already_banned = match context.client.get_group_member(&context.group_id, target_id).await {
@@ -1585,19 +1618,26 @@ async fn perform_timed_ban(
             true,
         );
     }
-    let expires_at = chrono::Utc::now().timestamp_millis() + duration;
+    let now = context.client.now().timestamp_millis();
+    let expires_at = now + duration;
     let actor_id = context.actor_id.clone().unwrap_or_default();
-    if !already_banned {
-        if let Err(message) = crate::commands::vrchat_user_ban::execute_with_context(ctx, &context, target_id, true).await {
-            return (message, true);
-        }
-    }
-    if let Err(error) = pending.set_timed_ban(target_id, crate::pending_moderation::TimedBan {
+    // The timer first. Were Celeste to stop between the two, a timer with no
+    // ban does nothing, while a ban with no timer is for good.
+    let timer = crate::pending_moderation::TimedBan {
         expires_at,
         actor_user_id: actor_id,
-        set_at: Some(chrono::Utc::now().timestamp_millis()),
-    }) {
-        return (format!("The ban succeeded, but the automatic-unban timer could not be saved: {error}"), true);
+        set_at: Some(now),
+    };
+    if let Err(error) = pending.set_timed_ban(target_id, timer) {
+        return (format!("Nothing was changed: the automatic-unban timer could not be saved ({error})"), true);
+    }
+    if !already_banned {
+        if let Err(message) = crate::commands::vrchat_user_ban::execute_with_context(ctx, &context, target_id, true).await {
+            if let Err(error) = pending.remove_timed_ban(target_id) {
+                tracing::warn!(%error, target_id, "Could not remove the timer of a ban that failed");
+            }
+            return (message, true);
+        }
     }
     let human = format_duration(duration);
     let epoch = expires_at / 1000;
@@ -1649,7 +1689,7 @@ async fn handle_immediate_ban_component(
                 InputTextStyle::Paragraph,
                 "Input description",
                 format!("input-desc:{target_id}"),
-            ).required(true).placeholder("Event description"))])),
+            ).required(true).placeholder("Event description").max_length(MAX_DESCRIPTION))])),
         ).await,
         "immediate-ban-cancel" => {
             let _ = pending.take_ban_info(target_id);
@@ -1862,13 +1902,16 @@ async fn handle_vrchat_user_multi(
                 .map(|_| ())
         }
     };
+    use crate::commands::vrchat_user_ban;
     let mut changed = 0usize;
     let mut skipped = 0usize;
     let mut failed = Vec::new();
     for id in &ids {
-        match crate::commands::vrchat_user_ban::execute_with_context(ctx, &context, id, ban).await {
+        match vrchat_user_ban::execute_with_context(ctx, &context, id, ban).await {
             Ok(_) => changed += 1,
-            Err(message) if message.contains("already banned") || message.contains("not banned") => {
+            // The whole answer: any other also holds the player's name, which
+            // can say anything.
+            Err(message) if message == vrchat_user_ban::ALREADY_BANNED || message == vrchat_user_ban::NOT_BANNED => {
                 skipped += 1;
             }
             Err(message) => failed.push(format!("`{id}` ({message})")),
@@ -1969,18 +2012,6 @@ async fn handle_watched_notes_modal(
     interaction: &ModalInteraction,
 ) -> serenity::Result<()> {
     let parts: Vec<_> = interaction.data.custom_id.split(':').collect();
-    // Java's watched-list commands require only USE_APPLICATION_COMMANDS and
-    // the server's DPerms rules. The modal is ephemeral to the authorized
-    // slash-command caller, so adding a MANAGE_SERVER gate here prevents a
-    // legitimately delegated `set-notes` command from ever completing.
-    let name = match parts.as_slice() {
-        ["watched-group-set-notes", ..] => crate::commands::watched_group::NAME,
-        ["watched-entity-set-notes", "user", _] => crate::commands::watched_user::NAME,
-        _ => crate::commands::watched_avatar::NAME,
-    };
-    if !crate::handler::may_run_slash(ctx, interaction.guild_id, interaction.member.as_ref(), name, "set-notes").await {
-        return ephemeral_modal(ctx, interaction, format!("You do not have permission to use `/{name} set-notes`.")).await;
-    }
     let notes = modal_text(interaction, "notes");
     let updated = match parts.as_slice() {
         ["watched-group-set-notes", group_id] => {
@@ -2136,6 +2167,15 @@ mod tests {
     /// handlers had no gate at all, and their custom ids are default-allowed
     /// by the generic component check, so any member could rewrite audit
     /// routing.
+    #[test]
+    fn a_long_description_can_be_edited_without_losing_its_end() {
+        assert_eq!(description_room(None), MAX_DESCRIPTION);
+        assert_eq!(description_room(Some("short")), MAX_DESCRIPTION);
+        assert_eq!(description_room(Some(&"x".repeat(3000))), 3000);
+        assert_eq!(description_room(Some(&"🦊".repeat(1000))), 2000);
+        assert_eq!(description_room(Some(&"x".repeat(9000))), 4000);
+    }
+
     #[test]
     fn config_writes_require_manage_server_or_administrator() {
         fn member_with(permissions: Permissions) -> serenity::model::guild::Member {

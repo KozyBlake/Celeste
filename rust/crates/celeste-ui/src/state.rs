@@ -56,6 +56,8 @@ pub struct UiStateInner {
     /// Set when a VRChat session ended without shutting down cleanly, so
     /// the window can put the last avatar load in front of the person.
     pub crash_report: Option<celeste_core::crash_watch::CrashReport>,
+    /// What the user asked for that failed, until they have seen it.
+    failures: Vec<String>,
     pub ui_scale: f32,
     pub cli_log: Vec<CliLine>,
     pub tts_enabled: bool,
@@ -106,6 +108,7 @@ impl UiState {
             avatar_name,
             avatar_info,
             watched_memberships,
+            raider,
         } = join;
 
         match inner.players.get_mut(&id) {
@@ -125,6 +128,9 @@ impl UiState {
                 player.pronouns = pronouns;
                 player.pronouns_flagged = pronouns_flagged;
                 player.is_rejoin_from_prev = is_rejoin_from_prev;
+                player.raider |= raider;
+                player.kicked = false;
+                player.set_vote_kick(false);
                 if avatar_name.is_some() {
                     player.avatar_name = avatar_name;
                 }
@@ -150,6 +156,7 @@ impl UiState {
                 player.avatar_name = avatar_name;
                 player.avatar_info = avatar_info;
                 player.watched_memberships = watched_memberships;
+                player.raider = raider;
                 inner.player_order.push(id.clone());
                 inner.players.insert(id.clone(), player);
             }
@@ -160,6 +167,7 @@ impl UiState {
 
     /// Port of `playerUpdate`, including its pending-update queue for rows
     /// that don't exist yet.
+    ///
     /// Port of `ScarletUI.playerUpdate`. Java re-sorts after applying a live
     /// update:
     ///
@@ -352,6 +360,22 @@ impl UiState {
         (present, total - present, total)
     }
 
+    /// Something the user asked for that failed, for a message in the
+    /// window: the console it is also written to can be hidden.
+    pub fn report_failure(&self, text: impl Into<String>) {
+        let text = text.into();
+        self.append_cli_output(text.clone());
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).failures.push(text);
+    }
+
+    pub fn failures(&self) -> Vec<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).failures.clone()
+    }
+
+    pub fn clear_failures(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).failures.clear();
+    }
+
     /// Port of `appendCliOutput`.
     pub fn append_cli_output(&self, text: impl Into<String>) {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -397,6 +421,10 @@ impl CelesteUi for UiState {
 
     fn withdraw_vrchat_crash(&self) {
         UiState::set_crash_report(self, None);
+    }
+
+    fn desktop_notification(&self, title: &str, body: &str) {
+        crate::platform::desktop_notification(title, body);
     }
 
     fn clear_instance(&self) {
@@ -498,6 +526,20 @@ mod tests {
         let after: Vec<String> = state.ordered_players().into_iter().map(|p| p.id).collect();
         assert_eq!(after.first().map(String::as_str), Some("usr_switcher"));
         assert_ne!(before, after, "the table should have re-sorted");
+    }
+
+    #[test]
+    fn coming_back_clears_a_kick_but_not_a_raid() {
+        let state = UiState::new();
+        let mut raider = join("usr_raider", 0);
+        raider.raider = true;
+        state.player_join(false, raider);
+        state.player_update(false, "usr_raider", |player| player.kicked = true);
+        state.player_leave(false, "usr_raider", "usr_raider", at(1_100));
+        assert!(state.ordered_players()[0].kicked);
+        state.player_join(false, join("usr_raider", 0));
+        let row = &state.ordered_players()[0];
+        assert!(row.raider && !row.kicked && row.left.is_none());
     }
 
     /// The preamble is exempt in Java: it sorts once at the end rather than

@@ -138,6 +138,10 @@ async fn begin_immediate(
     response.map(|_| ())
 }
 
+/// What [`execute`] answers when there was nothing to do.
+pub(crate) const ALREADY_BANNED: &str = "This VRChat user is already banned";
+pub(crate) const NOT_BANNED: &str = "This VRChat user is not banned";
+
 /// The ban/unban action itself, shared by `/vrchat-user-ban`,
 /// `/vrchat-user-unban` and the **Ban user**/**Unban user** buttons Celeste
 /// attaches to its instance-event embeds (port of
@@ -192,7 +196,7 @@ pub(crate) async fn execute_with_context(
 
     if ban {
         if currently_banned {
-            return Err("This VRChat user is already banned".to_string());
+            return Err(ALREADY_BANNED.to_string());
         }
         let pending = { ctx.data.read().await.get::<crate::data::PendingModerationKey>().cloned() }
             .ok_or_else(|| "Pending moderation state is unavailable.".to_string())?;
@@ -205,13 +209,20 @@ pub(crate) async fn execute_with_context(
         match context.client.ban_from_group(&context.group_id, target_id).await {
             Ok(_) => Ok(format!("Banned {display_name_md}")),
             Err(err) => {
+                // The answer can get lost after VRChat has done it, and a
+                // timed ban would then go without its end.
+                if let Ok(Some(member)) = context.client.get_group_member(&context.group_id, target_id).await {
+                    if is_banned_member(&member) {
+                        return Ok(format!("Banned {display_name_md}"));
+                    }
+                }
                 let _ = pending.take_pending("group.user.ban", target_id);
                 Err(format!("Failed to ban {display_name_md}: {err}"))
             }
         }
     } else {
         if !currently_banned {
-            return Err("This VRChat user is not banned".to_string());
+            return Err(NOT_BANNED.to_string());
         }
         let pending = { ctx.data.read().await.get::<crate::data::PendingModerationKey>().cloned() }
             .ok_or_else(|| "Pending moderation state is unavailable.".to_string())?;

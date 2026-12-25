@@ -578,9 +578,11 @@ enum Request {
         text: String,
         voice: String,
         generation: u64,
+        marker: String,
     },
     Audio {
         alert: Alert,
+        marker: String,
         generation: u64,
     },
     Shutdown,
@@ -605,6 +607,8 @@ pub struct TtsService {
     /// line play is exactly the reported symptom.
     skip_requested: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    /// Announcements taken back before they began; see [`Self::withdraw`].
+    withdrawn: Arc<Mutex<Vec<String>>>,
     /// Number of speech/sound requests either queued or currently playing.
     /// The guided tour uses this to wait for an introduction or example to
     /// actually finish before moving to the next part of its demonstration.
@@ -636,6 +640,8 @@ impl TtsService {
         let skip_requested = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(0));
         let pending = Arc::new(AtomicU64::new(0));
+        let withdrawn = Arc::new(Mutex::new(Vec::new()));
+        let worker_withdrawn = withdrawn.clone();
         let active: Arc<Mutex<Option<Playing>>> = Arc::new(Mutex::new(None));
         let volume_percent = Arc::new(AtomicI32::new(100));
         let worker_volume = volume_percent.clone();
@@ -656,6 +662,7 @@ impl TtsService {
                         skip_requested: worker_skip,
                         generation: worker_generation,
                         pending: worker_pending,
+                        withdrawn: worker_withdrawn,
                         volume_percent: worker_volume,
                     },
                 )
@@ -672,6 +679,7 @@ impl TtsService {
             skip_requested,
             generation,
             pending,
+            withdrawn,
             paused,
             shutting_down,
             active,
@@ -730,8 +738,8 @@ impl TtsService {
             .store(percent.clamp(0, 100), Ordering::Relaxed);
     }
 
-    pub fn submit(&self, text: impl Into<String>, voice: impl Into<String>) -> Result<(), String> {
-        self.submit_speech(text.into(), voice.into(), true)
+    pub fn submit(&self, marker: &str, text: impl Into<String>, voice: impl Into<String>) -> Result<(), String> {
+        self.submit_speech(marker, text.into(), voice.into(), true)
     }
 
     /// Speak accessibility or preview text through the local system output,
@@ -743,11 +751,12 @@ impl TtsService {
         text: impl Into<String>,
         voice: impl Into<String>,
     ) -> Result<(), String> {
-        self.submit_speech(text.into(), voice.into(), false)
+        self.submit_speech("", text.into(), voice.into(), false)
     }
 
     fn submit_speech(
         &self,
+        marker: &str,
         text: String,
         voice: String,
         respect_pause: bool,
@@ -768,6 +777,7 @@ impl TtsService {
                 text,
                 voice,
                 generation: self.generation.load(Ordering::SeqCst),
+                marker: marker.to_string(),
             })
             .is_err()
         {
@@ -777,7 +787,14 @@ impl TtsService {
         Ok(())
     }
 
-    fn submit_audio(&self, alert: Option<&Alert>, respect_pause: bool) -> Result<(), String> {
+    /// Takes back what was submitted under `markers` and hasn't begun. What
+    /// is being heard now is left to finish.
+    pub fn withdraw(&self, markers: &[String]) {
+        // Earlier ones have long been dealt with.
+        *self.withdrawn.lock().unwrap_or_else(|e| e.into_inner()) = markers.to_vec();
+    }
+
+    fn submit_audio(&self, marker: &str, alert: Option<&Alert>, respect_pause: bool) -> Result<(), String> {
         if respect_pause && self.paused.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -790,6 +807,7 @@ impl TtsService {
             .send(Request::Audio {
                 alert,
                 generation: self.generation.load(Ordering::SeqCst),
+                marker: marker.to_string(),
             })
             .is_err()
         {
@@ -805,29 +823,31 @@ impl TtsService {
     /// chatter, and a dialog waiting on an answer is not chatter -- Celeste
     /// is asking the operator a question and cannot proceed without one.
     pub fn submit_attention_alert(&self) -> Result<(), String> {
-        self.submit_audio(self.attention_alert.as_ref(), false)
+        self.submit_audio("", self.attention_alert.as_ref(), false)
     }
 
     /// Java's `submitMixedCharacterNameJoinAlert`: alert first, then the
     /// localized warning, on the same serial playback queue.
     pub fn submit_mixed_character_alert(
         &self,
+        marker: &str,
         text: impl Into<String>,
         voice: impl Into<String>,
     ) -> Result<(), String> {
-        self.submit_audio(self.mixed_character_alert.as_ref(), true)?;
-        self.submit(text, voice)
+        self.submit_audio(marker, self.mixed_character_alert.as_ref(), true)?;
+        self.submit(marker, text, voice)
     }
 
     /// Java's `submitNuisanceJoinAlert`: siren chirp first, then the joined
     /// user's combined announcement, without overlapping either clip.
     pub fn submit_nuisance_alert(
         &self,
+        marker: &str,
         text: impl Into<String>,
         voice: impl Into<String>,
     ) -> Result<(), String> {
-        self.submit_audio(self.nuisance_alert.as_ref(), true)?;
-        self.submit(text, voice)
+        self.submit_audio(marker, self.nuisance_alert.as_ref(), true)?;
+        self.submit(marker, text, voice)
     }
 
     /// Tour-only version of the nuisance example. It keeps the exact same
@@ -840,8 +860,8 @@ impl TtsService {
         text: impl Into<String>,
         voice: impl Into<String>,
     ) -> Result<(), String> {
-        self.submit_audio(self.nuisance_alert.as_ref(), false)?;
-        self.submit_speech(text.into(), voice.into(), false)
+        self.submit_audio("", self.nuisance_alert.as_ref(), false)?;
+        self.submit_speech("", text.into(), voice.into(), false)
     }
 
     /// Tour-only mixed-script demonstration. This plays the same bundled
@@ -852,23 +872,29 @@ impl TtsService {
         text: impl Into<String>,
         voice: impl Into<String>,
     ) -> Result<(), String> {
-        self.submit_audio(self.mixed_character_alert.as_ref(), false)?;
-        self.submit_speech(text.into(), voice.into(), false)
+        self.submit_audio("", self.mixed_character_alert.as_ref(), false)?;
+        self.submit_speech("", text.into(), voice.into(), false)
     }
 
     /// True only after every request submitted before this check has either
-    /// finished, failed, or been discarded by Skip.
+    /// finished, failed, or been discarded.
     pub fn is_idle(&self) -> bool {
         self.pending.load(Ordering::SeqCst) == 0 && !self.busy()
     }
 
-    /// Skip whatever is speaking or about to speak.
+    /// Skips what is being said, and discards everything waiting behind it.
+    pub fn stop(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.skip();
+    }
+
+    /// Skips what is being said or about to be. What waits behind it is
+    /// still said, as it is on the Discord route.
     ///
     /// Returns whether there was anything to skip: either a running clip
     /// (killed) or a synthesis in flight (flagged, so its audio is
     /// discarded instead of played once rendering finishes).
     pub fn skip(&self) -> bool {
-        self.generation.fetch_add(1, Ordering::SeqCst);
         let killed = {
             let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
             active.as_mut().is_some_and(Playing::stop)
@@ -912,6 +938,7 @@ struct WorkerShared {
     skip_requested: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     pending: Arc<AtomicU64>,
+    withdrawn: Arc<Mutex<Vec<String>>>,
     volume_percent: Arc<AtomicI32>,
 }
 
@@ -949,6 +976,7 @@ fn worker(receiver: mpsc::Receiver<Request>, engine: Option<Engine>, shared: Wor
         skip_requested,
         generation,
         pending,
+        withdrawn,
         volume_percent,
     } = shared;
     struct PendingRequest<'a>(&'a AtomicU64);
@@ -966,6 +994,11 @@ fn worker(receiver: mpsc::Receiver<Request>, engine: Option<Engine>, shared: Wor
             break;
         }
         let _pending_request = PendingRequest(&pending);
+        if let Request::Speak { marker, .. } | Request::Audio { marker, .. } = &request {
+            if withdrawn.lock().unwrap_or_else(|e| e.into_inner()).contains(marker) {
+                continue;
+            }
+        }
         // A skip raised while the previous clip was finishing must not eat
         // this one.
         skip_requested.store(false, Ordering::SeqCst);
@@ -978,6 +1011,7 @@ fn worker(receiver: mpsc::Receiver<Request>, engine: Option<Engine>, shared: Wor
                 text,
                 voice,
                 generation: request_generation,
+                ..
             } => {
                 if request_generation != generation.load(Ordering::SeqCst) {
                     continue;
@@ -994,6 +1028,7 @@ fn worker(receiver: mpsc::Receiver<Request>, engine: Option<Engine>, shared: Wor
             Request::Audio {
                 alert,
                 generation: request_generation,
+                ..
             } => {
                 if request_generation != generation.load(Ordering::SeqCst) {
                     continue;
@@ -1239,7 +1274,7 @@ fn scale_pcm16_wav(bytes: &[u8], percent: i32) -> Option<Vec<u8>> {
             if !pcm16 {
                 return None;
             }
-            for sample in scaled[body..end].chunks_exact_mut(2) {
+            for sample in scaled[body..end].as_chunks_mut::<2>().0 {
                 let value = i32::from(i16::from_le_bytes([sample[0], sample[1]]));
                 let value = (value * percent / 100) as i16;
                 sample.copy_from_slice(&value.to_le_bytes());
@@ -1411,7 +1446,9 @@ mod tests {
             let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
             if &bytes[offset..offset + 4] == b"data" {
                 return bytes[offset + 8..offset + 8 + size]
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
                     .collect();
             }
@@ -1601,7 +1638,7 @@ impl TtsSinkAdapter {
         ) {
             OutputRoute::Local => {
                 self.apply_volume();
-                if let Err(err) = self.service.submit(text, voice) {
+                if let Err(err) = self.service.submit(marker, text, voice) {
                     tracing::debug!("TTS({marker}): {err}");
                 }
             }
@@ -1610,7 +1647,7 @@ impl TtsSinkAdapter {
                     .discord
                     .as_ref()
                     .expect("route checked Discord availability");
-                discord.submit(text, &voice);
+                discord.submit(marker, text, &voice);
                 self.publish_route_status();
             }
             OutputRoute::Unavailable => {
@@ -1620,7 +1657,7 @@ impl TtsSinkAdapter {
                     ui.set_tts_status(Some(problem.to_string()));
                 }
                 self.apply_volume();
-                if let Err(err) = self.service.submit(text, voice) {
+                if let Err(err) = self.service.submit(marker, text, voice) {
                     tracing::debug!("TTS({marker}) fallback: {err}");
                 }
             }
@@ -1636,6 +1673,13 @@ impl TtsSinkAdapter {
 }
 
 impl celeste_events::TtsSink for TtsSinkAdapter {
+    fn withdraw(&self, markers: &[String]) {
+        self.service.withdraw(markers);
+        if let Some(discord) = &self.discord {
+            discord.withdraw(markers);
+        }
+    }
+
     fn speak(&self, marker: &str, text: &str) {
         self.speak_now(marker, text);
     }
@@ -1644,12 +1688,12 @@ impl celeste_events::TtsSink for TtsSinkAdapter {
         let voice = self.settings.tts_voice_name.get();
         if self.settings.tts_use_default_audio_device.get() {
             self.apply_volume();
-                if let Err(err) = self.service.submit_nuisance_alert(text, voice) {
+                if let Err(err) = self.service.submit_nuisance_alert(marker, text, voice) {
                 tracing::debug!("TTS({marker}): {err}");
             }
         } else if let Some(discord) = &self.discord {
-            discord.submit_audio(NUISANCE_ALERT, "nuisance-alert");
-            discord.submit(text, &voice);
+            discord.submit_audio(marker, NUISANCE_ALERT, "nuisance-alert");
+            discord.submit(marker, text, &voice);
             self.publish_route_status();
         } else {
             self.speak_now(marker, text);
@@ -1660,12 +1704,12 @@ impl celeste_events::TtsSink for TtsSinkAdapter {
         let voice = self.settings.tts_voice_name.get();
         if self.settings.tts_use_default_audio_device.get() {
             self.apply_volume();
-                if let Err(err) = self.service.submit_mixed_character_alert(text, voice) {
+                if let Err(err) = self.service.submit_mixed_character_alert(marker, text, voice) {
                 tracing::debug!("TTS({marker}): {err}");
             }
         } else if let Some(discord) = &self.discord {
-            discord.submit_audio(MIXED_CHARACTER_ALERT, "mixed-character-alert");
-            discord.submit(text, &voice);
+            discord.submit_audio(marker, MIXED_CHARACTER_ALERT, "mixed-character-alert");
+            discord.submit(marker, text, &voice);
             self.publish_route_status();
         } else {
             self.speak_now(marker, text);

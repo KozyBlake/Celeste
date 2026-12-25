@@ -141,7 +141,7 @@ pub fn init(data_dir: &Path) -> anyhow::Result<PathBuf> {
     // Before this run adds another file, drop the oldest ones. Failing to
     // prune is never a reason not to start.
     if let Some(parent) = log_file.parent() {
-        prune_old_logs(parent, LOG_FILES_KEPT);
+        prune_old_logs(parent, LOG_FILES_KEPT, &log_file);
     }
 
     let filter_directive = std::env::var("CELESTE_LOG")
@@ -172,22 +172,25 @@ pub fn init(data_dir: &Path) -> anyhow::Result<PathBuf> {
 
 /// Keeps the newest `keep` `celeste_log_*.txt` files and deletes the rest.
 ///
-/// Names carry a sortable `%Y-%m-%d_%H-%M-%S` stamp, so ordering by name
-/// orders by age without stat-ing every file. Legacy `scarlet_log_*`
-/// files count too: they are the same thing under the old name.
-fn prune_old_logs(dir: &Path, keep: usize) {
+/// Names carry a sortable `%Y-%m-%d_%H-%M-%S` stamp, so ordering by it
+/// orders by age without stat-ing every file. Legacy `scarlet_log_*` files
+/// count too: they are the same thing under the old name, which mustn't
+/// decide how old they look. `current`, the file being written, is never
+/// deleted, whatever the clock said when the others were made.
+fn prune_old_logs(dir: &Path, keep: usize, current: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let mut logs: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
-        .filter(|path| path.is_file() && is_log_file(path))
+        .filter(|path| path.is_file() && log_stamp(path).is_some() && path != current)
         .collect();
+    let keep = keep.saturating_sub(1);
     if logs.len() <= keep {
         return;
     }
-    logs.sort();
+    logs.sort_by(|a, b| log_stamp(a).cmp(&log_stamp(b)));
     let doomed = logs.len() - keep;
     for path in logs.into_iter().take(doomed) {
         match std::fs::remove_file(&path) {
@@ -199,14 +202,10 @@ fn prune_old_logs(dir: &Path, keep: usize) {
     }
 }
 
-fn is_log_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    name.ends_with(".txt")
-        && ["celeste_log_", "scarlet_log_"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+/// The time in a log file's name, or `None` for any other file.
+pub(crate) fn log_stamp(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".txt")?;
+    ["celeste_log_", "scarlet_log_"].iter().find_map(|prefix| name.strip_prefix(prefix))
 }
 
 #[cfg(test)]
@@ -278,7 +277,7 @@ mod tests {
         // Something that is not one of ours must survive untouched.
         std::fs::write(dir.path().join("notes.txt"), "keep me").unwrap();
 
-        prune_old_logs(dir.path(), 10);
+        prune_old_logs(dir.path(), 10, Path::new("not here yet"));
 
         let mut left: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
@@ -288,11 +287,31 @@ mod tests {
 
         assert!(left.contains(&"notes.txt".to_string()), "pruned an unrelated file");
         let logs: Vec<&String> = left.iter().filter(|name| name.starts_with("celeste_log_")).collect();
-        assert_eq!(logs.len(), 10, "kept {} logs, expected 10", logs.len());
-        // The five oldest went; the newest stayed.
-        assert!(!left.iter().any(|name| name.contains("_04-00-00")));
-        assert!(left.iter().any(|name| name.contains("_05-00-00")));
+        assert_eq!(logs.len(), 9, "room for the new one");
+        // The oldest went; the newest stayed.
+        assert!(!left.iter().any(|name| name.contains("_05-00-00")));
+        assert!(left.iter().any(|name| name.contains("_06-00-00")));
         assert!(left.iter().any(|name| name.contains("_14-00-00")));
+    }
+
+    /// `celeste_log_` sorts before `scarlet_log_`, so with ten old Scarlet
+    /// logs about, the log just opened looked oldest and was deleted.
+    #[test]
+    fn old_scarlet_logs_go_before_the_one_being_written() {
+        let dir = tempfile::tempdir().unwrap();
+        for hour in 0..12 {
+            std::fs::write(dir.path().join(format!("scarlet_log_2026-01-01_{hour:02}-00-00.txt")), "x").unwrap();
+        }
+        let current = dir.path().join("celeste_log_2026-02-01_00-00-00.txt");
+        std::fs::write(&current, "x").unwrap();
+        prune_old_logs(dir.path(), 10, &current);
+        assert!(current.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 10);
+        // Nor when the clock was ahead for the others.
+        let early = dir.path().join("celeste_log_2020-01-01_00-00-00.txt");
+        std::fs::write(&early, "x").unwrap();
+        prune_old_logs(dir.path(), 10, &early);
+        assert!(early.exists());
     }
 
     #[test]
@@ -305,10 +324,10 @@ mod tests {
             )
             .unwrap();
         }
-        prune_old_logs(dir.path(), 10);
+        prune_old_logs(dir.path(), 10, Path::new("not here yet"));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
         // A folder that does not exist is not an error either.
-        prune_old_logs(&dir.path().join("nope"), 10);
+        prune_old_logs(&dir.path().join("nope"), 10, Path::new("not here yet"));
     }
 
     #[test]

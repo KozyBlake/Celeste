@@ -80,7 +80,7 @@ pub fn render(entries: &[Arc<dyn SettingDescriptor>]) -> String {
          moves it permanently.\n\
          \n\
          Everything below is editable in the desktop app under its category heading,\n\
-         or from Discord with `/settings edit`.\n",
+         or from Discord with `/settings edit`, unless it says otherwise.\n",
     );
 
     for category in SettingCategory::ALL {
@@ -94,13 +94,16 @@ pub fn render(entries: &[Arc<dyn SettingDescriptor>]) -> String {
         out.push_str(&format!("\n## {}\n\n", category.label()));
         out.push_str("| Setting | Id | Type | What it does |\n|---|---|---|---|\n");
         for entry in in_category {
-            let description = super::help::describe(entry.id()).unwrap_or("");
+            let mut description = super::help::describe(entry.id()).unwrap_or("").to_string();
+            if super::help::DESKTOP_ONLY.contains(&entry.id()) {
+                description.push_str(" *Only in the desktop app.*");
+            }
             out.push_str(&format!(
                 "| {} | `{}` | {} | {} |\n",
                 cell(entry.name()),
                 entry.id(),
                 cell(&kind_cell(entry.kind())),
-                cell(description),
+                cell(&description),
             ));
         }
     }

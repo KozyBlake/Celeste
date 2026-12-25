@@ -394,12 +394,19 @@ pub(crate) async fn autocomplete(
     let mut response = CreateAutocompleteResponse::new();
     let mut choices = 0usize;
     let mut unnamed = Vec::new();
-    for entity in entities.get_all() {
+    let mut watched = entities.get_all();
+    // By name, those without one last: they came in a different order each
+    // time, and only 25 fit.
+    watched.sort_by_cached_key(|entity| {
+        let name = entity.last_seen_name.as_ref().map(|name| name.to_lowercase());
+        (name.is_none(), name, entity.id.clone())
+    });
+    for entity in watched {
         let known = client.as_ref().and_then(|client| kind.known_name(client, &entity.id));
         if known.is_none() {
             unnamed.push(entity.id.clone());
         }
-        let name = known.flatten().unwrap_or_else(|| entity.id.clone());
+        let name = known.flatten().or(entity.last_seen_name).unwrap_or_else(|| entity.id.clone());
         let matches = query.is_empty()
             || entity.id.to_lowercase().contains(&query)
             || name.to_lowercase().contains(&query);
@@ -702,12 +709,18 @@ async fn run_list(
         )
         .await;
     }
+    let client = super::vrchat_client(ctx).await;
     let mut lines = Vec::new();
     for entity in &all {
+        let known = client.as_ref().and_then(|client| match kind {
+            EntityKind::User => client.known_user_name(&entity.id),
+            EntityKind::Avatar => client.known_avatar_name(&entity.id),
+        });
         lines.push(format!(
-            "[`{}`](<{}>) — type: {}, priority: {}, critical: {}, silent: {}",
-            entity.id,
+            "[{}](<{}>) `{}` — type: {}, priority: {}, critical: {}, silent: {}",
+            super::list_name(known, entity.last_seen_name.as_deref()),
             kind.url(&entity.id),
+            entity.id,
             entity.r#type.as_str(),
             entity.priority,
             entity.critical,
@@ -775,6 +788,7 @@ async fn run_add(
         .fetch_name(&context.client, id)
         .await
         .unwrap_or_else(|| id.to_string());
+    let name = crate::events::audit_emitter::escape_markdown(&name);
 
     let mut entity = WatchedEntity::new(id);
     entity.r#type = entity_type;
@@ -826,6 +840,7 @@ async fn run_remove(
         Err(_) => None,
     }
     .unwrap_or_else(|| id.to_string());
+    let name = crate::events::audit_emitter::escape_markdown(&name);
     super::reply_ephemeral(
         ctx,
         command,

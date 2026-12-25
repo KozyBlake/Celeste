@@ -59,7 +59,8 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
                 };
                 match display_name {
                     Some(name) => lines.push(format!(
-                        "### Linked VRChat user:\n[{name}](<https://vrchat.com/home/user/{vrc_id}>) `{vrc_id}`"
+                        "### Linked VRChat user:\n[{}](<https://vrchat.com/home/user/{vrc_id}>) `{vrc_id}`",
+                        crate::events::audit_emitter::escape_markdown(&name)
                     )),
                     None => lines.push(format!("### Linked VRChat user:\n`{vrc_id}` (not looked up right now)")),
                 }
@@ -69,9 +70,13 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
 
     lines.push("### Celeste permissions:".to_string());
     let config = { ctx.data.read().await.get::<DiscordConfigKey>().cloned() };
-    // Java intentionally reports which permission roles the invoker has,
-    // not which roles the lookup target has (`event.getMember()`).
-    let roles = command.member.as_ref().map(|member| member.roles.as_slice()).unwrap_or_default();
+    // Theirs, not those of whoever is asking. Somebody who isn't in the server
+    // has none.
+    let theirs = match command.guild_id {
+        Some(guild_id) => guild_id.member(ctx, user.id).await.ok(),
+        None => None,
+    };
+    let roles = theirs.as_ref().map(|member| member.roles.as_slice()).unwrap_or_default();
     for permission in celeste_core::permission::CelestePermission::ALL {
         let configured = config.as_ref()
             .map(|config| config.map_strings("scarletPermission2roleSf", permission.id()))
@@ -108,7 +113,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn permission_roles_are_filtered_from_the_supplied_invoker_roles() {
+    fn permission_roles_are_filtered_from_the_supplied_roles() {
         let roles = [serenity::model::id::RoleId::new(1), serenity::model::id::RoleId::new(2)];
         assert_eq!(
             permission_role_mentions(&roles, &["2".to_string()]),

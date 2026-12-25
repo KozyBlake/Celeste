@@ -54,6 +54,10 @@ pub struct AuditPoller {
     /// The entry currently being held back because Discord refused it, and
     /// when that started. See [`AuditPoller::keep_holding`].
     held: std::sync::Mutex<Option<(String, std::time::Instant)>>,
+    emitter: std::sync::Arc<dyn celeste_events::AuditEmitter>,
+    ui: std::sync::Arc<dyn celeste_core::ui::CelesteUi>,
+    /// Whose timed ban couldn't be lifted and has been reported.
+    unban_failures: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// What became of one audit entry.
@@ -86,7 +90,7 @@ fn status_is_transient(status: u16) -> bool {
 /// answering with a server error or a rate limit, or not being reachable.
 /// Anything else -- no permission in the channel, a deleted channel, a
 /// message Discord rejects -- fails the same way every time.
-fn is_transient(error: &serenity::Error) -> bool {
+pub(crate) fn is_transient(error: &serenity::Error) -> bool {
     match error {
         serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response)) => {
             status_is_transient(response.status_code.as_u16())
@@ -100,8 +104,15 @@ impl AuditPoller {
     /// Every dependency the poller has is one the rest of the process
     /// already shares, so it takes the bundle rather than eight clones
     /// whose order a caller has to get right.
-    pub fn new(shared: &crate::data::SharedState) -> Self {
+    pub fn new(
+        shared: &crate::data::SharedState,
+        emitter: std::sync::Arc<dyn celeste_events::AuditEmitter>,
+        ui: std::sync::Arc<dyn celeste_core::ui::CelesteUi>,
+    ) -> Self {
         Self {
+            emitter,
+            ui,
+            unban_failures: Default::default(),
             vrchat: shared.vrchat_client.clone(),
             http: shared.http.clone(),
             config: shared.discord_config.clone(),
@@ -173,12 +184,12 @@ impl AuditPoller {
     async fn poll_once(&self) -> anyhow::Result<()> {
         let Some(client) = self.vrchat.read().await.clone() else { return Ok(()) };
         let Some(group_id) = self.group_id() else { return Ok(()) };
-        let now = Utc::now();
+        let now = client.now();
         let stored = self.settings.last_audit_query.get_or_supply().unwrap_or(now);
         let max_days = i64::from(self.settings.audit_catchup_max_days.get().clamp(1, 90));
-        let cursor = stored.max(now - Duration::days(max_days));
+        let cursor = usable_cursor(stored, now, max_days);
         if cursor != stored {
-            tracing::warn!("Audit cursor exceeded the catch-up limit; advancing it to {cursor}");
+            tracing::warn!("The audit log was last read at {stored}, which is ahead of this PC's clock or past the catch-up limit; reading from {cursor}");
             self.settings.last_audit_query.set(Some(cursor));
         }
         let (from, to, mut next_cursor) = query_window(cursor, now);
@@ -189,6 +200,8 @@ impl AuditPoller {
         let fetched = entries.len();
         let mut handled = 0usize;
         let mut held = None;
+        let bundle = self.settings.bundle_kick_with_ban.get();
+        let entries = if bundle { bans_before_their_kicks(entries) } else { entries };
         for (index, entry) in entries.into_iter().enumerate() {
             let created_at = entry.created_at;
             if self.data.audit_entry_metadata_exists(&entry.id) {
@@ -249,12 +262,16 @@ impl AuditPoller {
 
     async fn process_entry(&self, mut entry: GroupAuditLogEntry) -> anyhow::Result<Delivery> {
         let client = self.vrchat.read().await.clone();
+        // An entry read late, after Celeste was closed for a while, is about
+        // something that is probably over.
+        let now = client.as_ref().map_or_else(Utc::now, |client| client.now());
+        let recent = now - entry.created_at < Duration::minutes(10);
         let secret = entry.actor_id.as_deref().is_some_and(|id| self.secret_staff.is_id(id));
         let map = if secret { "auditType2secretChannelSf" } else { "auditType2channelSf" };
         let channel = self
             .config
             .map_value(map, &entry.event_type)
-            .and_then(|id| id.parse::<u64>().ok())
+            .and_then(crate::data::snowflake)
             .map(ChannelId::new);
 
         // Decide whether Discord can take this before doing anything that
@@ -388,16 +405,13 @@ impl AuditPoller {
                 .is_some_and(|audit_id| audit_id == entry.id);
             if !already_opened {
                 self.create_instance_monitor(&entry, client.as_deref()).await;
-                // An entry read late, after Celeste was closed for a while,
-                // is about an instance that is probably over.
-                let recent = Utc::now() - entry.created_at < Duration::minutes(10);
-                if let (true, Some(client), Some(location)) = (recent, client.as_deref(), entry.target_id.as_deref()) {
-                    super::instance_lifecycle::launch_client_into_instance_if_enabled(
-                        client,
-                        &self.settings,
-                        location,
-                    )
-                    .await;
+                if let (true, Some(client), Some(location)) = (recent, client.as_ref(), entry.target_id.as_deref()) {
+                    // In its own task: it can take a minute, and the events
+                    // behind this one were waiting for it.
+                    let (client, settings, location) = (client.clone(), self.settings.clone(), location.to_string());
+                    tokio::spawn(async move {
+                        super::instance_lifecycle::launch_client_into_instance_if_enabled(&client, &settings, &location).await;
+                    });
                 }
             }
         } else if entry.event_type == "group.instance.close" {
@@ -427,6 +441,10 @@ impl AuditPoller {
             _ => None,
         };
 
+        let ban = channel.and_then(|_| self.ban_behind_kick(&entry));
+        let channel = ban.as_ref().map(|(_, thread)| *thread).or(channel);
+        metadata.parent_event_id = ban.map(|(id, _)| id);
+
         if let (Some(http), Some(channel)) = (http, channel) {
             let mut embed = entry_embed(&entry, target.as_ref());
             if let Some(url) = previous_instance.as_ref().and_then(AuditEntryMetadata::message_url) {
@@ -437,13 +455,13 @@ impl AuditPoller {
                 previous
                     .channel_snowflake
                     .as_deref()
-                    .and_then(|id| id.parse::<u64>().ok())
+                    .and_then(crate::data::snowflake)
                     .is_some_and(|id| id == channel.get())
             }) {
                 if let Some(message_id) = previous
                     .message_snowflake
                     .as_deref()
-                    .and_then(|id| id.parse::<u64>().ok())
+                    .and_then(crate::data::snowflake)
                 {
                     message = message
                         .reference_message((channel, MessageId::new(message_id)))
@@ -466,7 +484,8 @@ impl AuditPoller {
                             .map(|id| id.to_string());
                     metadata.channel_snowflake = Some(channel.get().to_string());
                     metadata.message_snowflake = Some(message.id.get().to_string());
-                    if is_moderation(&entry.event_type) {
+                    // One inside a ban's thread is part of that ban.
+                    if is_moderation(&entry.event_type) && !metadata.has_parent_event() {
                         let thread_name = thread_name(&entry);
                         match channel
                             .create_thread_from_message(
@@ -526,6 +545,9 @@ impl AuditPoller {
         // Java records known entries even when no route is configured, so
         // overlap polling cannot repeatedly process the same event.
         self.data.set_audit_entry_metadata(&entry.id, metadata);
+        if recent {
+            self.notify(&entry, target.as_ref());
+        }
         // The user's own record lists the moderation entries about them;
         // `/moderation-log` and `/vrchat-user-info` read nothing else.
         if is_moderation(&entry.event_type) {
@@ -544,6 +566,35 @@ impl AuditPoller {
         Ok(Delivery::Done)
     }
 
+    /// A desktop notification about something a moderator just did.
+    fn notify(&self, entry: &GroupAuditLogEntry, target: Option<&celeste_vrchat::models::User>) {
+        let settings = &self.settings;
+        if !is_moderation(&entry.event_type)
+            || !settings.notify_desktop_enabled.get()
+            || !settings.toast_notify_moderation.get()
+        {
+            return;
+        }
+        let who = target.and_then(|target| target.display_name.as_deref()).or(entry.target_id.as_deref());
+        let by = entry.actor_display_name.as_deref().unwrap_or("somebody unknown");
+        self.ui.desktop_notification(&event_title(&entry.event_type), &format!("{}, by {by}", who.unwrap_or("Unknown")));
+    }
+
+    /// The ban this kick came with, and its thread: the same moderator
+    /// banning the same person within a minute of it.
+    fn ban_behind_kick(&self, kick: &GroupAuditLogEntry) -> Option<(String, ChannelId)> {
+        if !self.settings.bundle_kick_with_ban.get() || kick.event_type != "group.instance.kick" {
+            return None;
+        }
+        let ids = self.data.user_metadata(kick.target_id.as_deref()?).audit_entry_ids;
+        ids.iter().rev().take(10).find_map(|id| {
+            let metadata = self.data.audit_entry_metadata(id);
+            let ban: GroupAuditLogEntry = serde_json::from_value(metadata.entry?).ok()?;
+            let thread = metadata.thread_snowflake.and_then(crate::data::snowflake)?;
+            is_ban_behind_kick(&ban, kick).then(|| (id.clone(), ChannelId::new(thread)))
+        })
+    }
+
     async fn emit_suggested_moderation(&self, target: &celeste_vrchat::models::User) {
         // The answer is only ever posted to this channel. With none set the
         // audit-log query below was still made on every kick, for a result
@@ -551,7 +602,7 @@ impl AuditPoller {
         if self
             .config
             .map_value("auditExType2channelSf", "groupex.heuristic.mod")
-            .and_then(|id| id.parse::<u64>().ok())
+            .and_then(crate::data::snowflake)
             .is_none()
         {
             return;
@@ -560,7 +611,7 @@ impl AuditPoller {
         let Some(group_id) = self.group_id() else { return };
         let period_days = self.settings.heuristic_period_days.get();
         let threshold = self.settings.heuristic_kick_count.get();
-        let now = Utc::now();
+        let now = client.now();
         let entries = match client
             .query_group_audit_logs(
                 &group_id,
@@ -584,8 +635,7 @@ impl AuditPoller {
             return;
         }
         let display_name = target.display_name.as_deref().unwrap_or(&target.id);
-        let embed = extended_embed("Suggested Moderation", 0xFF007F)
-            .title(display_name)
+        let embed = extended_embed(&format!("Suggested Moderation: {display_name}"), 0xFF007F)
             .url(format!("https://vrchat.com/home/user/{}", target.id))
             // Java says "the last (threshold x 24) hours" here, which is not
             // the period it looked at.
@@ -614,8 +664,7 @@ impl AuditPoller {
         // "(none)" rather than costing the post.
         use crate::events::audit_emitter::field_value;
         let none = || "*(none)*".to_string();
-        let mut embed = extended_embed("Watched Moderation", 0xFF7F7F)
-            .title(display_name)
+        let mut embed = extended_embed(&format!("Watched Moderation: {display_name}"), 0xFF7F7F)
             .url(format!("https://vrchat.com/home/user/{}", target.id));
         if !message.trim().is_empty() {
             embed = embed.description(message);
@@ -636,7 +685,7 @@ impl AuditPoller {
         let Some(channel) = self
             .config
             .map_value("auditExType2channelSf", event_type)
-            .and_then(|id| id.parse::<u64>().ok())
+            .and_then(crate::data::snowflake)
             .map(ChannelId::new)
         else { return };
         let controls = CreateActionRow::Buttons(vec![
@@ -667,7 +716,7 @@ impl AuditPoller {
         let Some(channel) = self
             .config
             .map_value("auditExType2channelSf", "groupex.instance.monitor")
-            .and_then(|id| id.parse::<u64>().ok())
+            .and_then(crate::data::snowflake)
             .map(ChannelId::new)
         else { return };
 
@@ -763,8 +812,8 @@ impl AuditPoller {
     async fn finalise_playerlist(&self, location: &str) {
         let Some(instance) = self.data.live_instances_get_location_instance_embed_message(location, false) else { return };
         let (Some(thread_id), Some(message_id)) = (
-            instance.thread_snowflake.as_deref().and_then(|id| id.parse::<u64>().ok()),
-            instance.playerlist_message_snowflake.as_deref().and_then(|id| id.parse::<u64>().ok()),
+            instance.thread_snowflake.as_deref().and_then(crate::data::snowflake),
+            instance.playerlist_message_snowflake.as_deref().and_then(crate::data::snowflake),
         ) else { return };
         let Some(http) = self.http.read().await.clone() else { return };
         let channel = ChannelId::new(thread_id);
@@ -792,14 +841,22 @@ impl AuditPoller {
         }
     }
 
+    async fn report_timed_ban(&self, client: &celeste_vrchat::client::VrChatClient, target_id: &str, why: &str) {
+        let name = match client.get_user_cached(target_id, celeste_vrchat::entity_cache::ALWAYS_PREFER_CACHED).await {
+            Ok(user) => user.display_name.unwrap_or_else(|| target_id.to_string()),
+            Err(_) => target_id.to_string(),
+        };
+        self.emitter.emit_action_failure("Lift a timed ban", Some((target_id, &name)), why).await;
+    }
+
+    /// Lifts the bans whose time is up. With timed bans turned off too: that
+    /// stops new ones, and the ones already given were promised an end.
     async fn process_timed_bans(&self) {
-        if !self.settings.timed_bans_enabled.get() { return; }
         let Some(client) = self.vrchat.read().await.clone() else { return };
         let Some(group_id) = self.group_id() else { return };
         let pending = crate::pending_moderation::PendingModeration::open(self.config.data_dir());
-        let now = Utc::now().timestamp_millis();
         for (target_id, timed) in pending.timed_bans() {
-            if timed.expires_at > now { continue; }
+            if timed.expires_at > client.now().timestamp_millis() { continue; }
             let banned = match client.get_group_member(&group_id, &target_id).await {
                 Ok(Some(member)) => {
                     let banned = crate::commands::vrchat_user_ban::is_banned_member(&member);
@@ -808,6 +865,8 @@ impl AuditPoller {
                         // was set; the current ban is not this timer's to lift.
                         tracing::info!(target_id, "Timed ban expired, but a newer ban is in place; leaving it and dropping the timer");
                         let _ = pending.remove_timed_ban(&target_id);
+                        let why = "Their timed ban is over, but they were banned again after it was given, so they stay banned. Unban them if that isn't right.";
+                        self.report_timed_ban(&client, &target_id, why).await;
                         continue;
                     }
                     banned
@@ -828,7 +887,7 @@ impl AuditPoller {
             // timer as it stands now.
             let current = pending.timed_bans().remove(&target_id);
             match current {
-                Some(current) if current.expires_at <= Utc::now().timestamp_millis() => {}
+                Some(current) if current.expires_at <= client.now().timestamp_millis() => {}
                 _ => continue,
             }
             // `false` means an unban of this person is already marked as
@@ -845,12 +904,21 @@ impl AuditPoller {
                 }
             };
             match client.unban_from_group(&group_id, &target_id).await {
-                Ok(_) => { let _ = pending.remove_timed_ban(&target_id); }
+                Ok(_) => {
+                    let _ = pending.remove_timed_ban(&target_id);
+                    self.unban_failures.lock().unwrap_or_else(|e| e.into_inner()).remove(&target_id);
+                }
                 Err(error) => {
                     if marked_here {
                         let _ = pending.take_pending("group.user.unban", &target_id);
                     }
                     tracing::warn!(%error, target_id, "Timed unban failed; will retry");
+                    // It is tried again at every check. One post is enough.
+                    let first = self.unban_failures.lock().unwrap_or_else(|e| e.into_inner()).insert(target_id.clone());
+                    if first {
+                        let why = format!("Their timed ban is over, but the unban failed: {error}. Celeste keeps trying.");
+                        self.report_timed_ban(&client, &target_id, &why).await;
+                    }
                 }
             }
         }
@@ -931,9 +999,10 @@ pub(crate) fn moderation_actor_line(
     let actor_id = if aux { metadata.aux_actor_id.as_deref() } else { entry_field("actorId") }.unwrap_or("unknown");
     let display = if aux { metadata.aux_actor_display_name.as_deref() } else { entry_field("actorDisplayName") }
         .unwrap_or(actor_id);
+    let display = crate::events::audit_emitter::escape_markdown(display);
     match snowflake {
         Some(snowflake) if ping => format!("<@{snowflake}>"),
-        Some(_) => display.to_string(),
+        Some(_) => display,
         None => format!(
             "Unknown Discord id for {} {display}\n(Use `/staff-list add` `vrchat-user`:*{actor_id}* `discord-user`:*<your Discord user>* to accomplish this)",
             if aux { "aux actor" } else { "actor" },
@@ -968,7 +1037,13 @@ pub(crate) fn moderation_aux_message(
     let ping = settings.is_some_and(|settings| pings_on(settings, event_type));
     let actor = moderation_actor_line(metadata, ping, snowflake.as_deref());
     let rest = moderation_aux_content(metadata, moderation_tags, pending_claimed);
-    if rest.is_empty() { actor } else { format!("{actor}\n{rest}") }
+    let message = if rest.is_empty() { actor } else { format!("{actor}\n{rest}") };
+    // Discord refuses a longer one whole, and with it the buttons a new
+    // event's thread needs. The rest of the room is for "REDACTED".
+    if message.chars().count() <= 1950 {
+        return message;
+    }
+    truncate(&message, 1949) + "…"
 }
 
 /// Consecutive failed polls before Celeste calls it an outage rather than a
@@ -1090,6 +1165,21 @@ fn window_label(from: DateTime<Utc>, to: DateTime<Utc>) -> String {
     }
 }
 
+/// Where to read on from: where the last read got to, but no further back
+/// than the catch-up limit.
+///
+/// Nor in the future. A PC whose clock was wrong for a while leaves a
+/// cursor there, and once the clock was put right every read asked for
+/// nothing until that date came round. A day back instead: entries already
+/// recorded are skipped.
+fn usable_cursor(stored: DateTime<Utc>, now: DateTime<Utc>, max_days: i64) -> DateTime<Utc> {
+    if stored > now + Duration::minutes(10) {
+        now - Duration::days(1)
+    } else {
+        stored.max(now - Duration::days(max_days))
+    }
+}
+
 fn query_window(cursor: DateTime<Utc>, now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>, DateTime<Utc>) {
     let from = cursor - Duration::minutes(OVERLAP_MINUTES);
     let maximum = from + Duration::hours(MAX_QUERY_HOURS);
@@ -1098,6 +1188,28 @@ fn query_window(cursor: DateTime<Utc>, now: DateTime<Utc>) -> (DateTime<Utc>, Da
     } else {
         (from, now, cursor)
     }
+}
+
+/// Whether `ban` is what a kick came with: the same moderator, the same
+/// person, within a minute. Another moderator's own kick is its own event,
+/// and may belong in another channel.
+fn is_ban_behind_kick(ban: &GroupAuditLogEntry, kick: &GroupAuditLogEntry) -> bool {
+    ban.event_type == "group.user.ban"
+        && kick.event_type == "group.instance.kick"
+        && ban.target_id == kick.target_id
+        && ban.actor_id == kick.actor_id
+        && (ban.created_at - kick.created_at).abs() <= Duration::seconds(60)
+}
+
+/// Moves a ban in front of the kick it came with, so that there is a thread
+/// for the kick to go in.
+fn bans_before_their_kicks(entries: Vec<GroupAuditLogEntry>) -> Vec<GroupAuditLogEntry> {
+    let mut ordered: Vec<GroupAuditLogEntry> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let kick = ordered.iter().position(|earlier| is_ban_behind_kick(&entry, earlier));
+        ordered.insert(kick.unwrap_or(ordered.len()), entry);
+    }
+    ordered
 }
 
 fn is_moderation(event_type: &str) -> bool {
@@ -1196,7 +1308,7 @@ fn launch_link(location: &str) -> String {
 
 fn extended_embed(title: &str, colour: u32) -> CreateEmbed {
     CreateEmbed::new()
-        .title(title)
+        .title(truncate(title, 256))
         .colour(Colour::new(colour))
         .footer(CreateEmbedFooter::new(format!(
             "{} {} ✧ Extended event",
@@ -1206,7 +1318,21 @@ fn extended_embed(title: &str, colour: u32) -> CreateEmbed {
         .timestamp(serenity::model::Timestamp::now())
 }
 
+/// When something happened, as Discord takes it. A year it can't write
+/// stops the post being sent at all, so one of those shows as now.
+fn discord_time(at: DateTime<Utc>) -> serenity::model::Timestamp {
+    use chrono::Datelike;
+    (0..=9999)
+        .contains(&at.year())
+        .then(|| serenity::model::Timestamp::from_unix_timestamp(at.timestamp()).ok())
+        .flatten()
+        .unwrap_or_else(serenity::model::Timestamp::now)
+}
+
 fn entry_embed(entry: &GroupAuditLogEntry, target: Option<&celeste_vrchat::models::User>) -> CreateEmbed {
+    // Pronouns are the player's own text, and a backtick in them ended the
+    // code span early, so the rest could be a link of its own.
+    use crate::events::audit_emitter::code_span;
     let mut embed = CreateEmbed::new()
         .colour(Colour::new(event_colour(&entry.event_type)))
         .title(event_title(&entry.event_type))
@@ -1222,7 +1348,7 @@ fn entry_embed(entry: &GroupAuditLogEntry, target: Option<&celeste_vrchat::model
                 .map(crate::events::audit_emitter::escape_markdown)
                 .unwrap_or_else(|| event_title(&entry.event_type)),
         )
-        .timestamp(serenity::model::Timestamp::from_unix_timestamp(entry.created_at.timestamp()).expect("chrono timestamp is in range"))
+        .timestamp(discord_time(entry.created_at))
         .footer(CreateEmbedFooter::new(format!(
             "{} {} \u{2727} {}",
             celeste_core::identity::APP_NAME,
@@ -1263,10 +1389,10 @@ fn entry_embed(entry: &GroupAuditLogEntry, target: Option<&celeste_vrchat::model
                 }
             }
             if let Some(status) = target.age_verification_status.as_deref() {
-                embed = embed.field("Age verification", format!("`{status}`"), false);
+                embed = embed.field("Age verification", code_span(status, 100), false);
             }
             if let Some(pronouns) = target.pronouns.as_deref().filter(|value| !value.trim().is_empty()) {
-                embed = embed.field("Pronouns", format!("`{pronouns}`"), false);
+                embed = embed.field("Pronouns", code_span(pronouns, 100), false);
             }
         } else {
             if let Some(target_id) = entry.target_id.as_deref() {
@@ -1353,7 +1479,7 @@ fn entry_embed(entry: &GroupAuditLogEntry, target: Option<&celeste_vrchat::model
                     if let Some(change) = change.as_object() {
                         let old = change.get("old").map(render_json_value).unwrap_or_else(|| "null".into());
                         let new = change.get("new").map(render_json_value).unwrap_or_else(|| "null".into());
-                        fields.push((format!("`{key}`"), format!("old: `{}`\nnew: `{}`", truncate(&old, 480), truncate(&new, 480))));
+                        fields.push((code_span(key, 200), format!("old: {}\nnew: {}", code_span(&old, 480), code_span(&new, 480))));
                     }
                 }
                 embed = push_data_fields(embed, fields);
@@ -1368,11 +1494,11 @@ fn entry_embed(entry: &GroupAuditLogEntry, target: Option<&celeste_vrchat::model
                     {
                         let old = change.get("old").map(render_json_value).unwrap_or_else(|| "null".into());
                         let new = change.get("new").map(render_json_value).unwrap_or_else(|| "null".into());
-                        format!("old: `{}`\nnew: `{}`", truncate(&old, 480), truncate(&new, 480))
+                        format!("old: {}\nnew: {}", code_span(&old, 480), code_span(&new, 480))
                     } else {
-                        format!("`{}`", truncate(&render_json_value(value), 960))
+                        code_span(&render_json_value(value), 960)
                     };
-                    fields.push((format!("`{key}`"), rendered));
+                    fields.push((code_span(key, 200), rendered));
                 }
                 embed = push_data_fields(embed, fields);
             }
@@ -1495,6 +1621,65 @@ fn truncate(value: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
 
+    fn action(id: &str, what: &str, who: (&str, &str), second: i64) -> GroupAuditLogEntry {
+        GroupAuditLogEntry {
+            id: id.to_string(),
+            event_type: what.to_string(),
+            actor_id: Some(who.0.to_string()),
+            target_id: Some(who.1.to_string()),
+            created_at: DateTime::from_timestamp(1_800_000_000 + second, 0).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_kick_goes_behind_the_ban_it_came_with() {
+        let (kick, ban) = ("group.instance.kick", "group.user.ban");
+        let entries = vec![
+            action("other-moderator", kick, ("m2", "t"), 0),
+            action("kick", kick, ("m1", "t"), 1),
+            action("other-player", kick, ("m1", "u"), 2),
+            action("ban", ban, ("m1", "t"), 3),
+            action("later", kick, ("m1", "t"), 90),
+        ];
+        let ids = |entries: &[GroupAuditLogEntry]| entries.iter().map(|entry| entry.id.clone()).collect::<Vec<_>>();
+        let ordered = bans_before_their_kicks(entries);
+        assert_eq!(ids(&ordered), ["other-moderator", "ban", "kick", "other-player", "later"]);
+        let of = |id: &str| ordered.iter().find(|entry| entry.id == id).unwrap();
+        assert!(is_ban_behind_kick(of("ban"), of("kick")));
+        for unrelated in ["other-moderator", "other-player", "later", "ban"] {
+            assert!(!is_ban_behind_kick(of("ban"), of(unrelated)), "{unrelated}");
+        }
+    }
+
+    /// A player's own text must stay text. Pronouns with a backtick in them
+    /// left the code span, and `[words](address)` after it was a link.
+    #[test]
+    fn a_players_text_cannot_become_a_link_in_an_event_post() {
+        let sneaky = "a`[Ban](https://evil.example)`b";
+        let entry: GroupAuditLogEntry = serde_json::from_value(serde_json::json!({
+            "id": "gaud_1", "created_at": "2026-12-22T10:00:00Z", "eventType": "group.user.ban",
+            "groupId": "grp_1", "targetId": "usr_1", "description": sneaky,
+            "data": { "note": sneaky, "changed": { "old": sneaky, "new": sneaky }, sneaky: 1 },
+        }))
+        .unwrap();
+        let target: celeste_vrchat::models::User = serde_json::from_value(serde_json::json!({
+            "id": "usr_1", "displayName": "x", "pronouns": sneaky, "ageVerificationStatus": sneaky,
+        }))
+        .unwrap();
+        let embed = serde_json::to_value(entry_embed(&entry, Some(&target))).unwrap();
+        for field in embed["fields"].as_array().unwrap() {
+            for text in [&field["name"], &field["value"]] {
+                let text = text.as_str().unwrap();
+                for line in text.lines().filter(|line| line.contains("evil")) {
+                    assert_eq!(line.matches('`').count(), 2, "{line}");
+                }
+            }
+        }
+        assert!(!embed["description"].as_str().unwrap().contains("](http"));
+        assert_eq!(crate::events::audit_emitter::code_block("a```\n[x](y)"), "aˋˋˋ\n[x](y)");
+    }
+
     #[test]
     fn a_consumed_pending_ban_is_never_labelled_unclaimed() {
         // Java sets `contentExtra = ""` the moment `pollBanInfo` returns a
@@ -1580,6 +1765,22 @@ mod tests {
         assert!(worth_holding(std::time::Duration::ZERO));
         assert!(worth_holding(GIVE_UP_AFTER - std::time::Duration::from_secs(1)));
         assert!(!worth_holding(GIVE_UP_AFTER));
+    }
+
+    #[test]
+    fn a_cursor_from_a_wrong_clock_is_not_waited_for() {
+        let now: DateTime<Utc> = "2026-12-22T12:00:00Z".parse().unwrap();
+        let hours = |n| now + Duration::hours(n);
+        assert_eq!(usable_cursor(hours(9000), now, 14), hours(-24));
+        assert_eq!(usable_cursor(hours(-3), now, 14), hours(-3));
+        assert_eq!(usable_cursor(hours(-9000), now, 14), hours(-24 * 14));
+    }
+
+    #[test]
+    fn a_date_discord_cannot_write_does_not_stop_the_post() {
+        let shown = |text: &str| serde_json::to_string(&discord_time(text.parse().unwrap()));
+        assert_eq!(shown("2026-12-22T10:00:00Z").unwrap(), "\"2026-12-22T10:00:00Z\"");
+        assert!(shown("+262142-12-31T23:59:59Z").is_ok());
     }
 
     #[test]

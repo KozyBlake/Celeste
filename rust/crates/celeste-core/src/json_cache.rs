@@ -5,10 +5,8 @@
 //! Layout on disk (unchanged from Java): `<caches_root>/<kind>/<id>.json`
 //! for each cached value, plus `<caches_root>/<kind>/known_404s.json` for
 //! the 404 set. The Java version resolved `caches_root` from the
-//! `Scarlet.dir` static; that data-dir resolution logic isn't ported yet
-//! (see PORTING.md), so this takes `caches_root` as an explicit constructor
-//! argument instead of reaching for a global — the caller (eventually
-//! `celeste_core::paths`) decides where that lives.
+//! `Scarlet.dir` static; this takes it as an explicit constructor argument
+//! instead of reaching for a global, and the caller decides where that is.
 //!
 //! ## Locking, ported faithfully
 //!
@@ -74,6 +72,15 @@ pub(crate) fn is_plain_file_name(id: &str) -> bool {
         && !id.contains(['/', '\\', ':'])
         && !id.chars().any(char::is_control)
         && !RESERVED.iter().any(|name| stem.eq_ignore_ascii_case(name))
+}
+
+/// Whether something saved at `modified` answers a request for nothing older
+/// than `min_epoch`. Saved in the future means the clock was wrong then, which
+/// says nothing about its age, so it only will where any age does.
+fn is_recent(modified: i64, min_epoch: i64) -> bool {
+    const SLACK: i64 = 60 * 1000;
+    min_epoch == ALWAYS_PREFER_CACHED
+        || (modified >= min_epoch && modified <= chrono::Utc::now().timestamp_millis() + SLACK)
 }
 
 #[derive(Clone)]
@@ -239,7 +246,7 @@ where
         let mut entry = entries.pop(id);
         match &entry {
             None => entry = self.load_entry(id, min_epoch),
-            Some(e) if e.modified >= min_epoch => {
+            Some(e) if is_recent(e.modified, min_epoch) => {
                 let fresh = e.clone();
                 entries.put(id.to_string(), fresh.clone());
                 return Some(fresh);
@@ -322,7 +329,7 @@ where
                 return None;
             }
         };
-        if modified < min_epoch {
+        if !is_recent(modified, min_epoch) {
             return None;
         }
         let contents = match std::fs::read_to_string(&file) {
@@ -379,6 +386,17 @@ mod tests {
         for bad in ["", ".", "..", "a/b", "a\\b", "usr_x:stream", "CON", "nul", "COM1.json", "a\nb"] {
             assert!(!is_plain_file_name(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_record_saved_in_the_future_is_not_fresh_for_ever() {
+        let now = chrono::Utc::now().timestamp_millis();
+        let day = 24 * 60 * 60 * 1000;
+        assert!(is_recent(now, now - day));
+        assert!(!is_recent(now - 2 * day, now - day));
+        assert!(!is_recent(now + 400 * day, now - day));
+        assert!(is_recent(now + 400 * day, ALWAYS_PREFER_CACHED));
+        assert!(!is_recent(now, ALWAYS_FETCH));
     }
 
     /// Guards the deliberate deviation documented in `get_entry_impl`: an

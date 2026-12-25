@@ -1,8 +1,8 @@
 //! Command registration and dispatch. Port target: `DCommands`/`DInteractions`
 //! (JDA-specific slash-command plumbing in `net.sybyline.scarlet.server.discord`)
-//! and the command bodies in `ScarletDiscordCommands.java` (5,765 lines —
-//! ported incrementally, one command at a time, not all at once; see
-//! PORTING.md for the running inventory of what's real vs. not started).
+//! and the command bodies in `ScarletDiscordCommands.java`. The commands left
+//! out on purpose are listed in the tests below, which name any other that is
+//! missing.
 //!
 //! The Rust port resolves VRChat autocomplete choices live. Java's
 //! button-based paginated embeds are represented as multiple plain Discord
@@ -146,6 +146,20 @@ pub(crate) async fn send_pages(
             .await?;
     }
     Ok(())
+}
+
+/// The signed-in VRChat client, if there is one.
+pub(crate) async fn vrchat_client(ctx: &Context) -> Option<std::sync::Arc<celeste_vrchat::client::VrChatClient>> {
+    let slot = ctx.data.read().await.get::<crate::data::VrChatClientKey>().cloned()?;
+    let client = slot.read().await.clone();
+    client
+}
+
+/// The name to list something watched under: what VRChat calls it now, or
+/// called it when it was last seen.
+pub(crate) fn list_name(known: Option<Option<String>>, last_seen: Option<&str>) -> String {
+    let name = known.flatten().or_else(|| last_seen.map(str::to_string)).filter(|name| !name.trim().is_empty());
+    name.map_or_else(|| "*(name unknown)*".to_string(), |name| crate::events::audit_emitter::escape_markdown(&name))
 }
 
 /// [`send_pages`], but only for whoever ran the command.
@@ -299,10 +313,6 @@ pub(crate) async fn watched_remove_menu(
         .components(rows).ephemeral(true)).await.map(|_| ())
 }
 
-/// Registers every ported slash command as a global command. Global
-/// registration can take up to an hour to propagate on Discord's side;
-/// swap to per-guild registration during development if faster iteration
-/// is needed (not done here to keep this skeleton simple).
 /// Removes any guild-scoped copies of Celeste's commands from the
 /// configured guild.
 ///
@@ -320,7 +330,7 @@ pub async fn clear_stale_guild_commands(ctx: &Context) {
         drop(data);
         celeste_core::settings::registry::registry_string_encrypted(settings.encrypted.clone(), "discord.guild_id")
             .get_or_null()
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .and_then(crate::data::snowflake)
             .map(serenity::model::id::GuildId::new)
     };
     let Some(guild_id) = guild_id else { return };
@@ -384,7 +394,6 @@ pub fn all_commands() -> Vec<serenity::builder::CreateCommand> {
         set_event_channel::register(set_event_channel::RouteKind::SecretExtended),
         set_tts_voice::register(),
         set_voice_channel::register(),
-        server_config::register_channel(server_config::ChannelSetting::Training),
         server_config::register_channel(server_config::ChannelSetting::OpsAlert),
         server_config::register_channel(server_config::ChannelSetting::ActionLog),
         server_config::register_account_age(),
@@ -464,6 +473,10 @@ pub fn message_command_names() -> Vec<String> {
     names
 }
 
+/// Registers every ported slash command as a global command. Global
+/// registration can take up to an hour to propagate on Discord's side;
+/// swap to per-guild registration during development if faster iteration
+/// is needed (not done here to keep this skeleton simple).
 pub async fn register_global_commands(ctx: &Context) {
     if let Err(err) = register_global_commands_http(&ctx.http).await {
         tracing::error!("Failed to register global slash commands: {}", err);
@@ -526,7 +539,6 @@ pub async fn dispatch(ctx: &Context, command: &CommandInteraction) {
         set_voice_channel::NAME => set_voice_channel::run(ctx, command).await,
         aux_webhooks::NAME => aux_webhooks::run(ctx, command).await,
         aux_webhooks::ASSIGN_NAME => aux_webhooks::run_assignment(ctx, command).await,
-        server_config::TRAINING_NAME => server_config::run_channel(ctx, command, server_config::ChannelSetting::Training).await,
         server_config::OPS_ALERT_NAME => server_config::run_channel(ctx, command, server_config::ChannelSetting::OpsAlert).await,
         server_config::ACTION_LOG_NAME => server_config::run_channel(ctx, command, server_config::ChannelSetting::ActionLog).await,
         server_config::ACCOUNT_AGE_NAME => server_config::run_account_age(ctx, command).await,
@@ -614,12 +626,6 @@ pub(crate) struct ModerationContext {
     pub actor_id: Option<String>,
 }
 
-/// Resolves the shared VRChat client and the configured group id, with no
-/// actor/permission check — for commands like `add-role`/`remove-role`
-/// whose Java originals (`VrchatGroups.addRole`/`removeRole`) don't call
-/// `checkMemberHasVRChatPermission` either, relying solely on Discord's own
-/// per-command permission settings (`@DefaultPerms`). Faithfully porting
-/// "no extra in-code gate" means not inventing one here.
 /// Port of `ScarletDiscordJDA.checkMemberHasVRChatPermission(GroupPermissions, Member)`:
 /// resolve the member's linked VRChat id and ask the group whether that user
 /// holds the permission. A null permission is a pass in Java; an unlinked
@@ -664,6 +670,12 @@ pub(crate) async fn member_has_celeste_permission(
     }
 }
 
+/// Resolves the shared VRChat client and the configured group id, with no
+/// actor/permission check — for commands like `add-role`/`remove-role`
+/// whose Java originals (`VrchatGroups.addRole`/`removeRole`) don't call
+/// `checkMemberHasVRChatPermission` either, relying solely on Discord's own
+/// per-command permission settings (`@DefaultPerms`). Faithfully porting
+/// "no extra in-code gate" means not inventing one here.
 pub(crate) async fn vrchat_context(ctx: &Context) -> Result<ModerationContext, String> {
     let settings = {
         ctx.data
@@ -1105,8 +1117,8 @@ mod command_surface_tests {
     }
 
     /// Java commands this port deliberately does not have, each tied to a
-    /// subsystem that is out of scope (see PORTING.md's scope section). Any
-    /// *other* missing command is a gap, and the test below names it.
+    /// part of Scarlet that Celeste doesn't have. Any *other* missing
+    /// command is a gap, and the test below names it.
     const DELIBERATELY_ABSENT: &[&str] = &[
         // Report templates.
         "config-set report-template download-report-template",
@@ -1116,6 +1128,8 @@ mod command_surface_tests {
         "config-set report-template view-report-template-format",
         // Evidence submission.
         "submit-evidence",
+        // Training mode.
+        "set-training-channel",
         // Scheduling / calendar events, in full.
         "schedule add",
         "schedule cancel",

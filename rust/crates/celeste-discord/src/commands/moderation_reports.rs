@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serenity::builder::{
     CreateCommand, CreateCommandOption, CreateEmbed, CreateInteractionResponseFollowup,
     CreateMessage, CreateThread,
@@ -11,7 +11,13 @@ use serenity::client::Context;
 use serenity::model::application::{CommandInteraction, CommandOptionType, ResolvedValue};
 use serenity::model::channel::AutoArchiveDuration;
 
-use celeste_vrchat::client::GroupAuditLogFilter;
+use celeste_core::data::CelesteData;
+use celeste_core::settings::Settings;
+use celeste_core::staff_list::StaffList;
+use celeste_vrchat::client::{GroupAuditLogFilter, VrChatClient};
+use serenity::http::Http;
+use serenity::model::channel::Message;
+use serenity::model::id::ChannelId;
 
 use crate::data::{CelesteDataKey, SecretStaffListKey, SettingsKey, StaffListKey};
 
@@ -40,7 +46,40 @@ pub fn register_outstanding() -> CreateCommand {
         .add_option(hours_option())
 }
 
-fn hours_back(command: &CommandInteraction) -> i64 {
+/// What both reports are made from, for a command and for the clock alike.
+pub(crate) struct Sources {
+    pub client: std::sync::Arc<VrChatClient>,
+    pub group_id: String,
+    pub data: std::sync::Arc<CelesteData>,
+    pub settings: std::sync::Arc<Settings>,
+    pub staff: std::sync::Arc<StaffList>,
+    pub secret_staff: std::sync::Arc<StaffList>,
+}
+
+impl Sources {
+    async fn of(ctx: &Context) -> Result<Self, String> {
+        let context = super::vrchat_context(ctx).await?;
+        let shared = ctx.data.read().await;
+        let stores = (
+            shared.get::<CelesteDataKey>().cloned(),
+            shared.get::<SettingsKey>().cloned(),
+            shared.get::<StaffListKey>().cloned(),
+            shared.get::<SecretStaffListKey>().cloned(),
+        );
+        let (Some(data), Some(settings), Some(staff), Some(secret_staff)) = stores else {
+            return Err("Celeste moderation data is unavailable.".to_string());
+        };
+        Ok(Sources { client: context.client, group_id: context.group_id, data, settings, staff, secret_staff })
+    }
+}
+
+/// A report ready to post: its header, and the pages that follow it.
+pub(crate) struct Report {
+    pub header: CreateEmbed,
+    pub pages: Vec<String>,
+}
+
+fn hours_back(command: &CommandInteraction) -> Option<i64> {
     command
         .data
         .options()
@@ -50,59 +89,40 @@ fn hours_back(command: &CommandInteraction) -> i64 {
             ResolvedValue::Integer(value) => Some(value),
             _ => None,
         })
-        .unwrap_or(24)
 }
 
 pub async fn run_summary(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
     super::defer(ctx, command).await?;
-    let context = match super::vrchat_context(ctx).await {
-        Ok(context) => context,
+    let sources = match Sources::of(ctx).await {
+        Ok(sources) => sources,
         Err(message) => return super::reply_ephemeral(ctx, command, &message).await,
     };
-    let shared = ctx.data.read().await;
-    let celeste_data = shared.get::<CelesteDataKey>().cloned();
-    let staff_list = shared.get::<StaffListKey>().cloned();
-    let settings = shared.get::<SettingsKey>().cloned();
-    drop(shared);
-    let (Some(celeste_data), Some(staff_list)) = (celeste_data, staff_list) else {
-        return super::reply_ephemeral(ctx, command, "Celeste moderation data is unavailable.")
-            .await;
+    let end = sources.client.now();
+    let Report { header, pages } = match summary(&sources, end - Duration::hours(hours_back(command).unwrap_or(24)), end).await {
+        Ok(report) => report,
+        Err(message) => return super::reply_ephemeral(ctx, command, &message).await,
     };
+    super::publish(ctx, command).await;
+    command.create_followup(&ctx.http, CreateInteractionResponseFollowup::new().embed(header)).await?;
+    for page in pages {
+        let embed = CreateEmbed::new().description(page);
+        command.create_followup(&ctx.http, CreateInteractionResponseFollowup::new().embed(embed)).await?;
+    }
+    Ok(())
+}
 
-    let end = Utc::now();
-    let start = end - Duration::hours(hours_back(command));
-    let entries = match context
-        .client
-        .query_group_audit_logs(
-            &context.group_id,
-            &GroupAuditLogFilter::between(start, end).of_types(
-                "group.instance.kick,group.instance.warn,group.user.ban,group.invite.create",
-            ),
-        )
-        .await
-    {
-        Ok(entries) => entries,
-        Err(_) => {
-            let embed = report_header(
-                "Moderation Summary",
-                start.timestamp(),
-                end.timestamp(),
-                0x7f7fff,
-            )
-            .description(format!(
-                "Spanning <t:{}:f> through <t:{}:f>\nFailed to generate mod summary: could not query audit events",
-                start.timestamp(), end.timestamp()
-            ));
-            super::publish(ctx, command).await;
-            command
-                .create_followup(
-                    &ctx.http,
-                    CreateInteractionResponseFollowup::new().embed(embed),
-                )
-                .await?;
-            return Ok(());
-        }
+/// What the group's moderators did between `start` and `end`, or why that
+/// can't be told. Never half of it: a part that couldn't be read would be
+/// zeros, which look like a quiet day.
+pub(crate) async fn summary(sources: &Sources, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<Report, String> {
+    let Sources { client, group_id, data: celeste_data, settings, staff: staff_list, .. } = sources;
+    let read = |types: &'static str| async move {
+        client
+            .query_group_audit_logs(group_id, &GroupAuditLogFilter::between(start, end).of_types(types))
+            .await
+            .map_err(|error| format!("Could not read the group's audit log: {error}"))
     };
+    let entries = read("group.instance.kick,group.instance.warn,group.user.ban,group.invite.create").await?;
 
     let mut actions: HashMap<String, [u64; 4]> = HashMap::new();
     let mut display_names = HashMap::new();
@@ -131,16 +151,7 @@ pub async fn run_summary(ctx: &Context, command: &CommandInteraction) -> serenit
         }
     }
 
-    let membership_entries = context
-        .client
-        .query_group_audit_logs(
-            &context.group_id,
-            &GroupAuditLogFilter::between(start, end).of_types(
-                "group.member.join,group.member.leave,group.member.remove,group.invite.create",
-            ),
-        )
-        .await
-        .unwrap_or_default();
+    let membership_entries = read("group.member.join,group.member.leave,group.member.remove,group.invite.create").await?;
     let mut membership = [0u64; 4];
     for entry in membership_entries {
         match entry.event_type.as_str() {
@@ -179,9 +190,7 @@ pub async fn run_summary(ctx: &Context, command: &CommandInteraction) -> serenit
         lines.push(format!("### Successful Votes-to-Kick: {votes_to_kick}"));
     }
     lines.push("### Staff moderation (warns/kicks/bans/invites/joins)".to_string());
-    let only_activity = settings
-        .as_ref()
-        .is_some_and(|settings| settings.moderation_summary_only_activity.get());
+    let only_activity = settings.moderation_summary_only_activity.get();
     let mut skipped = 0usize;
     let mut totals = [0u64; 5];
     for staff_id in staff_list.get_ids() {
@@ -197,16 +206,16 @@ pub async fn run_summary(ctx: &Context, command: &CommandInteraction) -> serenit
         }
         let display_name = match display_names.get(&staff_id) {
             Some(name) => name.clone(),
-            None => context
-                .client
-                .get_user(&staff_id)
+            None => client
+                .get_user_cached(&staff_id, celeste_vrchat::entity_cache::within_1_day())
                 .await
                 .ok()
                 .and_then(|user| user.display_name)
                 .unwrap_or_else(|| staff_id.clone()),
         };
         lines.push(format!(
-            "[{display_name}](https://vrchat.com/home/user/{staff_id}): {} / {} / {} / {} / {}",
+            "[{}](https://vrchat.com/home/user/{staff_id}): {} / {} / {} / {} / {}",
+            crate::events::audit_emitter::escape_markdown(&display_name),
             counts[0], counts[1], counts[2], counts[3], counts[4]
         ));
     }
@@ -218,73 +227,49 @@ pub async fn run_summary(ctx: &Context, command: &CommandInteraction) -> serenit
         totals[0], totals[1], totals[2], totals[3], totals[4]
     ));
 
-    super::publish(ctx, command).await;
-    command
-        .create_followup(
-            &ctx.http,
-            CreateInteractionResponseFollowup::new().embed(report_header(
-                "Moderation Summary",
-                start.timestamp(),
-                end.timestamp(),
-                0x7f7fff,
-            )),
-        )
-        .await?;
-    for page in super::paginate_on_lines(&lines.join("\n"), 4096) {
-        command
-            .create_followup(
-                &ctx.http,
-                CreateInteractionResponseFollowup::new()
-                    .embed(CreateEmbed::new().description(page)),
-            )
-            .await?;
-    }
-    Ok(())
+    let header = report_header("Moderation Summary", start.timestamp(), end.timestamp(), 0x7f7fff);
+    Ok(Report { header, pages: super::paginate_on_lines(&lines.join("\n"), 4096) })
 }
 
 pub async fn run_outstanding(ctx: &Context, command: &CommandInteraction) -> serenity::Result<()> {
     super::defer(ctx, command).await?;
-    let context = match super::vrchat_context(ctx).await {
-        Ok(context) => context,
+    let sources = match Sources::of(ctx).await {
+        Ok(sources) => sources,
         Err(message) => return super::reply_ephemeral(ctx, command, &message).await,
     };
-    let shared = ctx.data.read().await;
-    let celeste_data = shared.get::<CelesteDataKey>().cloned();
-    let secret_staff = shared.get::<SecretStaffListKey>().cloned();
-    let settings = shared.get::<SettingsKey>().cloned();
-    drop(shared);
-    let (Some(celeste_data), Some(secret_staff), Some(settings)) =
-        (celeste_data, secret_staff, settings)
-    else {
-        return super::reply_ephemeral(ctx, command, "Celeste moderation data is unavailable.")
-            .await;
+    let end = sources.client.now();
+    let start = end - hours_back(command).map_or_else(|| outstanding_period(&sources.settings), Duration::hours);
+    let Report { header, pages } = match outstanding(&sources, start, end).await {
+        Ok(report) => report,
+        Err(message) => return super::reply_ephemeral(ctx, command, &message).await,
     };
+    super::publish(ctx, command).await;
+    let header = command.create_followup(&ctx.http, CreateInteractionResponseFollowup::new().embed(header)).await?;
+    post_outstanding_pages(&ctx.http, &header, pages, end).await
+}
 
-    let watched = outstanding_types(&settings);
+/// How far back outstanding events are looked for when nobody says.
+pub(crate) fn outstanding_period(settings: &Settings) -> Duration {
+    Duration::days(i64::from(settings.outstanding_period_days.get()))
+}
+
+/// The moderation events between `start` and `end` that still have neither
+/// tags nor a description, by moderator, or why there is no report.
+pub(crate) async fn outstanding(
+    sources: &Sources,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<Report, String> {
+    let Sources { client, group_id, data: celeste_data, settings, secret_staff, .. } = sources;
+    let watched = outstanding_types(settings);
     if watched.is_empty() {
-        return super::reply_ephemeral(ctx, command, "No moderation events watched").await;
+        return Err("No moderation events watched".to_string());
     }
-    let end = Utc::now();
-    let start = end - Duration::hours(hours_back(command));
     let event_types = watched.join(",");
-    let entries = match context
-        .client
-        .query_group_audit_logs(
-            &context.group_id,
-            &GroupAuditLogFilter::between(start, end).of_types(&event_types),
-        )
+    let entries = client
+        .query_group_audit_logs(group_id, &GroupAuditLogFilter::between(start, end).of_types(&event_types))
         .await
-    {
-        Ok(entries) => entries,
-        Err(err) => {
-            return super::reply_ephemeral(
-                ctx,
-                command,
-                &format!("Could not query outstanding moderation events: {err}"),
-            )
-            .await;
-        }
-    };
+        .map_err(|err| format!("Could not query outstanding moderation events: {err}"))?;
 
     let mut grouped: HashMap<String, (String, Vec<(String, String)>)> = HashMap::new();
     for entry in entries {
@@ -328,7 +313,7 @@ pub async fn run_outstanding(ctx: &Context, command: &CommandInteraction) -> ser
         let url = meta
             .some_url()
             .or_else(|| meta.channel_url())
-            .unwrap_or_else(|| format!("https://vrchat.com/home/group/{}", context.group_id));
+            .unwrap_or_else(|| format!("https://vrchat.com/home/group/{group_id}"));
         grouped
             .entry(actor_id)
             .or_insert_with(|| (actor_name, Vec::new()))
@@ -336,58 +321,68 @@ pub async fn run_outstanding(ctx: &Context, command: &CommandInteraction) -> ser
             .push((description, url));
     }
 
-    super::publish(ctx, command).await;
-    let header = command
-        .create_followup(
-            &ctx.http,
-            CreateInteractionResponseFollowup::new().embed(report_header(
-                "Outstanding Moderation",
-                start.timestamp(),
-                end.timestamp(),
-                0xff7f00,
-            )),
-        )
-        .await?;
-    if grouped.is_empty() {
-        return Ok(());
-    }
-    let thread = command
-        .channel_id
-        .create_thread_from_message(
-            &ctx.http,
-            header.id,
-            CreateThread::new(format!(
-                "Outstanding Moderation as of {}",
-                end.format("%Y-%m-%d %H:%M UTC")
-            ))
-            .auto_archive_duration(AutoArchiveDuration::OneWeek),
-        )
-        .await
-        .ok();
-    let destination = thread.map(|thread| thread.id).unwrap_or(command.channel_id);
     let mut actors: Vec<_> = grouped.into_iter().collect();
     actors.sort_by(|left, right| left.1 .0.cmp(&right.1 .0));
+    let mut pages = Vec::new();
     for (actor_id, (actor_name, entries)) in actors {
         let mut lines = Vec::new();
         match celeste_data.user_metadata_get_snowflake(&actor_id) {
             Some(snowflake) => lines.push(format!("<@{snowflake}>:")),
             None => lines.push(format!(
-                "Unknown Discord id for [{actor_name}](<https://vrchat.com/home/user/{actor_id}>)"
+                "Unknown Discord id for [{}](<https://vrchat.com/home/user/{actor_id}>)",
+                crate::events::audit_emitter::escape_markdown(&actor_name)
             )),
         }
         for (description, url) in entries {
-            lines.push(format!("[Tags, Description](<{url}>): {description}"));
+            lines.push(format!("[Tags, Description](<{url}>): {}", crate::events::audit_emitter::escape_markdown(&description)));
         }
-        for page in super::paginate_on_lines(&lines.join("\n"), 2000) {
-            destination
-                .send_message(&ctx.http, CreateMessage::new().content(page))
-                .await?;
-        }
+        pages.extend(super::paginate_on_lines(&lines.join("\n"), 2000));
+    }
+    let header = report_header("Outstanding Moderation", start.timestamp(), end.timestamp(), 0xff7f00);
+    Ok(Report { header, pages })
+}
+
+/// Posts the pages in a thread of the header, or below it where a thread
+/// can't be made.
+pub(crate) async fn post_outstanding_pages(
+    http: &Http,
+    header: &Message,
+    pages: Vec<String>,
+    end: DateTime<Utc>,
+) -> serenity::Result<()> {
+    if pages.is_empty() {
+        return Ok(());
+    }
+    let name = format!("Outstanding Moderation as of {}", end.format("%Y-%m-%d %H:%M UTC"));
+    let thread = header
+        .channel_id
+        .create_thread_from_message(
+            http,
+            header.id,
+            CreateThread::new(name).auto_archive_duration(AutoArchiveDuration::OneWeek),
+        )
+        .await;
+    let destination = thread.map_or(header.channel_id, |thread| thread.id);
+    for page in pages {
+        destination.send_message(http, CreateMessage::new().content(page)).await?;
     }
     Ok(())
 }
 
-fn outstanding_types(settings: &celeste_core::settings::Settings) -> Vec<&'static str> {
+/// Posts the pages of a summary below its header, for the clock.
+pub(crate) async fn post_summary_pages(http: &Http, channel: ChannelId, pages: Vec<String>) -> serenity::Result<()> {
+    for page in pages {
+        channel.send_message(http, CreateMessage::new().embed(CreateEmbed::new().description(page))).await?;
+    }
+    Ok(())
+}
+
+/// Whether no event is chosen that could be outstanding.
+pub(crate) fn nothing_watched(settings: &Settings) -> bool {
+    outstanding_types(settings).is_empty()
+}
+
+fn outstanding_types(settings: &Settings) -> Vec<&'static str> {
     let mut types = Vec::new();
     if settings.ping_on_outstanding_moderation_instance_warn.get() {
         types.push("group.instance.warn");

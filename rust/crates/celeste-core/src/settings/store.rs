@@ -45,45 +45,36 @@ impl SettingsStore {
     }
 
     fn load(&self) -> Map<String, Value> {
-        if self.path.exists() {
-            match std::fs::read_to_string(&self.path) {
-                Ok(contents) => match serde_json::from_str::<Value>(&contents) {
-                    Ok(Value::Object(map)) if !map.is_empty() => return map,
-                    Ok(_) => {} // empty/null/non-object: fall through to backup recovery
-                    Err(err) => {
-                        tracing::error!("Exception loading settings: {}", err);
-                    }
-                },
-                Err(err) => {
-                    tracing::error!("Exception loading settings: {}", err);
-                }
-            }
-            if let Some(recovered) = self.load_newest_good_backup() {
-                return recovered;
-            }
+        if !self.path.exists() {
+            return Map::new();
         }
-        Map::new()
+        match Self::read(&self.path) {
+            Ok(Some(map)) => return map,
+            Ok(None) => {} // empty/null/non-object: fall through to backup recovery
+            Err(err) => tracing::error!("Exception loading settings: {err}"),
+        }
+        self.load_newest_good_backup().unwrap_or_default()
+    }
+
+    fn read(path: &std::path::Path) -> anyhow::Result<Option<Map<String, Value>>> {
+        let bytes = std::fs::read(path)?;
+        let text = crate::file_backups::plain_text(&bytes).ok_or_else(|| anyhow::anyhow!("it is not text"))?;
+        Ok(match serde_json::from_str(text)? {
+            Value::Object(map) if !map.is_empty() => Some(map),
+            _ => None,
+        })
     }
 
     fn load_newest_good_backup(&self) -> Option<Map<String, Value>> {
-        for backup in crate::file_backups::backups_newest_first(&self.path) {
-            match std::fs::read_to_string(&backup) {
-                Ok(contents) => match serde_json::from_str::<Value>(&contents) {
-                    Ok(Value::Object(map)) if !map.is_empty() => {
-                        tracing::warn!(
-                            "settings.json was empty or corrupt (likely an unclean shutdown); \
-                             recovered {} setting(s) from backup {}",
-                            map.len(),
-                            backup.display()
-                        );
-                        return Some(map);
-                    }
-                    _ => continue,
-                },
-                Err(_) => continue,
-            }
-        }
-        None
+        crate::file_backups::backups_newest_first(&self.path).into_iter().find_map(|backup| {
+            let map = Self::read(&backup).ok()??;
+            tracing::warn!(
+                "settings.json was empty or corrupt (likely an unclean shutdown); recovered {} setting(s) from backup {}",
+                map.len(),
+                backup.display()
+            );
+            Some(map)
+        })
     }
 
     pub fn save(&self) {
@@ -227,6 +218,15 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         let store2 = SettingsStore::new(path);
         assert_eq!(store2.get_string("a"), Some("1".to_string()));
+    }
+
+    /// Notepad and some other Windows editors mark the start of the file.
+    #[test]
+    fn settings_saved_by_a_windows_editor_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "\u{feff}{\"a\": \"1\"}").unwrap();
+        assert_eq!(SettingsStore::new(path).get_string("a").as_deref(), Some("1"));
     }
 
     #[test]

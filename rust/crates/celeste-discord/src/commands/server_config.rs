@@ -11,15 +11,15 @@ use serenity::model::permissions::Permissions;
 
 use crate::data::{DiscordConfigKey, SettingsKey};
 
-pub const TRAINING_NAME: &str = "set-training-channel";
 pub const OPS_ALERT_NAME: &str = "set-ops-alert-channel";
 pub const ACTION_LOG_NAME: &str = "set-discord-action-log-channel";
 pub const ACCOUNT_AGE_NAME: &str = "set-discord-account-age-alert";
+/// Where the threshold is kept, in minutes.
+pub const ACCOUNT_AGE_FIELD: &str = "discordAccountAgeAlertMinutes";
 pub const AUTO_INVITE_NAME: &str = "set-verification-auto-invite";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ChannelSetting {
-    Training,
     OpsAlert,
     ActionLog,
 }
@@ -27,21 +27,18 @@ pub enum ChannelSetting {
 impl ChannelSetting {
     fn name(self) -> &'static str {
         match self {
-            Self::Training => TRAINING_NAME,
             Self::OpsAlert => OPS_ALERT_NAME,
             Self::ActionLog => ACTION_LOG_NAME,
         }
     }
     fn description(self) -> &'static str {
         match self {
-            Self::Training => "Set the channel that receives simulated training events",
             Self::OpsAlert => "Set the channel that receives Celeste health alerts",
             Self::ActionLog => "Set the channel used for Celeste moderation action logs",
         }
     }
     fn field(self) -> &'static str {
         match self {
-            Self::Training => "trainingChannelSf",
             Self::OpsAlert => "opsAlertChannelSf",
             Self::ActionLog => "discordActionLogChannelSf",
         }
@@ -132,13 +129,6 @@ pub async fn run_channel(
         }
     }
     let message = match (setting, selected) {
-        (ChannelSetting::Training, Some(channel)) => format!(
-            "Simulated [TRAINING] events will be sent to <#{}>.",
-            channel.id
-        ),
-        (ChannelSetting::Training, None) => {
-            "Training channel removed. Simulated events will no longer be posted to Discord.".into()
-        }
         (ChannelSetting::OpsAlert, Some(channel)) => {
             format!("Celeste health alerts will be sent to <#{}>.", channel.id)
         }
@@ -209,7 +199,7 @@ pub async fn run_account_age(ctx: &Context, command: &CommandInteraction) -> ser
     let Some(config) = config else {
         return super::reply_ephemeral(ctx, command, "Discord configuration is unavailable.").await;
     };
-    if let Err(err) = config.set_json("discordAccountAgeAlertMinutes", serde_json::json!(minutes)) {
+    if let Err(err) = config.set_json(ACCOUNT_AGE_FIELD, serde_json::json!(minutes)) {
         return super::reply_ephemeral(
             ctx,
             command,
@@ -220,14 +210,13 @@ pub async fn run_account_age(ctx: &Context, command: &CommandInteraction) -> ser
     let message = if minutes == 0 {
         "Discord account-age alerts disabled.".into()
     } else {
-        format!(
-            "Discord account-age alerts will flag joins under {}.",
-            AGE_THRESHOLDS
-                .iter()
-                .find(|(_, value)| *value == minutes)
-                .unwrap()
-                .0
-        )
+        let label = AGE_THRESHOLDS.iter().find(|(_, value)| *value == minutes).map_or("", |(label, _)| label);
+        match crate::events::members::action_log_channel(ctx).await {
+            Some(channel) => format!("Accounts under {label} old that join this server will be flagged in <#{channel}>."),
+            None => format!(
+                "Accounts under {label} old that join this server will be flagged once there is a channel for it: set one with `/{ACTION_LOG_NAME}`."
+            ),
+        }
     };
     super::reply_ephemeral(ctx, command, &message).await
 }
@@ -244,12 +233,12 @@ pub fn register_auto_invite() -> CreateCommand {
         .add_option(CreateCommandOption::new(
             CommandOptionType::Role,
             "verified-role",
-            "The Discord verified role",
+            "Giving somebody this role invites their linked VRChat account",
         ))
         .add_option(CreateCommandOption::new(
             CommandOptionType::Role,
             "members-role",
-            "Role required before showing the link prompt",
+            "Lets somebody link without being 18+ verified, and is given on linking",
         ))
         .add_option(CreateCommandOption::new(
             CommandOptionType::String,
@@ -346,9 +335,9 @@ pub async fn run_auto_invite(ctx: &Context, command: &CommandInteraction) -> ser
         }
     ));
     output.push_str(&format!(
-        "Members role (required before link prompt): {}\n",
+        "Members role (may link without being 18+ verified, and given on linking): {}\n",
         if members == "1234567890" || members.is_empty() {
-            "Not set (no restriction)".into()
+            "Not set (only people VRChat shows as 18+ can link)".into()
         } else {
             format!("<@&{members}>")
         }
@@ -382,10 +371,9 @@ mod tests {
         assert!(!valid_group_id("grp_not-a-uuid"));
     }
 
-
     #[test]
     fn text_channel_commands_only_offer_text_channels_like_java() {
-        let value = serde_json::to_value(register_channel(ChannelSetting::Training)).unwrap();
+        let value = serde_json::to_value(register_channel(ChannelSetting::ActionLog)).unwrap();
         assert_eq!(value["options"][0]["channel_types"], serde_json::json!([0]));
         assert!(message_channel(ChannelType::Text));
         assert!(!message_channel(ChannelType::News));

@@ -122,3 +122,15 @@ secure-prefs.quarantine-*.b64
 # Says the key to the saved logins is in the system keyring (no secret in it).
 global-prefs.keyring
 secret_staff_list.names.json
+# The second copy of the saved logins, kept in case the first is damaged.
+secure-prefs.copy.json
+# Accounts from a raid alert, crash reports, and folders used only while
+# running or importing.
+/raids/
+rust/raids/
+celeste.lock
+startup-error.txt
+.legacy-import-staging/
+pending-legacy-import.txt
+legacy-import-result.json
+managed_vrchat_clients.json

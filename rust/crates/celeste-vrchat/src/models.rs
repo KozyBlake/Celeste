@@ -7,7 +7,8 @@
 //! shapes `celeste-vrchat`'s currently-ported endpoints actually need,
 //! extended as more endpoints are ported. `#[serde(default)]`/`Option`
 //! throughout so an unrecognized or missing field never breaks
-//! deserialization, matching Gson's default leniency in the Java version.
+//! deserialization, matching Gson's default leniency in the Java version. A
+//! field that is there but isn't what it was is handled by [`crate::tolerant`].
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -38,8 +39,10 @@ pub struct User {
     pub user_icon: Option<String>,
     #[serde(rename = "currentAvatarImageUrl")]
     pub current_avatar_image_url: Option<String>,
-    #[serde(default)]
-    pub tags: Vec<String>,
+    /// Their rank is among these. `None` when they can't be read, which is
+    /// not the same as having none.
+    #[serde(default, deserialize_with = "crate::tolerant::whole")]
+    pub tags: Option<Vec<String>>,
     #[serde(rename = "ageVerificationStatus")]
     pub age_verification_status: Option<String>,
     /// `date_joined` in the wire format (VRChat uses snake_case for exactly
@@ -108,9 +111,9 @@ pub struct PaginatedGroupAuditLogEntryList {
     #[serde(deserialize_with = "lenient_audit_entries")]
     pub results: Vec<GroupAuditLogEntry>,
     #[serde(rename = "totalCount")]
-    pub total_count: i64,
+    pub total_count: Option<i64>,
     #[serde(rename = "hasNext")]
-    pub has_next: bool,
+    pub has_next: Option<bool>,
 }
 
 /// Deserializes the audit page one entry at a time, keeping the entries
@@ -191,8 +194,9 @@ pub struct GroupRole {
     pub group_id: Option<String>,
     pub name: String,
     pub description: Option<String>,
-    #[serde(default)]
-    pub permissions: Vec<String>,
+    /// `None` when VRChat didn't say, or not in a way Celeste can read.
+    #[serde(default, deserialize_with = "crate::tolerant::whole")]
+    pub permissions: Option<Vec<String>>,
     #[serde(rename = "isSelfAssignable", default)]
     pub is_self_assignable: bool,
     #[serde(rename = "isManagementRole", default)]
@@ -213,8 +217,10 @@ pub struct GroupMember {
     pub group_id: Option<String>,
     #[serde(rename = "userId")]
     pub user_id: Option<String>,
-    #[serde(rename = "roleIds", default)]
-    pub role_ids: Vec<String>,
+    /// `None` when VRChat didn't say, or not in a way Celeste can read. An
+    /// empty list is somebody without a role.
+    #[serde(rename = "roleIds", default, deserialize_with = "crate::tolerant::whole")]
+    pub role_ids: Option<Vec<String>>,
     #[serde(rename = "managerNotes")]
     pub manager_notes: Option<String>,
     #[serde(rename = "membershipStatus")]
@@ -226,12 +232,22 @@ pub struct GroupMember {
     #[serde(rename = "bannedAt")]
     pub banned_at: Option<String>,
     pub visibility: Option<String>,
+    /// Who they are, in the lists of members, bans, invites and requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<GroupMemberUser>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GroupMemberUser {
+    #[serde(rename = "displayName")]
+    pub display_name: Option<String>,
 }
 
 /// Confirmed against `components/responses/groups/GroupMemberSearchResponse.yaml`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GroupMemberSearchResult {
     pub results: Vec<GroupMember>,
+    #[serde(default)]
     pub total: i64,
 }
 
@@ -392,8 +408,6 @@ pub struct GroupPost {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct GroupPostsResponse {
     pub posts: Vec<GroupPost>,
-    #[allow(dead_code)]
-    pub total: i64,
 }
 
 /// Confirmed against `components/schemas/GroupTransferable.yaml`.
@@ -546,7 +560,7 @@ mod audit_page_tests {
         // totalCount is VRChat's own count and is reported as sent, so a
         // skipped entry stays visible as a discrepancy rather than being
         // quietly reconciled away.
-        assert_eq!(page.total_count, 3);
+        assert_eq!(page.total_count, Some(3));
     }
 
     #[test]
@@ -575,7 +589,7 @@ mod audit_page_tests {
         let page: PaginatedGroupAuditLogEntryList = serde_json::from_value(json).unwrap();
         assert_eq!(page.results.len(), 1);
         assert_eq!(page.results[0].actor_display_name.as_deref(), Some("Someone"));
-        assert!(page.has_next);
+        assert_eq!(page.has_next, Some(true));
     }
 
     /// Regression: VRChat serves the group audit log's timestamp as

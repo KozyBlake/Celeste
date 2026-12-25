@@ -23,7 +23,7 @@ existing install rather than starting empty. `CELESTE_HOME` (or the legacy
 moves it permanently.
 
 Everything below is editable in the desktop app under its category heading,
-or from Discord with `/settings edit`.
+or from Discord with `/settings edit`, unless it says otherwise.
 
 ## General
 
@@ -34,26 +34,19 @@ or from Discord with `/settings edit`.
 | Confirmation dialog for group invites | `ui_confirm_group_invite` | boolean (default `false`) | Asks before sending a group invite. |
 | Dim players who left (%) | `ui_left_player_dim_percent` | integer `0`–`80` (default `35`) | How far to fade players who have left, so they stay readable without competing with the people still present. |
 | Show CLI tab | `ui_show_cli_tab` | boolean (default `true`) | Shows the CLI tab. |
-| Show UI during load | `ui_show_during_load` | boolean (default `false`) | Opens the window while Celeste is still starting, rather than when it is ready. |
 
 ## Moderation
 
 | Setting | Id | Type | What it does |
 |---|---|---|---|
-| Attempt avatar image match | `attempt_avatar_image_match` | boolean (default `false`) | Identifies a player's avatar by matching its image when the name alone is ambiguous. Costs extra API calls. |
 | Instances: enforce 18+ | `enforce_instances_18_plus` | one of `DISABLED`, `ENABLED_ONLY_18_PLUS`, `ENABLED_NEVER_18_PLUS` (default `DISABLED`) | Closes group instances that are not age-gated to 18+. |
 | Instances: enforce world list | `enforce_instances_world_list` | list of text, each matching `wr?ld_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}` | World ids group instances are allowed to use, one per line. |
 | Instances: enforce worlds | `enforce_instances_worlds` | one of `DISABLED`, `ENABLED_WHITELIST`, `ENABLED_BLACKLIST` (default `DISABLED`) | Closes group instances opened in a world that is not on the list below. |
-| Evidence: trigger capture hotkey on kick/ban | `evidence_capture_enabled` | boolean (default `false`) | Presses the capture hotkey automatically after a moderation action. |
-| Evidence: capture hotkey (e.g. CTRL+SHIFT+F9) for OBS/Medal | `evidence_capture_hotkey` | text | The key combination to press. |
-| Evidence submission | `evidence_enabled` | boolean (default `false`) | Enables evidence capture. |
-| Evidence file path format | `evidence_file_path_format` | text matching `.+` | Where captures are saved, and how they are named. |
 | Heuristic Kick Count | `heuristicKickCount` | integer `1`–`10` (default `3`) | How many instance kicks a player can collect within the period below before Celeste flags them for a ban. |
 | Heuristic Period (days) | `heuristicPeriodDays` | integer `1`–`30` (default `3`) | How far back, in days, those kicks are counted. |
 | Moderation log: include history from the past N days (0 = all time) | `moderation_log_lookback_days` | integer `0`–`3650` (default `0`) | How far back /moderation-log reads a user's history, in days. |
 | Outstanding Period (days) | `outstandingPeriodDays` | integer `1`–`30` (default `3`) | How far back /outstanding-moderation looks for events still missing tags or a description. |
 | Discord: show timed-ban buttons on moderation posts | `timed_bans_enabled` | boolean (default `true`) | Shows the timed-ban buttons on moderation threads, which ban for a fixed period and lift automatically. |
-| Training mode (enable the event simulator) | `training_mode_enabled` | boolean (default `false`) | Routes simulated moderation events to the training channel instead of the real log. |
 
 ## Notifications
 
@@ -62,6 +55,7 @@ or from Discord with `/settings edit`.
 | Advisory: flag a bot service advertised in a bio | `advisory_flag_bot_indicator` | boolean (default `true`) | Flags a player whose VRChat bio advertises an automation service, from the list in bot_bio_markers.json. Celeste never acts on this by itself: a bio is text its owner typed, so it can be a joke or a frame-up as easily as a confession. Reading a bio costs one extra API request per join, made only while this or the matching TTS setting is on. |
 | Advisory: flag a Visitor or Nuisance account that leaves within seconds | `advisory_flag_brief_visit` | boolean (default `true`) | Flags a Visitor or Nuisance-rank account that leaves within a few seconds of joining - often less than one - the way accounts harvesting instances do. Says the rank, account age, group count and avatar Celeste already looked up at join, and posts to Discord under User Brief Visit, or to the User Leave channel when that has none. A new player whose game crashed on load looks the same from outside, so this states what happened and never acts on it. |
 | Advisory: flag Nuisance trust rank | `advisory_flag_nuisance_rank` | boolean (default `true`) | Flags players VRChat has marked as a probable nuisance. |
+| Raid alert: warn when many new or low-rank accounts join together | `advisory_flag_raid` | boolean (default `true`) | Warns once when many accounts that are a week old or less, Visitor or Nuisance rank, or in a malicious or nuisance watched group join within 30 seconds. Lists them in the raids folder of your data folder, and posts to Discord under Raid Alert, or to the Instance Enforcement channel if that isn't set. Real newcomers can arrive together and a world can write fake joins, so Celeste never acts on this by itself. |
 | Advisory: flag repeated join-and-leave cycling | `advisory_flag_rejoin_pattern` | boolean (default `true`) | Flags a player who joins and leaves repeatedly in a short time, the pattern harvesting bots show. Read from VRChat's own log, so it costs no API requests, and it still works when an account advertises nothing. Someone whose game keeps crashing on load looks the same from outside, so this reports what it counted and never acts on it. |
 | Advisory: flag Visitor trust rank | `advisory_flag_visitor_rank` | boolean (default `false`) | Flags players still on Visitor rank. |
 | Advisory: mixed-character names | `advisory_show_mixed_character_names` | boolean (default `true`) | Flags display names that mix scripts, names made to look like a staff member's or a watched user's, and names with invisible characters in them: the common ways to impersonate another member. |
@@ -71,9 +65,10 @@ or from Discord with `/settings edit`.
 | Advisory: watched avatars | `advisory_show_watched_avatars` | boolean (default `true`) | Flags players wearing a watched avatar. |
 | Advisory: watched groups | `advisory_show_watched_groups` | boolean (default `true`) | Flags players who represent a watched group when they join. |
 | Advisory: watched users | `advisory_show_watched_users` | boolean (default `true`) | Flags players on your watched-users list when they join. |
-| Announce when a verified member is auto-invited (staff log channel + the user's ticket) | `announce_verify_complete` | boolean (default `true`) | Posts a message when someone finishes linking their account. |
+| Announce in the Discord action-log channel when somebody links their account or is auto-invited | `announce_verify_complete` | boolean (default `true`) | Posts a message when someone finishes linking their account. |
 | Brief visit: seconds | `brief_visit_seconds` | integer `1`–`120` (default `10`) | How quickly a Visitor or Nuisance account has to leave for the brief-visit call-out. VRChat's log is timed to the whole second, so a visit shorter than a second counts as 0. |
 | Desktop notifications | `notify_desktop_enabled` | boolean (default `false`) | Allows desktop notifications at all. The toggles below choose which events raise one. |
+| Raid alert: accounts joining within 30 seconds | `raid_accounts` | integer `3`–`80` (default `10`) | How many such accounts have to join within 30 seconds for a raid alert. |
 | Toast: mixed-character names | `toast_notify_mixed_character_names` | boolean (default `false`) | Raises one for a mixed-script display name. |
 | Toast: moderation | `toast_notify_moderation` | boolean (default `true`) | Raises one when a moderation action is logged. |
 | Toast: new players | `toast_notify_new_players` | boolean (default `false`) | Raises one when a new account joins. |
@@ -89,6 +84,7 @@ or from Discord with `/settings edit`.
 | TTS: Announce new players | `tts_announce_new_players` | boolean (default `true`) | Speaks a warning when an account younger than the age below joins. |
 | TTS: announce Nuisance rank (with alarm chime) | `tts_announce_nuisance_rank` | boolean (default `true`) | Speaks a warning when a probable-nuisance player joins. |
 | TTS: Announce players newer than (days) | `tts_announce_players_newer_than_days` | integer `1`–`365` (default `30`) | How new an account has to be, in days, to count as a new player. |
+| TTS: announce a raid once, in place of a call-out per account | `tts_announce_raid` | boolean (default `true`) | Speaks the raid alert once and leaves out the usual call-outs for the accounts in it. Watched users, watched groups, lookalike names and auto-ban matches are still called out. |
 | TTS: announce repeated join-and-leave cycling | `tts_announce_rejoin_pattern` | boolean (default `true`) | Speaks a warning when a player has joined and left several times in a few minutes. |
 | TTS: Announce suspicious pronouns | `tts_announce_suspicious_pronouns` | boolean (default `true`) | Speaks a warning when a pronoun field matches your bad-pronoun list. |
 | TTS: announce Visitor rank | `tts_announce_visitor_rank` | boolean (default `false`) | Speaks a warning when a Visitor-rank player joins. |
@@ -106,9 +102,8 @@ or from Discord with `/settings edit`.
 
 | Setting | Id | Type | What it does |
 |---|---|---|---|
-| Discord: Bundle Instance Kicks with causing User Ban | `discord_bundle_instance_kick_with_user_ban` | boolean (default `true`) | Posts an instance kick inside the ban thread it caused, rather than as its own entry. |
+| Discord: Bundle Instance Kicks with causing User Ban | `discord_bundle_instance_kick_with_user_ban` | boolean (default `true`) | Posts a kick in the thread of the ban it came with, instead of in the channel. Only when the same moderator did both within a minute. |
 | Enable built-in Discord moderation commands | `discord_kick_ban_enabled` | boolean (default `false`) | Enables /discord-kick and /discord-ban for moderating the Discord server itself. |
-| Discord moderation prompt shown | `discord_kick_ban_prompted` | boolean (default `false`) | Remembers that you have been asked about the Discord moderation commands. |
 | Discord: Ping on Instance Kick | `discord_ping_instance_kick` | boolean (default `false`) | Mentions them when an instance kick is logged. |
 | Discord: Ping on Instance Warn | `discord_ping_instance_warn` | boolean (default `false`) | Mentions the acting moderator when an instance warning is logged. |
 | Discord: Ping on Member Remove | `discord_ping_member_remove` | boolean (default `true`) | Mentions them when a member is removed from the group. |
@@ -127,21 +122,17 @@ or from Discord with `/settings edit`.
 
 | Setting | Id | Type | What it does |
 |---|---|---|---|
-| Translation API key, or a MyMemory email to raise the free limit (optional) | `advisory_translate_api_key` | text | API key for that translation server, if it needs one. |
-| Advisory translation endpoint (optional; blank uses the free built-in service) | `advisory_translate_endpoint` | text | LibreTranslate server used to translate advisory text. Leave empty to skip translation. |
 | After being offline, catch up on at most this many days of audit log (1-90) | `audit_catchup_max_days` | integer `1`–`90` (default `14`) | How much backlog to work through on startup, in days, after Celeste has been closed for a while. |
 | Audit polling interval seconds (10-300 inclusive) | `audit_polling_interval` | integer `10`–`300` (default `60`) | How often to poll VRChat for new group audit events, in seconds. |
-| Auto-ban: ask a moderator in Discord instead of banning | `auto_ban_asks_moderator` | boolean (default `false`) | Instead of banning a player from an auto-ban group itself, Celeste posts them to the Instance Enforcement channel with a Ban button for a moderator to press. Joins are read from VRChat's log, and a world's scripts can write lines into that log that look like real joins, so this keeps a fake join from ever causing a ban on its own. |
+| Auto-ban: ask a moderator in Discord instead of banning | `auto_ban_asks_moderator` | boolean (default `false`) | Instead of banning a player from an auto-ban group itself, Celeste posts them to the Instance Enforcement channel with a Ban button for a moderator to press. Joins are read from VRChat's log, and a world's scripts can write lines into that log that look like real joins, so this keeps a fake join from ever causing a ban on its own. *Only in the desktop app.* |
 | Auto-close the bot's own instance this many minutes after everyone else leaves (0 = off) | `auto_close_bot_instance_minutes` | integer `0`–`1440` (default `0`) | Closes Celeste's own instance after this many minutes with nobody else in it. Zero leaves it open. |
 | VRChat group ID to auto-invite verified members to | `auto_invite_group_id` | text matching `grp_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}` | Which group that invite is for. |
 | Auto-invite to VRChat group when the verified role is added | `auto_invite_group_on_verify` | boolean (default `true`) | Sends a VRChat group invite once someone links their account. |
-| VRCX-compatible avatar search providers | `custom_avatar_search_providers` | list of text, each matching `https?://.+` | Which avatar databases to search. |
-| Use custom avatar search providers | `custom_avatar_search_providers_enabled` | boolean (default `false`) | Searches your chosen avatar databases instead of the built-in set. |
+| VRCX-compatible avatar search providers | `custom_avatar_search_providers` | list of text, each matching `https?://.+` | Which avatar databases to search. *Only in the desktop app.* |
+| Use custom avatar search providers | `custom_avatar_search_providers_enabled` | boolean (default `false`) | Searches your chosen avatar databases instead of the built-in set. *Only in the desktop app.* |
 | Instance follow: fast detect interval (seconds, 0=off) | `instance_follow_fast_poll_seconds` | integer `0`–`300` (default `30`) | How often to check for newly created group instances, in seconds. |
 | Message shown when a member can't be auto-verified and needs manual verification (blank to disable) | `link_vrchat_manual_verify_message` | text | Message shown to someone who has to verify manually. |
 | VRChat Client: Launch on Instance Create | `vrchat_client_launch_on_instance_create` | boolean (default `false`) | Launches VRChat into a group instance as soon as one is created. |
-| VRChat Help Desk report email | `vrchat_report_email` | text matching `.+@.+` | Address VRChat replies to when you file a report. |
-| Append footer to template | `vrchat_report_template_footer` | boolean (default `true`) | Text appended to the bottom of every generated report. |
 
 ## System
 
@@ -158,4 +149,4 @@ or from Discord with `/settings edit`.
 
 ---
 
-101 settings in 6 categories.
+92 settings in 6 categories.

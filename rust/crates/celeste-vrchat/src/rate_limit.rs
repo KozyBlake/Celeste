@@ -50,6 +50,13 @@ pub struct VrcRateLimiter {
     max_permits: f64,
     refill_per_ms: f64,
     bucket: Mutex<Bucket>,
+    server_clock: Mutex<Option<ServerClock>>,
+}
+
+/// What VRChat's clock said, and when that was.
+struct ServerClock {
+    said: chrono::DateTime<chrono::Utc>,
+    heard: std::time::Instant,
 }
 
 impl Default for VrcRateLimiter {
@@ -69,6 +76,7 @@ impl VrcRateLimiter {
                 backoff_until_ms: 0,
                 last_penalty_ms: 0,
             }),
+            server_clock: Mutex::new(None),
         }
     }
 
@@ -125,6 +133,26 @@ impl VrcRateLimiter {
         let until = now + backoff.as_millis() as i64;
         if until > bucket.backoff_until_ms {
             bucket.backoff_until_ms = until;
+        }
+    }
+
+    /// Notes the time an answer was sent at, from its `Date`. One that was
+    /// kept by something on the way has an `Age`, and says nothing about now.
+    fn note_time(&self, headers: &reqwest::header::HeaderMap) {
+        let date = headers.get(reqwest::header::DATE).filter(|_| !headers.contains_key(reqwest::header::AGE));
+        let said = date.and_then(|date| chrono::DateTime::parse_from_rfc2822(date.to_str().ok()?).ok());
+        if let Some(said) = said {
+            let clock = ServerClock { said: said.to_utc(), heard: std::time::Instant::now() };
+            *self.server_clock.lock().unwrap_or_else(|e| e.into_inner()) = Some(clock);
+        }
+    }
+
+    /// The time on the server's clock, or on this computer's until the
+    /// server has answered.
+    pub fn server_now(&self) -> chrono::DateTime<chrono::Utc> {
+        match &*self.server_clock.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(clock) => clock.said + clock.heard.elapsed(),
+            None => chrono::Utc::now(),
         }
     }
 
@@ -274,6 +302,7 @@ async fn send_once(
         }
     };
     let took = sent_at.elapsed();
+    limiter.note_time(response.headers());
 
     // A wait under a tenth of a second is the token bucket doing its
     // job invisibly; saying so on every request would bury the ones

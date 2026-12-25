@@ -21,13 +21,12 @@
 //! ## Placeholder: `AuditEntryMetadata.entry`
 //!
 //! Java's field is `io.github.vrchatapi.model.GroupAuditLogEntry`, a
-//! generated VRChat API model type. That hasn't been ported yet (it belongs
-//! with the rest of the VRChat API client — see PORTING.md task 6), so this
-//! is `serde_json::Value` for now: JSON round-trips correctly either way
-//! (Gson serializes the Java model as a plain JSON object too), and every
-//! accessor here that reads `entry`'s "data" sub-object works the same
-//! against a `Value`. Swap this for the real ported type once it exists,
-//! rather than inventing a partial model now.
+//! generated VRChat API model type. Here it is `serde_json::Value`: the typed
+//! one, `GroupAuditLogEntry` in `celeste-vrchat`, belongs to a crate that
+//! depends on this one. JSON round-trips correctly either way (Gson
+//! serializes the Java model as a plain JSON object too), a field Celeste
+//! doesn't know is kept, and every accessor here that reads `entry`'s "data"
+//! sub-object works the same against a `Value`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -100,18 +99,15 @@ fn load_record<T: serde::de::DeserializeOwned>(path: &Path) -> Loaded<T> {
     }
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T, keep: usize) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+/// Returns whether it is on disk now.
+fn write_json<T: Serialize>(path: &Path, value: &T, keep: usize) -> bool {
+    let written = serde_json::to_string_pretty(value)
+        .map_err(std::io::Error::from)
+        .and_then(|json| crate::file_backups::write_keep(path, &json, keep));
+    if let Err(err) = &written {
+        tracing::error!("Exception writing data {}: {}", path.display(), err);
     }
-    match serde_json::to_string_pretty(value) {
-        Ok(json) => {
-            if let Err(err) = crate::file_backups::write_keep(path, &json, keep) {
-                tracing::error!("Exception writing data {}: {}", path.display(), err);
-            }
-        }
-        Err(err) => tracing::error!("Exception writing data {}: {}", path.display(), err),
-    }
+    written.is_ok()
 }
 
 /// Port of `ScarletData.ObjDatum<T>`: a single dirty-tracked JSON file
@@ -148,20 +144,18 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> ObjDatum<T> {
         std::mem::take(&mut *self.dirty.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    pub fn save(&self) {
-        *self.dirty.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    pub fn save_if_dirty(&self) {
+        if !self.poll_dirty() {
+            return;
+        }
         if *self.unreadable.lock().unwrap_or_else(|e| e.into_inner()) {
             tracing::warn!("Not saving {}: it could not be read when loaded", self.path.display());
             return;
         }
-        if let Some(value) = self.value.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            write_json(&self.path, value, crate::file_backups::DEFAULT_KEEP);
-        }
-    }
-
-    pub fn save_if_dirty(&self) {
-        if self.poll_dirty() {
-            self.save();
+        let guard = self.value.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|value| !write_json(&self.path, value, crate::file_backups::DEFAULT_KEEP)) {
+            // A full disk may have room again by the next save.
+            self.mark_dirty();
         }
     }
 
@@ -243,18 +237,17 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> SubData<T> {
             && (self.values.lock().unwrap_or_else(|e| e.into_inner()).contains(id) || self.path(id).is_file())
     }
 
+    /// Writes one record, and remembers to try again if that fails.
     fn save_one(&self, id: &str, value: &T) {
-        if !crate::json_cache::is_plain_file_name(id) {
-            tracing::warn!("Not storing a record under `{id}`: it is not usable as a file name");
-            return;
-        }
-        if self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).contains(id) {
-            tracing::warn!("Not saving record `{id}`: its file could not be read when loaded");
-            return;
-        }
         // High-cardinality per-entity files: keep=0, no dated backups per
         // user/audit-entry/event -- only the crash-safe atomic write.
-        write_json(&self.path(id), value, 0);
+        let written = write_json(&self.path(id), value, 0);
+        let mut dirties = self.dirties.lock().unwrap_or_else(|e| e.into_inner());
+        if written {
+            dirties.remove(id);
+        } else {
+            dirties.insert(id.to_string());
+        }
     }
 
     /// Loads (from cache or disk, defaulting if absent) without marking
@@ -286,14 +279,6 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> SubData<T> {
         }
     }
 
-    pub fn mark_dirty(&self, id: &str) {
-        self.dirties.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
-    }
-
-    pub fn poll_dirty(&self, id: &str) -> bool {
-        self.dirties.lock().unwrap_or_else(|e| e.into_inner()).remove(id)
-    }
-
     /// Reads, applies `edit`, persists immediately, and returns the updated
     /// value (matches the common `xMetadata(id, edit)` call shape used
     /// throughout Celeste).
@@ -316,16 +301,10 @@ impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> SubData<T> {
         }
         self.save_one(id, &value);
         self.values.lock().unwrap_or_else(|e| e.into_inner()).put(id.to_string(), value);
-        self.dirties.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
     }
 
-    pub fn save(&self) {
-        let cache = self.values.lock().unwrap_or_else(|e| e.into_inner());
-        for (id, value) in cache.iter() {
-            self.save_one(id, value);
-        }
-    }
-
+    /// Tries the records that couldn't be written before. Every other one is
+    /// on disk already.
     pub fn save_if_dirty(&self) {
         let dirty_ids: Vec<String> = self.dirties.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
         let cache = self.values.lock().unwrap_or_else(|e| e.into_inner());
@@ -395,20 +374,13 @@ impl CelesteData {
         }
     }
 
-    pub fn save_dirty(&self) {
+    /// Writes whatever isn't on disk yet.
+    pub fn save_all(&self) {
         self.live_instances.save_if_dirty();
         self.global.save_if_dirty();
         self.users.save_if_dirty();
         self.audit_entries.save_if_dirty();
         self.custom_events.save_if_dirty();
-    }
-
-    pub fn save_all(&self) {
-        self.live_instances.save();
-        self.global.save();
-        self.users.save();
-        self.audit_entries.save();
-        self.custom_events.save();
     }
 
     // ---- global metadata (Discord<->VRChat snowflake links) ----
@@ -1044,6 +1016,23 @@ mod tests {
         let reopened = CelesteData::open(dir.path());
         assert_eq!(reopened.global_get_snowflake_id("111").as_deref(), Some("usr_y"));
         assert_eq!(reopened.user_metadata_get_snowflake("usr_y").as_deref(), Some("111"));
+    }
+
+    #[test]
+    fn a_record_that_could_not_be_written_is_tried_again_and_the_rest_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = CelesteData::open(dir.path());
+        data.link_id_to_snowflake("usr_ok", "1");
+        let ok = dir.path().join("usr/usr_ok");
+        let before = std::fs::metadata(&ok).unwrap().modified().unwrap();
+        // A folder in its place stands in for a disk that won't take it.
+        let blocked = dir.path().join("usr/usr_blocked");
+        std::fs::create_dir_all(blocked.join("x")).unwrap();
+        data.user_metadata_set_snowflake("usr_blocked", Some("2".to_string()));
+        std::fs::remove_dir_all(&blocked).unwrap();
+        data.save_all();
+        assert!(std::fs::read_to_string(&blocked).unwrap().contains('2'));
+        assert_eq!(std::fs::metadata(&ok).unwrap().modified().unwrap(), before);
     }
 
     #[test]

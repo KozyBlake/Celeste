@@ -3,7 +3,7 @@
 //! import.
 //!
 //! Port of `HttpURLInputStream.get(url, PUBLIC_ONLY)` in Java — a fetch that
-//! refuses anything but HTTP(S), refuses embedded credentials, resolves the
+//! refuses anything but HTTPS, refuses embedded credentials, resolves the
 //! host and refuses private, loopback, link-local, carrier-grade-NAT,
 //! documentation and other special addresses, re-validates on every
 //! redirect, caps the number of redirects, and streams with a hard byte
@@ -19,8 +19,39 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// server sending a byte at a time could hold a download open for good.
 const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-pub async fn download_public(url: reqwest::Url, limit: usize) -> Result<Vec<u8>, String> {
-    within(DOWNLOAD_TIMEOUT, download(url, limit)).await
+/// Which websites may be asked for something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sites {
+    /// Any, for whoever runs Celeste or the server.
+    Any,
+    /// Only [`KNOWN_SITES`]. A website sees the internet address of whoever
+    /// asks it for something, and anybody can have one: with a link of their
+    /// own, somebody could find out where Celeste runs.
+    Known,
+}
+
+/// Where GIFs come from, and what doesn't show its visitors to its users.
+const KNOWN_SITES: &[&str] = &[
+    "tenor.com",
+    "giphy.com",
+    "imgur.com",
+    "discordapp.com",
+    "discordapp.net",
+    "7tv.app",
+    "betterttv.net",
+    "frankerfacez.com",
+];
+
+impl Sites {
+    fn include(self, url: &reqwest::Url) -> bool {
+        let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+        self == Sites::Any
+            || KNOWN_SITES.iter().any(|site| host.strip_suffix(site).is_some_and(|rest| rest.is_empty() || rest.ends_with('.')))
+    }
+}
+
+pub async fn download_public(url: reqwest::Url, limit: usize, sites: Sites) -> Result<Vec<u8>, String> {
+    within(DOWNLOAD_TIMEOUT, download(url, limit, sites)).await
 }
 
 async fn within<T>(
@@ -32,8 +63,14 @@ async fn within<T>(
         .unwrap_or_else(|_| Err(format!("the server took longer than {} seconds", limit.as_secs())))
 }
 
-async fn download(mut url: reqwest::Url, limit: usize) -> Result<Vec<u8>, String> {
+async fn download(mut url: reqwest::Url, limit: usize, sites: Sites) -> Result<Vec<u8>, String> {
     for _ in 0..=5 {
+        if !sites.include(&url) {
+            return Err(format!(
+                "only links to {} are taken from you, because any other website would see where Celeste connects from. Save the GIF and use `from-file`, or ask a server admin",
+                KNOWN_SITES.join(", ")
+            ));
+        }
         // The request goes to the address that was checked, never to a
         // second lookup of the name. Checking one lookup and connecting by
         // another let a hostile DNS server answer "public" for the check
@@ -41,6 +78,9 @@ async fn download(mut url: reqwest::Url, limit: usize) -> Result<Vec<u8>, String
         let addresses = public_addresses(&url).await?;
         let host = url.host_str().unwrap_or_default().to_string();
         let client = reqwest::Client::builder()
+            // A proxy, where one is set, looks the name up itself. It can't
+            // be led to this network by that: nothing there can prove to be
+            // that website, which https asks of it.
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(celeste_core::identity::user_agent())
             .resolve_to_addrs(&host, &addresses)
@@ -68,12 +108,12 @@ async fn download(mut url: reqwest::Url, limit: usize) -> Result<Vec<u8>, String
             .content_length()
             .is_some_and(|length| length > limit as u64)
         {
-            return Err("GIF exceeds maximum allowed size".into());
+            return Err(format!("it is larger than the {} MB allowed", limit / (1024 * 1024)));
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|err| err.to_string())? {
             if bytes.len().saturating_add(chunk.len()) > limit {
-                return Err("GIF exceeds maximum allowed size".into());
+                return Err(format!("it is larger than the {} MB allowed", limit / (1024 * 1024)));
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -82,14 +122,11 @@ async fn download(mut url: reqwest::Url, limit: usize) -> Result<Vec<u8>, String
     Err("too many redirects".into())
 }
 
-pub async fn validate_public_url(url: &reqwest::Url) -> Result<(), String> {
-    public_addresses(url).await.map(|_| ())
-}
-
 /// The addresses `url` resolves to, all of them public, or why not.
 async fn public_addresses(url: &reqwest::Url) -> Result<Vec<std::net::SocketAddr>, String> {
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err("only HTTP(S) URLs are accepted".into());
+    // Anything on the way can change what a plain http address answers.
+    if url.scheme() != "https" {
+        return Err("only https:// addresses are accepted: a plain http download can be altered on the way".into());
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("URLs containing credentials are not accepted".into());
@@ -170,18 +207,32 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
 /// import), with the same guarantees as [`download_public`].
 pub async fn download_public_text(url: &str, limit: usize) -> Result<String, String> {
     let parsed = reqwest::Url::parse(url).map_err(|err| format!("not a valid URL: {err}"))?;
-    // What this fetches is data Celeste acts on (a watched-groups list),
-    // and anything on the network path can rewrite a plain http answer.
-    if parsed.scheme() != "https" {
-        return Err("only https:// addresses are accepted: a plain http download can be altered on the way".into());
-    }
-    let bytes = download_public(parsed, limit).await?;
+    let bytes = download_public(parsed, limit, Sites::Any).await?;
     String::from_utf8(bytes).map_err(|_| "response was not valid UTF-8 text".to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_https_and_only_known_sites_for_most_people() {
+        let refused = |url: &str, sites| {
+            let url = reqwest::Url::parse(url).unwrap();
+            async move { download(url, 1, sites).await.unwrap_err() }
+        };
+        for plain in ["http://media.tenor.com/a.gif", "ftp://tenor.com/a"] {
+            assert!(refused(plain, Sites::Known).await.contains("only https"), "{plain}");
+        }
+        for other in ["https://eviltenor.com/a", "https://tenor.com.evil.test/a", "https://evil.test/tenor.com", "https://1.1.1.1/a"] {
+            assert!(refused(other, Sites::Known).await.contains("where Celeste connects from"), "{other}");
+        }
+        assert!(refused("https://user:pw@example.com/a", Sites::Any).await.contains("credentials"));
+        assert!(refused("https://127.0.0.1/a", Sites::Any).await.contains("non-public"));
+        for known in ["https://tenor.com/view/x", "https://media1.tenor.com/a.gif", "https://cdn.discordapp.com./a", "https://i.imgur.com/a"] {
+            assert!(Sites::Known.include(&reqwest::Url::parse(known).unwrap()), "{known}");
+        }
+    }
 
     #[test]
     fn rejects_private_and_special_addresses() {

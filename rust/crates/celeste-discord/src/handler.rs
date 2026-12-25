@@ -8,9 +8,12 @@ use serenity::builder::{
     CreateAutocompleteResponse, CreateInteractionResponse, CreateInteractionResponseMessage,
 };
 use serenity::client::{Context, EventHandler};
+use serenity::gateway::ChunkGuildFilter;
 use serenity::model::application::{CommandInteraction, CommandType, Interaction, ResolvedValue};
 use serenity::model::channel::{GuildChannel, Message};
+use serenity::model::event::GuildMemberUpdateEvent;
 use serenity::model::gateway::Ready;
+use serenity::model::guild::{Guild, Member};
 use serenity::model::id::{ChannelId, GuildId};
 
 use crate::commands;
@@ -51,6 +54,29 @@ impl EventHandler for Handler {
         crate::events::ticket::on_message(&ctx, &message).await;
     }
 
+    /// Asks for everybody in the server. Discord sends almost nobody by
+    /// itself, and somebody being given a role only shows next to the roles
+    /// they had before.
+    async fn guild_create(&self, ctx: Context, guild: Guild, _is_new: Option<bool>) {
+        if configured_guild(&ctx, Some(guild.id)).await {
+            ctx.shard.chunk_guild(guild.id, None, false, ChunkGuildFilter::None, None);
+        }
+    }
+
+    async fn guild_member_addition(&self, ctx: Context, member: Member) {
+        crate::events::members::on_join(&ctx, &member).await;
+    }
+
+    async fn guild_member_update(
+        &self,
+        ctx: Context,
+        before: Option<Member>,
+        _after: Option<Member>,
+        event: GuildMemberUpdateEvent,
+    ) {
+        crate::events::members::on_update(&ctx, before.as_ref(), &event).await;
+    }
+
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
         match interaction {
             Interaction::Command(command) => {
@@ -83,7 +109,7 @@ impl EventHandler for Handler {
                     } => crate::permissions::PermissionType::StringSelect,
                     _ => crate::permissions::PermissionType::EntitySelect,
                 };
-                if interaction_permitted(
+                let denial = if interaction_permitted(
                     &ctx,
                     component.guild_id,
                     component.member.as_ref(),
@@ -92,23 +118,28 @@ impl EventHandler for Handler {
                 )
                 .await
                 {
-                    crate::interactions::dispatch_component(&ctx, &component).await
-                } else if let Err(error) = component
-                    .create_response(
-                        &ctx.http,
-                        CreateInteractionResponse::Message(
-                            CreateInteractionResponseMessage::new()
-                                .content(permission_denied())
-                                .ephemeral(true),
-                        ),
+                    let denial = owning_command_denial(
+                        &ctx,
+                        component.guild_id,
+                        component.member.as_ref(),
+                        &component.data.custom_id,
                     )
-                    .await
-                {
+                    .await;
+                    if denial.is_none() {
+                        return crate::interactions::dispatch_component(&ctx, &component).await;
+                    }
+                    denial
+                } else {
+                    Some(permission_denied().to_string())
+                };
+                let Some(denial) = denial else { return };
+                let refusal = CreateInteractionResponseMessage::new().content(denial).ephemeral(true);
+                if let Err(error) = component.create_response(&ctx.http, CreateInteractionResponse::Message(refusal)).await {
                     tracing::debug!(%error, "Could not reject unauthorized component interaction");
                 }
             }
             Interaction::Modal(modal) => {
-                if interaction_permitted(
+                let denial = if interaction_permitted(
                     &ctx,
                     modal.guild_id,
                     modal.member.as_ref(),
@@ -117,18 +148,23 @@ impl EventHandler for Handler {
                 )
                 .await
                 {
-                    crate::interactions::dispatch_modal(&ctx, &modal).await
-                } else if let Err(error) = modal
-                    .create_response(
-                        &ctx.http,
-                        CreateInteractionResponse::Message(
-                            CreateInteractionResponseMessage::new()
-                                .content(permission_denied())
-                                .ephemeral(true),
-                        ),
+                    let denial = owning_command_denial(
+                        &ctx,
+                        modal.guild_id,
+                        modal.member.as_ref(),
+                        &modal.data.custom_id,
                     )
-                    .await
-                {
+                    .await;
+                    if denial.is_none() {
+                        return crate::interactions::dispatch_modal(&ctx, &modal).await;
+                    }
+                    denial
+                } else {
+                    Some(permission_denied().to_string())
+                };
+                let Some(denial) = denial else { return };
+                let refusal = CreateInteractionResponseMessage::new().content(denial).ephemeral(true);
+                if let Err(error) = modal.create_response(&ctx.http, CreateInteractionResponse::Message(refusal)).await {
                     tracing::debug!(%error, "Could not reject unauthorized modal interaction");
                 }
             }
@@ -141,7 +177,7 @@ fn permission_denied() -> &'static str {
     "You do not have permission to perform this action.\n(Have your admin use `/celeste-discord-permissions` to assign permissions)"
 }
 
-async fn configured_guild(ctx: &Context, guild_id: Option<GuildId>) -> bool {
+pub(crate) async fn configured_guild(ctx: &Context, guild_id: Option<GuildId>) -> bool {
     let configured = {
         let data = ctx.data.read().await;
         data.get::<crate::data::SettingsKey>().zip(data.get::<crate::data::DiscordConfigKey>())
@@ -156,7 +192,7 @@ async fn configured_guild(ctx: &Context, guild_id: Option<GuildId>) -> bool {
 async fn interaction_permitted(
     ctx: &Context,
     guild_id: Option<GuildId>,
-    member: Option<&serenity::model::guild::Member>,
+    member: Option<&Member>,
     kind: crate::permissions::PermissionType,
     operation: &str,
 ) -> bool {
@@ -226,28 +262,43 @@ async fn command_permitted(ctx: &Context, command: &CommandInteraction) -> bool 
     permissions.check_slash(member, &command.data.name, group, subcommand)
 }
 
-/// Whether `member` may run `/name subcommand`. For what a command puts on
-/// screen and someone uses later: having it in front of them doesn't mean
-/// they were allowed to run the command that made it.
-pub(crate) async fn may_run_slash(
+/// Why `member` may not use a form or menu, if a command they may not run
+/// put it there; see [`crate::permissions::owning_command`].
+async fn owning_command_denial(
     ctx: &Context,
     guild_id: Option<GuildId>,
-    member: Option<&serenity::model::guild::Member>,
+    member: Option<&Member>,
+    custom_id: &str,
+) -> Option<String> {
+    let (name, subcommand) = crate::permissions::owning_command(custom_id)?;
+    if may_run_slash(ctx, guild_id, member, name, subcommand).await {
+        return None;
+    }
+    let command = subcommand.map_or_else(|| name.to_string(), |subcommand| format!("{name} {subcommand}"));
+    tracing::warn!(custom_id, user = ?member.map(|member| member.user.id), "Refused a form or menu: they may not use `/{command}`");
+    Some(format!("You do not have permission to use `/{command}`. Nothing was changed."))
+}
+
+/// Whether `member` may run `/name subcommand`.
+async fn may_run_slash(
+    ctx: &Context,
+    guild_id: Option<GuildId>,
+    member: Option<&Member>,
     name: &str,
-    subcommand: &str,
+    subcommand: Option<&str>,
 ) -> bool {
     let Some(member) = member else { return false };
     if member_is_owner_or_admin(ctx, guild_id, member).await {
         return true;
     }
     let permissions = { ctx.data.read().await.get::<crate::data::DiscordPermissionsKey>().cloned() };
-    permissions.is_some_and(|permissions| permissions.check_slash(member, name, None, Some(subcommand)))
+    permissions.is_some_and(|permissions| permissions.check_slash(member, name, None, subcommand))
 }
 
 pub(crate) async fn member_is_owner_or_admin(
     ctx: &Context,
     guild_id: Option<GuildId>,
-    member: &serenity::model::guild::Member,
+    member: &Member,
 ) -> bool {
     if member.permissions.is_some_and(|permissions| {
         permissions.contains(serenity::model::permissions::Permissions::ADMINISTRATOR)
@@ -300,7 +351,7 @@ async fn reconnect_voice_channel(ctx: &Context) {
     };
     let Some(channel_id) = config
         .string("audioChannelSf")
-        .and_then(|id| id.parse::<u64>().ok())
+        .and_then(crate::data::snowflake)
     else {
         return;
     };

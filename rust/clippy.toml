@@ -1,0 +1,4 @@
+# serenity's error type is 136 bytes, 8 over the default limit, and every
+# function that answers in Discord can return it. The size only matters where
+# an error is made and copied thousands of times a second.
+large-error-threshold = 144

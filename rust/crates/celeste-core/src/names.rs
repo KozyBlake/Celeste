@@ -93,8 +93,14 @@ pub fn to_visual_ascii(name: &str) -> Option<String> {
 /// separators are dropped, and the usual swaps (`1`, `I` and `l`; `0` and
 /// `o`; `rn` and `m`; `vv` and `w`) are folded together. `None` for names
 /// too short to compare without false alarms.
+///
+/// A name can also be built without one real Latin letter: `Аӏех` is all
+/// Cyrillic, and `🅱🅻🅰🅺🅴` is all symbols. Both are read by their shape here.
+/// That only matters next to another name, so a Cyrillic name is never
+/// remarked on for being Cyrillic.
 pub fn name_skeleton(name: &str) -> Option<String> {
-    let base = to_visual_ascii(name).or_else(|| to_ascii(name))?;
+    let name = open_enclosed_letters(name);
+    let base = by_shape(&name).or_else(|| to_visual_ascii(&name)).or_else(|| to_ascii(&name))?;
     let mut folded = String::with_capacity(base.len());
     for c in base.to_lowercase().chars() {
         match c {
@@ -107,6 +113,58 @@ pub fn name_skeleton(name: &str) -> Option<String> {
     }
     let folded = folded.replace("rn", "m").replace("vv", "w");
     (folded.chars().count() >= 3).then_some(folded)
+}
+
+/// The Latin letters a name looks like, when every letter in it looks like
+/// one.
+fn by_shape(name: &str) -> Option<String> {
+    let shaped: String = map_visual_latin_confusables(&strip_control_or_format(name))
+        .chars()
+        .map(|c| match c {
+            'һ' | 'н' | 'Һ' => 'h',
+            'в' => 'b',
+            'к' => 'k',
+            'м' => 'm',
+            'т' => 't',
+            'ԁ' => 'd',
+            'ѵ' => 'v',
+            'Ꮯ' => 'c',
+            other => other,
+        })
+        .collect();
+    let visual = to_visual_ascii(&shaped)?;
+    let letters = |text: &str| text.chars().filter(|c| is_letter_like(*c)).count();
+    (letters(&visual) == letters(&shaped)).then_some(visual)
+}
+
+/// Letters drawn in a circle, a box or brackets as plain ones. Two of the
+/// letters flags are made of are left alone, being a flag.
+fn open_enclosed_letters(name: &str) -> String {
+    let letter = |c: char, first: u32| char::from_u32(u32::from('A') + u32::from(c) - first);
+    let is_flag_part = |c: &char| ('\u{1F1E6}'..='\u{1F1FF}').contains(c);
+    let chars: Vec<char> = name.chars().collect();
+    let mut opened = String::with_capacity(name.len());
+    for run in chars.chunk_by(|a, b| is_flag_part(a) == is_flag_part(b)) {
+        if is_flag_part(&run[0]) && run.len() == 2 {
+            opened.extend(run);
+            continue;
+        }
+        opened.extend(run.iter().map(|&c| {
+            match c {
+                '\u{249C}'..='\u{24B5}' => letter(c, 0x249C),
+                '\u{24B6}'..='\u{24CF}' => letter(c, 0x24B6),
+                '\u{24D0}'..='\u{24E9}' => letter(c, 0x24D0),
+                '\u{1F110}'..='\u{1F129}' => letter(c, 0x1F110),
+                '\u{1F130}'..='\u{1F149}' => letter(c, 0x1F130),
+                '\u{1F150}'..='\u{1F169}' => letter(c, 0x1F150),
+                '\u{1F170}'..='\u{1F189}' => letter(c, 0x1F170),
+                '\u{1F1E6}'..='\u{1F1FF}' => letter(c, 0x1F1E6),
+                _ => None,
+            }
+            .unwrap_or(c)
+        }));
+    }
+    opened
 }
 
 /// Whether a name carries characters that draw nothing, or that reorder
@@ -233,6 +291,13 @@ pub fn sanitize_name_for_speech(display_name: &str) -> String {
     }
 }
 
+/// Text somebody else wrote, for reading out: without the characters that
+/// draw nothing or turn text around, and not going on for ever.
+pub fn sanitize_text_for_speech(text: &str) -> String {
+    const LONGEST: usize = 80;
+    collapse_whitespace(&strip_control_or_format(&crate::profile_text::as_typed(text))).chars().take(LONGEST).collect()
+}
+
 /// Port of `Names.describeScripts`: a spoken label for the non-Latin
 /// scripts in a name ("Cyrillic", "Cyrillic and Greek", "mixed scripts"),
 /// translated through the same message catalogue Java uses.
@@ -352,7 +417,27 @@ fn os_language() -> String {
             }
         }
     }
-    "en".to_string()
+    windows_language().unwrap_or_else(|| "en".to_string())
+}
+
+/// Windows keeps it in the account's settings, not in a variable.
+#[cfg(windows)]
+fn windows_language() -> Option<String> {
+    use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+    // LOCALE_NAME_MAX_LENGTH.
+    let mut name = [0u16; 85];
+    // SAFETY: Windows writes at most the length it is given, and returns how
+    // much of it that was, the closing zero included.
+    let written = unsafe { GetUserDefaultLocaleName(name.as_mut_ptr(), name.len() as i32) };
+    let written = usize::try_from(written).ok()?.checked_sub(1)?;
+    let name = String::from_utf16_lossy(name.get(..written)?);
+    let language = name.split('-').next().filter(|language| !language.is_empty())?;
+    Some(normalize_lang(&language.to_ascii_lowercase()))
+}
+
+#[cfg(not(windows))]
+fn windows_language() -> Option<String> {
+    None
 }
 
 /// A few deprecated ISO-639 codes are still what some systems report.
@@ -542,6 +627,22 @@ mod tests {
         assert_eq!(name_skeleton("hɑrm342"), name_skeleton("harm342"), "Latin alpha for a");
         assert_ne!(name_skeleton("Church"), name_skeleton("Chuck"));
         assert_eq!(name_skeleton("Al"), None, "too short to compare");
+    }
+
+    #[test]
+    fn names_without_a_latin_letter_are_read_by_their_shape() {
+        for (disguise, name) in [
+            ("Аӏех", "Alex"), ("Расо", "Paco"), ("Ѕсоре", "Scope"), ("Сһurch", "Church"), ("Ⓑlake", "Blake"),
+            ("🅱lake", "Blake"), ("🅱🅻🅰🅺🅴", "Blake"), ("🇧🇱🇦🇰🇪", "Blake"), ("⒝⒧⒜⒦⒠", "Blake"), ("Tокеr", "Toker"),
+        ] {
+            assert_eq!(name_skeleton(disguise), name_skeleton(name), "{disguise}");
+        }
+        assert_eq!(name_skeleton("Blake 🇺🇸"), name_skeleton("Blake"), "a flag is not letters");
+        // Names that are simply Russian are read by sound, as before.
+        assert_eq!(name_skeleton("Блэйк").as_deref(), Some("bleik".replace('i', "l").as_str()));
+        assert_ne!(name_skeleton("Дмитрий"), name_skeleton("Dmitry Smith"));
+        // How a name is spoken doesn't change.
+        assert_eq!(sanitize_name_for_speech("Расо"), "Cyrillic Raso");
     }
 
     #[test]

@@ -93,12 +93,6 @@ pub fn animated_emoji_enabled() -> bool {
     load_flag("animated_emoji.enabled", true)
 }
 
-/// Whether moderation-case evidence and attachment tracking are active.
-/// Default `true`.
-pub fn evidence_enabled() -> bool {
-    load_flag("evidence.enabled", true)
-}
-
 /// Whether the avatar-search subsystem is active. Default `true`.
 pub fn avatar_search_enabled() -> bool {
     load_flag("avatar_search.enabled", true)
@@ -107,11 +101,6 @@ pub fn avatar_search_enabled() -> bool {
 /// Whether the pronoun-validation subsystem is active. Default `true`.
 pub fn pronouns_enabled() -> bool {
     load_flag("pronouns.enabled", true)
-}
-
-/// Whether the VRChat-reports subsystem is active. Default `true`.
-pub fn vrchat_reports_enabled() -> bool {
-    load_flag("vrchat_reports.enabled", true)
 }
 
 /// Whether Celeste's interactive CLI is active. Default `true`.
@@ -129,10 +118,8 @@ pub fn is_enabled(key: &str) -> bool {
         "calendar.enabled" => calendar_enabled(),
         "aux_webhooks.enabled" => aux_webhooks_enabled(),
         "animated_emoji.enabled" => animated_emoji_enabled(),
-        "evidence.enabled" => evidence_enabled(),
         "avatar_search.enabled" => avatar_search_enabled(),
         "pronouns.enabled" => pronouns_enabled(),
-        "vrchat_reports.enabled" => vrchat_reports_enabled(),
         "cli_commands.enabled" => cli_commands_enabled(),
         other => {
             tracing::warn!("Unknown feature flag key `{}` requested; defaulting to false", other);
@@ -158,16 +145,14 @@ mod tests {
         assert!(calendar_enabled());
         assert!(aux_webhooks_enabled());
         assert!(animated_emoji_enabled());
-        assert!(evidence_enabled());
         assert!(avatar_search_enabled());
         assert!(pronouns_enabled());
-        assert!(vrchat_reports_enabled());
         assert!(cli_commands_enabled());
     }
 
     #[test]
     fn is_enabled_dispatches_by_key() {
-        assert_eq!(is_enabled("evidence.enabled"), evidence_enabled());
+        assert_eq!(is_enabled("pronouns.enabled"), pronouns_enabled());
         assert!(!is_enabled("not.a.real.key"));
     }
 }

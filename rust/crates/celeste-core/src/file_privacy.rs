@@ -43,6 +43,7 @@ const OWN_FILES: &[&str] = &[
     "moderation_tags.json",
     "auto_ban_groups.json",
     "pending_moderation_actions.json",
+    "managed_vrchat_clients.json",
     "good_pronoun.json",
     "bad_pronoun.json",
     "celeste.version",
@@ -61,7 +62,7 @@ fn is_own_file(name: &str) -> bool {
 /// Celeste's own folders in the data folder; everything inside them is
 /// Celeste's.
 #[cfg(unix)]
-const OWN_FOLDERS: &[&str] = &["usr", "gaud", "ex", "logs", "backups", "caches"];
+const OWN_FOLDERS: &[&str] = &["usr", "gaud", "ex", "raids", "logs", "backups", "caches"];
 
 /// Makes every file and folder this process creates from now on readable
 /// and writable by its owner only. Call once, early, before anything is

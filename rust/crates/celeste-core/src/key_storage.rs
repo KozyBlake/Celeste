@@ -56,11 +56,22 @@ pub(crate) type VaultFor<'a> = &'a dyn Fn(&str) -> Option<Box<dyn KeyVault>>;
 /// `Err` means the key is in a keyring that can't be read right now. The
 /// caller must not open the encrypted store at all in that case.
 pub fn resolve(data_dir: &Path) -> Result<String, String> {
-    if let Ok(pw) = std::env::var("CELESTE_GLOBAL_PW").or_else(|_| std::env::var("SCARLET_GLOBAL_PW")) {
-        return Ok(pw);
+    if let Some(password) = password_from_environment() {
+        return Ok(password);
     }
     let file_only = std::env::var("CELESTE_KEY_STORAGE").is_ok_and(|value| value.trim().eq_ignore_ascii_case("file"));
     resolve_with(data_dir, &system_vault, file_only)
+}
+
+/// `CELESTE_GLOBAL_PW`, or its old name. Set to nothing is the same as not
+/// set: opening the store with an empty password would put every saved login
+/// aside.
+pub(crate) fn password_from_environment() -> Option<String> {
+    ["CELESTE_GLOBAL_PW", "SCARLET_GLOBAL_PW"].iter().find_map(|name| usable_password(std::env::var(name).ok()))
+}
+
+fn usable_password(value: Option<String>) -> Option<String> {
+    value.filter(|password| !password.trim().is_empty())
 }
 
 /// Whether this data folder's key has been moved into the keyring.
@@ -315,6 +326,14 @@ mod tests {
         fn break_it(&self) {
             *self.broken.lock().unwrap() = true;
         }
+    }
+
+    #[test]
+    fn an_empty_password_is_no_password() {
+        assert_eq!(usable_password(Some(String::new())), None);
+        assert_eq!(usable_password(Some("  ".into())), None);
+        assert_eq!(usable_password(Some(" spaced ".into())).as_deref(), Some(" spaced "));
+        assert_eq!(usable_password(None), None);
     }
 
     #[test]

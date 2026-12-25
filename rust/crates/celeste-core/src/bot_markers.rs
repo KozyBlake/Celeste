@@ -74,36 +74,8 @@ impl BotMarkers {
     /// Rereads the file. Safe to call at any time; the in-memory set is
     /// swapped in atomically.
     pub fn load(&self) {
-        *self.markers.write().unwrap() = Self::load_file(&self.file);
-    }
-
-    fn load_file(file: &Path) -> BTreeSet<String> {
-        if !file.is_file() {
-            let values: Vec<&str> = DEFAULT_MARKERS.to_vec();
-            match serde_json::to_string_pretty(&values) {
-                Ok(json) => {
-                    if let Err(err) = crate::file_backups::write(file, &json) {
-                        tracing::error!("Exception saving {FILE_NAME}: {err}");
-                    }
-                }
-                Err(err) => tracing::error!("Exception serializing {FILE_NAME}: {err}"),
-            }
-            return DEFAULT_MARKERS.iter().map(|s| s.to_ascii_lowercase()).collect();
-        }
-        match std::fs::read_to_string(file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
-        {
-            Some(values) => values
-                .into_iter()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            None => {
-                tracing::error!("Exception loading {FILE_NAME} — using defaults");
-                DEFAULT_MARKERS.iter().map(|s| s.to_ascii_lowercase()).collect()
-            }
-        }
+        *self.markers.write().unwrap_or_else(|e| e.into_inner()) =
+            crate::profile_text::word_list(&self.file, DEFAULT_MARKERS);
     }
 
     /// The first marker found in `bio`, or `None`.
@@ -119,7 +91,7 @@ impl BotMarkers {
         let haystack = plain(bio);
         self.markers
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|marker| !plain(marker).is_empty())
             .find(|marker| haystack.contains(&plain(marker)))
@@ -128,40 +100,15 @@ impl BotMarkers {
 
     /// How many markers are active, for the settings screen.
     pub fn count(&self) -> usize {
-        self.markers.read().unwrap().len()
+        self.markers.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
-/// The ASCII character VRChat replaced with each lookalike in profile text.
-fn vrchat_original(c: char) -> char {
-    match c {
-        '\u{2024}' => '.',  // ONE DOT LEADER
-        '\u{2044}' => '/',  // FRACTION SLASH
-        '\u{02F8}' => ':',  // MODIFIER LETTER RAISED COLON
-        '\u{037E}' => ';',  // GREEK QUESTION MARK
-        '\u{201A}' => ',',  // SINGLE LOW-9 QUOTATION MARK
-        '\u{01C3}' => '!',  // LATIN LETTER RETROFLEX CLICK
-        '\u{2217}' => '*',  // ASTERISK OPERATOR
-        '\u{227A}' => '<',  // PRECEDES
-        '\u{227B}' => '>',  // SUCCEEDS
-        other => other,
-    }
-}
-
-/// Text as it was typed, for comparison: VRChat's substitutions reversed,
-/// compatibility forms folded (which turns the full-width `＠＃％＆＋（）［］｛｝｜`
-/// VRChat also uses back into ASCII), invisible formatting characters and
-/// whitespace removed, lower case.
+/// Text for comparison: as it was typed, without whitespace, in lower case.
 fn plain(text: &str) -> String {
-    use unicode_normalization::UnicodeNormalization;
-    text.chars()
-        .map(vrchat_original)
-        .nfkc()
-        .filter(|c| {
-            !c.is_whitespace()
-                && unicode_general_category::get_general_category(*c)
-                    != unicode_general_category::GeneralCategory::Format
-        })
+    crate::profile_text::as_typed(text)
+        .chars()
+        .filter(|c| !c.is_whitespace())
         .flat_map(char::to_lowercase)
         .collect()
 }

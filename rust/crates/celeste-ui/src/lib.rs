@@ -20,6 +20,7 @@
 //! sync).
 
 pub mod app;
+mod archive_job;
 pub mod data_dir_prompt;
 pub mod dialogs;
 pub mod guide;

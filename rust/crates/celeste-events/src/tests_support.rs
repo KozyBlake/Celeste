@@ -14,8 +14,11 @@ pub struct UiCalls {
     pub clears: usize,
     pub instance: Option<InstanceState>,
     pub cli: Vec<String>,
+    pub notifications: Vec<String>,
     /// Players as the UI would hold them, so updates can be asserted.
     pub players: Vec<ConnectedPlayer>,
+    /// Whose row panics when it is updated, for what a crash leaves behind.
+    pub crashes_on: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -50,6 +53,7 @@ impl CelesteUi for RecordingUi {
         row.pronouns_flagged = player.pronouns_flagged;
         row.is_rejoin_from_prev = player.is_rejoin_from_prev;
         row.watched_memberships = player.watched_memberships.clone();
+        row.raider = player.raider;
         calls.players.retain(|p| p.id != player.id);
         calls.players.push(row);
         calls.joins.push(player);
@@ -57,6 +61,7 @@ impl CelesteUi for RecordingUi {
 
     fn player_update(&self, _initial_preamble: bool, id: &str, update: &mut dyn FnMut(&mut ConnectedPlayer)) {
         let mut calls = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        assert_ne!(calls.crashes_on.as_deref(), Some(id), "the crash this test asked for");
         if let Some(player) = calls.players.iter_mut().find(|p| p.id == id) {
             update(player);
         }
@@ -76,6 +81,10 @@ impl CelesteUi for RecordingUi {
 
     fn append_cli_output(&self, text: &str) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).cli.push(text.to_string());
+    }
+
+    fn desktop_notification(&self, title: &str, body: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).notifications.push(format!("{title}: {body}"));
     }
 
     fn refresh_vrchat_api_status(&self, _status: &str) {}
@@ -113,6 +122,9 @@ impl crate::AuditEmitter for RecordingEmitter {
     async fn is_emitting(&self, _event_type: &str) -> bool {
         true
     }
+    async fn emit_action_failure(&self, what: &str, user: Option<(&str, &str)>, _why: &str) {
+        self.record(format!("failed:{what}:{}", user.map_or("", |(id, _)| id)));
+    }
     async fn emit_auto_ban_request(&self, _l: &str, u: &str, _d: &str, m: &str) -> bool {
         self.record(format!("auto_ban_request:{u}:{m}"));
         true
@@ -130,6 +142,12 @@ impl crate::AuditEmitter for RecordingEmitter {
     }
     async fn emit_user_brief_visit(&self, _t: NaiveDateTime, _l: &str, u: &str, _d: &str, s: &str) {
         self.record(format!("brief_visit:{u}:{s}"));
+    }
+    async fn emit_raid(&self, _l: &str, raid: &crate::RaidPost) -> Option<bool> {
+        let ids = raid.files.iter().filter(|(name, _)| name.starts_with("raid-ids"));
+        let listed: usize = ids.map(|(_, ids)| ids.lines().count()).sum();
+        self.record(format!("raid:{}:{listed}", raid.title));
+        Some(true)
     }
     async fn emit_staff_join(&self, _t: NaiveDateTime, _l: &str, u: &str, _d: &str) {
         self.record(format!("staff_join:{u}"));
@@ -172,23 +190,32 @@ impl crate::AuditEmitter for RecordingEmitter {
 }
 
 /// Records what would have been spoken.
+///
+/// Nothing is ever played, so everything submitted is still waiting and
+/// can be withdrawn.
 #[derive(Debug, Default, Clone)]
-pub struct RecordingTts(pub Arc<Mutex<Vec<String>>>);
+pub struct RecordingTts(pub Arc<Mutex<Vec<(String, String)>>>);
 
 impl RecordingTts {
     pub fn spoken(&self) -> Vec<String> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(_, text)| text.clone()).collect()
+    }
+    fn record(&self, marker: &str, text: String) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push((marker.to_string(), text));
     }
 }
 
 impl crate::TtsSink for RecordingTts {
-    fn speak(&self, _marker: &str, text: &str) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(text.to_string());
+    fn withdraw(&self, markers: &[String]) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|(marker, _)| !markers.contains(marker));
     }
-    fn speak_after_nuisance_alert(&self, _marker: &str, text: &str) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(format!("[nuisance chime] {text}"));
+    fn speak(&self, marker: &str, text: &str) {
+        self.record(marker, text.to_string());
     }
-    fn speak_mixed_character_name_alert(&self, _marker: &str, text: &str) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(format!("[mixed-name alert] {text}"));
+    fn speak_after_nuisance_alert(&self, marker: &str, text: &str) {
+        self.record(marker, format!("[nuisance chime] {text}"));
+    }
+    fn speak_mixed_character_name_alert(&self, marker: &str, text: &str) {
+        self.record(marker, format!("[mixed-name alert] {text}"));
     }
 }

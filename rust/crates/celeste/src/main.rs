@@ -14,10 +14,9 @@
 //!    with no display, connect Discord headlessly.
 //!
 //! Celeste's data-directory resolution uses `CELESTE_HOME` while retaining
-//! `SCARLET_HOME` as a compatibility alias. Scarlet's update check and its
-//! exit-code handling are deliberately dropped: Celeste has no release feed
-//! to check against.
-//! Application restart/self-relaunch is ported. See ../../PORTING.md.
+//! `SCARLET_HOME` as a compatibility alias. Restarting starts this program
+//! again, where Scarlet left through a special exit code. The update check is
+//! the window's; see `celeste_ui::update_check`.
 //!
 //! ## Why this isn't `#[tokio::main] async fn main()`
 //!
@@ -33,6 +32,7 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use celeste_core::jobs::keep_running;
 use celeste_core::settings::Settings;
 
 mod managed_supervisor;
@@ -427,16 +427,19 @@ fn run() -> anyhow::Result<ExitCode> {
     // retain Java's dirty-tracked behavior. Without this task, Discord ↔
     // VRChat account links and live-instance routing could remain only in
     // memory for the entire process lifetime and be lost after a crash.
-    runtime.spawn({
+    keep_running(runtime.handle(), "saving", {
         let data = shared.celeste_data.clone();
-        async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-            // `interval`'s first tick completes immediately; the stores are
-            // clean at startup, so consume it before entering the loop.
-            interval.tick().await;
-            loop {
+        move || {
+            let data = data.clone();
+            async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+                // `interval`'s first tick completes immediately; the stores are
+                // clean at startup, so consume it before entering the loop.
                 interval.tick().await;
-                data.save_dirty();
+                loop {
+                    interval.tick().await;
+                    data.save_all();
+                }
             }
         }
     });
@@ -464,8 +467,10 @@ fn run() -> anyhow::Result<ExitCode> {
     // handled after `eframe::run_native` returns below; this avoids exiting
     // from a Tokio worker while EGL/WGL is in the middle of a frame.
     let mut renderer_recovery = None;
+    let (closer, closing) = celeste_events::listener::closer();
     if headless {
         runtime.spawn({
+            let closer = closer.clone();
             let data = shared.celeste_data.clone();
             // This path leaves through `process::exit`, so it never reaches
             // the orderly exit below and has to clear the marker itself.
@@ -474,6 +479,7 @@ fn run() -> anyhow::Result<ExitCode> {
                 if let Some(celeste_discord::data::ProcessRequest::Restart) = process_requests.recv().await {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     data.save_all();
+                    closer.close().await;
                     if let Err(error) = celeste_core::self_crash::mark_exited(&marker_dir) {
                         tracing::debug!(%error, "Could not clear this run's marker");
                     }
@@ -498,7 +504,6 @@ fn run() -> anyhow::Result<ExitCode> {
         discord_http,
         discord_config,
         shared.celeste_data.clone(),
-        settings.clone(),
         shared.staff_list.clone(),
         shared.watched_users.clone(),
     ));
@@ -532,29 +537,46 @@ fn run() -> anyhow::Result<ExitCode> {
         )),
         emitter: audit_emitter.clone(),
     });
-    runtime.spawn(celeste_events::listener::run(listener, tailer_events));
+    runtime.spawn(celeste_events::listener::run(listener, tailer_events, closing));
 
     // Java independently reconciles tracked instance monitors every five
     // minutes and enforces the configured world/18+ policy every minute.
-    runtime.spawn(celeste_discord::events::instance_lifecycle::run(
-        shared.vrchat_client.clone(),
-        settings.clone(),
-        shared.celeste_data.clone(),
-        audit_emitter,
-        Arc::new(ui_state.clone()),
-    ));
-    runtime.spawn(celeste_discord::events::instance_lifecycle::run_fast_follow(
-        shared.vrchat_client.clone(),
-        settings.clone(),
-        Arc::new(ui_state.clone()),
-    ));
-
-    // Java's main loop continuously polls the VRChat group audit endpoint.
-    // This is separate from the local output-log listener above: it is what
-    // creates durable moderation records and Discord moderation threads.
-    runtime.spawn(celeste_discord::events::audit_poller::run(
-        celeste_discord::events::audit_poller::AuditPoller::new(&shared),
-    ));
+    //
+    // Its main loop also polls the VRChat group audit endpoint. That is
+    // separate from the local output-log listener above: it is what creates
+    // durable moderation records and Discord moderation threads.
+    {
+        let (jobs, ui) = (runtime.handle(), ui_state.clone());
+        let ui = move || -> Arc<dyn celeste_core::ui::CelesteUi> { Arc::new(ui.clone()) };
+        let (shared_state, emitter, window) = (shared.clone(), audit_emitter.clone(), ui.clone());
+        keep_running(jobs, "group instances", move || {
+            celeste_discord::events::instance_lifecycle::run(
+                shared_state.vrchat_client.clone(),
+                shared_state.settings.clone(),
+                shared_state.celeste_data.clone(),
+                emitter.clone(),
+                window(),
+            )
+        });
+        let (shared_state, window) = (shared.clone(), ui.clone());
+        keep_running(jobs, "following new instances", move || {
+            celeste_discord::events::instance_lifecycle::run_fast_follow(
+                shared_state.vrchat_client.clone(),
+                shared_state.settings.clone(),
+                window(),
+            )
+        });
+        let shared_state = shared.clone();
+        keep_running(jobs, "VRChat audit log", move || {
+            let poller =
+                celeste_discord::events::audit_poller::AuditPoller::new(&shared_state, audit_emitter.clone(), ui());
+            celeste_discord::events::audit_poller::run(poller)
+        });
+        let shared_state = shared.clone();
+        keep_running(jobs, "daily reports", move || {
+            celeste_discord::events::schedule::Schedule::new(&shared_state).run()
+        });
+    }
 
     // Report the VRChat session in the status bar. Whether the session
     // arrives from the setup wizard or from an unattended login differs by
@@ -563,70 +585,11 @@ fn run() -> anyhow::Result<ExitCode> {
     // invisible: the player table still fills from the log, but every
     // profile-derived column (account age, pronouns, rank, 18+) stays blank
     // with nothing saying why.
-    runtime.spawn({
+    keep_running(runtime.handle(), "sign-in status", {
         let slot = shared.vrchat_client.clone();
         let ui_state = ui_state.clone();
         let settings = settings.clone();
-        async move {
-            // How long a login is given before "signing in..." becomes
-            // "not signed in", so a slow 2FA prompt doesn't read as failure.
-            const GRACE: std::time::Duration = std::time::Duration::from_secs(30);
-            let started = std::time::Instant::now();
-            let mut signed_in = false;
-            loop {
-                let client = slot.read().await.clone();
-                match (client, signed_in) {
-                    (Some(client), false) => {
-                        signed_in = true;
-                        let status = match client.get_current_user().await {
-                            Ok(user) => match user.display_name {
-                                Some(name) => format!("VRChat: signed in as {name}"),
-                                None => "VRChat: signed in".to_string(),
-                            },
-                            Err(err) => format!("VRChat: session error ({err})"),
-                        };
-                        tracing::info!("{status}");
-                        ui_state.refresh_vrchat_api_status(status);
-
-                        // The window title names the group being watched.
-                        // Re-read the setting each pass rather than once at
-                        // startup, so switching groups retitles the window
-                        // without a restart; the lookup goes through the
-                        // day-old group cache, so repeating it costs
-                        // nothing after the first.
-                        let configured: Option<String> = settings
-                            .store
-                            .get_object(celeste_vrchat::client::GROUP_ID_KEY);
-                        match configured.filter(|id| !id.trim().is_empty()) {
-                            Some(group_id) => {
-                                let name = client
-                                    .get_group_cached(
-                                        &group_id,
-                                        false,
-                                        celeste_vrchat::entity_cache::within_1_day(),
-                                    )
-                                    .await
-                                    .ok()
-                                    .map(|group| group.name)
-                                    .filter(|name| !name.trim().is_empty());
-                                ui_state.set_group_name(name);
-                            }
-                            None => ui_state.set_group_name(None),
-                        }
-                    }
-                    (None, true) => {
-                        signed_in = false;
-                        ui_state.refresh_vrchat_api_status("VRChat: not signed in");
-                        ui_state.set_group_name(None);
-                    }
-                    (None, false) if started.elapsed() > GRACE => {
-                        ui_state.refresh_vrchat_api_status("VRChat: not signed in");
-                    }
-                    _ => {}
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            }
-        }
+        move || show_vrchat_session(slot.clone(), ui_state.clone(), settings.clone())
     });
 
     // Both launch paths move `shared` into their long-lived owner. Retain
@@ -670,6 +633,7 @@ fn run() -> anyhow::Result<ExitCode> {
         // runs: the last changes were lost and the next start reported a
         // crash.
         runtime.spawn({
+            let closer = closer.clone();
             let data = shutdown_data.clone();
             let data_dir = shutdown_data_dir.clone();
             async move {
@@ -677,6 +641,7 @@ fn run() -> anyhow::Result<ExitCode> {
                     Ok(why) => {
                         tracing::info!("Stopping because of {why}");
                         data.save_all();
+                        closer.close().await;
                         if let Err(error) = celeste_core::self_crash::mark_exited(&data_dir) {
                             tracing::debug!(%error, "Could not clear this run's marker");
                         }
@@ -758,6 +723,7 @@ fn run() -> anyhow::Result<ExitCode> {
     // confirmation path. The periodic saver limits hard-crash loss; this
     // makes every orderly exit durable.
     shutdown_data.save_all();
+    runtime.block_on(closer.close());
 
     // This run is ending on purpose, so the next one has nothing to report.
     // A marker left behind here would make every orderly exit look like a
@@ -797,6 +763,72 @@ fn run() -> anyhow::Result<ExitCode> {
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+/// Keeps the status bar and the window's title up to date with the sign-in.
+async fn show_vrchat_session(
+    slot: celeste_discord::data::SharedVrChatClient,
+    ui_state: celeste_ui::UiState,
+    settings: Arc<Settings>,
+) {
+    // How long a login is given before "signing in..." becomes
+    // "not signed in", so a slow 2FA prompt doesn't read as failure.
+    const GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+    let started = std::time::Instant::now();
+    let mut signed_in = false;
+    loop {
+        let client = slot.read().await.clone();
+        match (client, signed_in) {
+            (Some(client), false) => {
+                signed_in = true;
+                let status = match client.get_current_user().await {
+                    Ok(user) => match user.display_name {
+                        Some(name) => format!("VRChat: signed in as {name}"),
+                        None => "VRChat: signed in".to_string(),
+                    },
+                    Err(err) => format!("VRChat: session error ({err})"),
+                };
+                tracing::info!("{status}");
+                ui_state.refresh_vrchat_api_status(status);
+
+                // The window title names the group being watched.
+                // Re-read the setting each pass rather than once at
+                // startup, so switching groups retitles the window
+                // without a restart; the lookup goes through the
+                // day-old group cache, so repeating it costs
+                // nothing after the first.
+                let configured: Option<String> = settings
+                    .store
+                    .get_object(celeste_vrchat::client::GROUP_ID_KEY);
+                match configured.filter(|id| !id.trim().is_empty()) {
+                    Some(group_id) => {
+                        let name = client
+                            .get_group_cached(
+                                &group_id,
+                                false,
+                                celeste_vrchat::entity_cache::within_1_day(),
+                            )
+                            .await
+                            .ok()
+                            .map(|group| group.name)
+                            .filter(|name| !name.trim().is_empty());
+                        ui_state.set_group_name(name);
+                    }
+                    None => ui_state.set_group_name(None),
+                }
+            }
+            (None, true) => {
+                signed_in = false;
+                ui_state.refresh_vrchat_api_status("VRChat: not signed in");
+                ui_state.set_group_name(None);
+            }
+            (None, false) if started.elapsed() > GRACE => {
+                ui_state.refresh_vrchat_api_status("VRChat: not signed in");
+            }
+            _ => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
 }
 
 fn relaunch_current_process() -> anyhow::Result<()> {
@@ -1023,41 +1055,103 @@ fn spawn_vrchat_session_watchdog(
     >,
     health_reporter: Arc<celeste_discord::health::OpsHealthReporter>,
 ) {
-    runtime.spawn(async move {
-        const INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(90);
-        const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-        const RECOVERY_RETRY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    keep_running(runtime, "VRChat session check", move || {
+        watch_vrchat_session(
+            slot.clone(),
+            settings.clone(),
+            ui_state.clone(),
+            two_factor_tx.clone(),
+            health_reporter.clone(),
+        )
+    });
+}
 
-        tokio::time::sleep(INITIAL_DELAY).await;
-        let mut session_was_established = false;
-        let mut waiting_for_two_factor = false;
-        let mut last_recovery_attempt: Option<std::time::Instant> = None;
+async fn watch_vrchat_session(
+    slot: celeste_discord::data::SharedVrChatClient,
+    settings: Arc<Settings>,
+    ui_state: celeste_ui::UiState,
+    two_factor_tx: Option<
+        std::sync::mpsc::Sender<(Arc<celeste_vrchat::client::VrChatClient>, Vec<String>)>,
+    >,
+    health_reporter: Arc<celeste_discord::health::OpsHealthReporter>,
+) {
+    const INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(90);
+    const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+    const RECOVERY_RETRY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-        loop {
-            let current = slot.read().await.clone();
-            let mut must_recover = false;
-            let signed_out = celeste_vrchat::client::signed_out;
+    tokio::time::sleep(INITIAL_DELAY).await;
+    let mut session_was_established = false;
+    let mut waiting_for_two_factor = false;
+    let mut last_recovery_attempt: Option<std::time::Instant> = None;
 
-            if let Some(client) = current.as_ref() {
-                session_was_established = true;
-                waiting_for_two_factor = false;
-                match client.get_current_user().await {
-                    Ok(_) => {
-                        // `/auth/user` may rotate cookies; keep the durable
-                        // jar current after every successful probe.
-                        celeste_vrchat::client::save_session(&settings, client);
-                        let now = chrono::Utc::now();
-                        // Keep the informational timestamp useful without
-                        // rewriting registry.json every five minutes.
-                        if settings
-                            .last_auth_refresh
-                            .get_or_null()
-                            .is_none_or(|last| {
-                                now.signed_duration_since(last) >= chrono::Duration::hours(24)
-                            })
-                        {
-                            settings.last_auth_refresh.set(Some(now));
-                        }
+    loop {
+        let current = slot.read().await.clone();
+        let mut must_recover = false;
+        let signed_out = celeste_vrchat::client::signed_out;
+
+        if let Some(client) = current.as_ref() {
+            session_was_established = true;
+            waiting_for_two_factor = false;
+            match client.get_current_user().await {
+                Ok(_) => {
+                    // `/auth/user` may rotate cookies; keep the durable
+                    // jar current after every successful probe.
+                    celeste_vrchat::client::save_session(&settings, client);
+                    let now = chrono::Utc::now();
+                    // Keep the informational timestamp useful without
+                    // rewriting registry.json every five minutes.
+                    if settings
+                        .last_auth_refresh
+                        .get_or_null()
+                        .is_none_or(|last| {
+                            now.signed_duration_since(last) >= chrono::Duration::hours(24)
+                        })
+                    {
+                        settings.last_auth_refresh.set(Some(now));
+                    }
+                    health_reporter
+                        .recovered(
+                            "VRChat session",
+                            "The moderation account is authenticated again.",
+                        )
+                        .await;
+                }
+                Err(error) if error.is_unauthorized() => {
+                    must_recover = true;
+                }
+                Err(error) => {
+                    // Java treats non-401 responses and transport errors
+                    // as inconclusive so a network outage never destroys
+                    // a usable saved session.
+                    tracing::debug!(%error, "VRChat session health probe was inconclusive");
+                }
+            }
+        } else if session_was_established && !waiting_for_two_factor {
+            must_recover = true;
+        }
+
+        // Lost, not ended: whoever signed out meant it.
+        if must_recover && !signed_out() {
+            let now = std::time::Instant::now();
+            let retry_ready = last_recovery_attempt
+                .is_none_or(|last| now.duration_since(last) >= RECOVERY_RETRY);
+            if retry_ready {
+                last_recovery_attempt = Some(now);
+                tracing::warn!("VRChat session is no longer authorized; attempting unattended recovery");
+                health_reporter
+                    .incident(
+                        "VRChat session",
+                        "VRChat rejected Celeste's saved session. Automatic sign-in recovery has started.",
+                    )
+                    .await;
+
+                ui_state.refresh_vrchat_api_status("VRChat: session expired; reconnecting...");
+                match celeste_vrchat::client::login_with_stored_credentials_detailed(&settings).await {
+                    celeste_vrchat::client::StoredLogin::LoggedIn(client) => {
+                        *slot.write().await = Some(Arc::new(client));
+                        last_recovery_attempt = None;
+                        tracing::info!("VRChat session recovery succeeded");
+                        ui_state.refresh_vrchat_api_status("VRChat: session recovered");
                         health_reporter
                             .recovered(
                                 "VRChat session",
@@ -1065,76 +1159,32 @@ fn spawn_vrchat_session_watchdog(
                             )
                             .await;
                     }
-                    Err(error) if error.is_unauthorized() => {
-                        must_recover = true;
-                    }
-                    Err(error) => {
-                        // Java treats non-401 responses and transport errors
-                        // as inconclusive so a network outage never destroys
-                        // a usable saved session.
-                        tracing::debug!(%error, "VRChat session health probe was inconclusive");
-                    }
-                }
-            } else if session_was_established && !waiting_for_two_factor {
-                must_recover = true;
-            }
-
-            // Lost, not ended: whoever signed out meant it.
-            if must_recover && !signed_out() {
-                let now = std::time::Instant::now();
-                let retry_ready = last_recovery_attempt
-                    .is_none_or(|last| now.duration_since(last) >= RECOVERY_RETRY);
-                if retry_ready {
-                    last_recovery_attempt = Some(now);
-                    tracing::warn!("VRChat session is no longer authorized; attempting unattended recovery");
-                    health_reporter
-                        .incident(
-                            "VRChat session",
-                            "VRChat rejected Celeste's saved session. Automatic sign-in recovery has started.",
-                        )
-                        .await;
-
-                    ui_state.refresh_vrchat_api_status("VRChat: session expired; reconnecting...");
-                    match celeste_vrchat::client::login_with_stored_credentials_detailed(&settings).await {
-                        celeste_vrchat::client::StoredLogin::LoggedIn(client) => {
-                            *slot.write().await = Some(Arc::new(client));
-                            last_recovery_attempt = None;
-                            tracing::info!("VRChat session recovery succeeded");
-                            ui_state.refresh_vrchat_api_status("VRChat: session recovered");
-                            health_reporter
-                                .recovered(
-                                    "VRChat session",
-                                    "The moderation account is authenticated again.",
-                                )
-                                .await;
-                        }
-                        celeste_vrchat::client::StoredLogin::RequiresTwoFactor { client, methods } => {
-                            *slot.write().await = None;
-                            waiting_for_two_factor = true;
-                            ui_state.refresh_vrchat_api_status("VRChat: two-factor code required");
-                            if let Some(tx) = two_factor_tx.as_ref() {
-                                if tx.send((Arc::new(client), methods)).is_err() {
-                                    tracing::warn!("Could not open the VRChat two-factor prompt");
-                                }
-                            } else {
-                                tracing::warn!("VRChat session recovery requires two-factor authentication; restart with the UI to enter a code");
+                    celeste_vrchat::client::StoredLogin::RequiresTwoFactor { client, methods } => {
+                        *slot.write().await = None;
+                        waiting_for_two_factor = true;
+                        ui_state.refresh_vrchat_api_status("VRChat: two-factor code required");
+                        if let Some(tx) = two_factor_tx.as_ref() {
+                            if tx.send((Arc::new(client), methods)).is_err() {
+                                tracing::warn!("Could not open the VRChat two-factor prompt");
                             }
+                        } else {
+                            tracing::warn!("VRChat session recovery requires two-factor authentication; restart with the UI to enter a code");
                         }
-                        celeste_vrchat::client::StoredLogin::Unavailable
-                        | celeste_vrchat::client::StoredLogin::TryLater => {
-                            *slot.write().await = None;
-                            ui_state.refresh_vrchat_api_status(
-                                "VRChat: reconnect failed; retrying in 10 minutes",
-                            );
-                            tracing::warn!("VRChat unattended session recovery failed; retrying in 10 minutes");
-                        }
+                    }
+                    celeste_vrchat::client::StoredLogin::Unavailable
+                    | celeste_vrchat::client::StoredLogin::TryLater => {
+                        *slot.write().await = None;
+                        ui_state.refresh_vrchat_api_status(
+                            "VRChat: reconnect failed; retrying in 10 minutes",
+                        );
+                        tracing::warn!("VRChat unattended session recovery failed; retrying in 10 minutes");
                     }
                 }
             }
-
-            tokio::time::sleep(PROBE_INTERVAL).await;
         }
-    });
+
+        tokio::time::sleep(PROBE_INTERVAL).await;
+    }
 }
 
 /// Port of `ScarletCacheCleanup.maybeCleanup` and its six-hour schedule.
@@ -1147,45 +1197,48 @@ fn spawn_cache_cleanup(
     data_dir: std::path::PathBuf,
     settings: Arc<Settings>,
 ) {
-    runtime.spawn(async move {
-        const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
-        const MIN_BETWEEN: chrono::Duration = chrono::Duration::hours(1);
+    keep_running(runtime, "cache clean-up", move || clean_up_caches(data_dir.clone(), settings.clone()));
+}
 
-        loop {
-            if settings.cache_cleanup_enabled.get() {
-                let now = chrono::Utc::now();
-                let recently_cleaned = settings
-                    .last_cache_cleanup
-                    .get_or_null()
-                    .is_some_and(|last| now.signed_duration_since(last) < MIN_BETWEEN);
-                if !recently_cleaned {
-                    let days = settings.cache_cleanup_days.get().clamp(1, 30) as u64;
-                    let cutoff = std::time::SystemTime::now()
-                        - std::time::Duration::from_secs(days * 24 * 60 * 60);
-                    let vrchat_logs = celeste_vrchat::log_tail::resolve_vrc_app_data_dir();
-                    let eligible = celeste_core::cache_cleanup::collect_eligible(
-                        &data_dir,
-                        &vrchat_logs,
-                        cutoff,
-                    );
-                    let report = celeste_core::cache_cleanup::delete_files(&eligible);
-                    settings.last_cache_cleanup.set(Some(now));
-                    let freed = report.bytes_freed as f64 / (1024.0 * 1024.0);
-                    let could_not = if report.failed > 0 {
-                        format!(", and {} could not be deleted", report.failed)
-                    } else {
-                        String::new()
-                    };
-                    tracing::info!(
-                        "Cache clean-up finished: removed {} files ({freed:.1} MB) that had not been \
-                         touched in {days} days{could_not}",
-                        report.deleted
-                    );
-                }
+async fn clean_up_caches(data_dir: std::path::PathBuf, settings: Arc<Settings>) {
+    const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+    const MIN_BETWEEN: chrono::Duration = chrono::Duration::hours(1);
+
+    loop {
+        if settings.cache_cleanup_enabled.get() {
+            let now = chrono::Utc::now();
+            let recently_cleaned = settings
+                .last_cache_cleanup
+                .get_or_null()
+                // One from when this PC's clock was ahead counts as none.
+                .is_some_and(|last| (chrono::Duration::zero()..MIN_BETWEEN).contains(&(now - last)));
+            if !recently_cleaned {
+                let days = settings.cache_cleanup_days.get().clamp(1, 30) as u64;
+                let cutoff = std::time::SystemTime::now()
+                    - std::time::Duration::from_secs(days * 24 * 60 * 60);
+                let vrchat_logs = celeste_vrchat::log_tail::resolve_vrc_app_data_dir();
+                let eligible = celeste_core::cache_cleanup::collect_eligible(
+                    &data_dir,
+                    &vrchat_logs,
+                    cutoff,
+                );
+                let report = celeste_core::cache_cleanup::delete_files(&eligible);
+                settings.last_cache_cleanup.set(Some(now));
+                let freed = report.bytes_freed as f64 / (1024.0 * 1024.0);
+                let could_not = if report.failed > 0 {
+                    format!(", and {} could not be deleted", report.failed)
+                } else {
+                    String::new()
+                };
+                tracing::info!(
+                    "Cache clean-up finished: removed {} files ({freed:.1} MB) that had not been \
+                     touched in {days} days{could_not}",
+                    report.deleted
+                );
             }
-            tokio::time::sleep(CHECK_INTERVAL).await;
         }
-    });
+        tokio::time::sleep(CHECK_INTERVAL).await;
+    }
 }
 
 /// Why the data folder is the one it is, in a few words.

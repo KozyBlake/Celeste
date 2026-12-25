@@ -9,9 +9,9 @@ use serenity::client::Context;
 use serenity::model::application::{
     CommandInteraction, CommandOptionType, ComponentInteraction, ResolvedValue,
 };
-use serenity::model::id::RoleId;
 
 use crate::data::{PendingVrChatLinksKey, CelesteDataKey, SettingsKey};
+use crate::events::members::{self, configured_role};
 
 pub const NAME: &str = "link-vrchat-account";
 pub const VERIFY_PREFIX: &str = "linkvrc-verify:";
@@ -285,33 +285,33 @@ pub async fn verify(ctx: &Context, interaction: &ComponentInteraction) -> sereni
     let settings = { ctx.data.read().await.get::<SettingsKey>().cloned() };
     let mut result = format!(
         "Verified! Linked your Discord account to VRChat user [{}](https://vrchat.com/home/user/{}).",
-        pending.display_name, pending.vrc_id
+        crate::events::audit_emitter::escape_markdown(&pending.display_name),
+        pending.vrc_id
     );
     if let (Some(settings), Some(member)) = (settings.as_ref(), interaction.member.as_ref()) {
         if !pending.had_member_role {
-            let role_ok = match configured_role(&settings.members_role_sf.get()) {
-                Some(role) if member.roles.contains(&role) => true,
-                Some(role) => member.add_role(&ctx.http, role).await.is_ok(),
-                None => false,
-            };
-            result.push_str(if role_ok {
-                "\nYou've been given the member role."
-            } else {
-                "\nI couldn't assign your member role automatically. Please contact staff."
-            });
+            match configured_role(&settings.members_role_sf.get()) {
+                // Nothing to give, so nothing to say.
+                None => {}
+                Some(role) if member.roles.contains(&role) => {}
+                Some(role) => result.push_str(match member.add_role(&ctx.http, role).await {
+                    Ok(()) => "\nYou've been given the member role.",
+                    Err(_) => "\nI couldn't assign your member role automatically. Please contact staff.",
+                }),
+            }
         }
-        let configured_group = settings.auto_invite_group_id.get();
-        let group_id = if configured_group.is_empty()
-            || configured_group == "grp_abc12345-6789-0abc-def0-123456789abc"
-        {
-            context.group_id.as_str()
-        } else {
-            configured_group.as_str()
-        };
-        match context.client.create_group_invite(group_id, &pending.vrc_id, false).await {
-            Ok(()) => result.push_str("\nYou've been sent an invite to our VRChat group - check your VRChat notifications!"),
-            Err(err) => result.push_str(&format!("\nI couldn't send the VRChat group invite: {err}")),
+        let mut invited = false;
+        if settings.auto_invite_on_verify.get() {
+            match members::invite(ctx, settings, &pending.vrc_id).await {
+                Some(Ok(())) => {
+                    invited = true;
+                    result.push_str("\nYou've been sent an invite to our VRChat group - check your VRChat notifications!");
+                }
+                Some(Err(error)) => result.push_str(&format!("\nI couldn't send the VRChat group invite: {error}")),
+                None => {}
+            }
         }
+        members::announce(ctx, settings, interaction.user.id.get(), &pending.vrc_id, invited).await;
     }
     edit(ctx, interaction, &result, false).await
 }
@@ -330,14 +330,6 @@ async fn edit(
         .edit_response(&ctx.http, response)
         .await
         .map(|_| ())
-}
-
-fn configured_role(value: &str) -> Option<RoleId> {
-    if value.is_empty() || value == "1234567890" {
-        None
-    } else {
-        value.parse::<u64>().ok().map(RoleId::new)
-    }
 }
 
 #[cfg(test)]

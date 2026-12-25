@@ -71,9 +71,11 @@ fn validate_renderer(value: &str) -> Result<String, String> {
 /// OpenGL 1.1, far below the 3.3 egui_glow needs, while the Direct3D 12
 /// software rasterizer is part of the operating system and always present.
 /// Everywhere else OpenGL is the softer landing, because Mesa's llvmpipe is
-/// a complete software OpenGL, so "auto" already went through Glow.
+/// a complete software OpenGL. "auto" has already been through it.
 pub fn next_recovery_renderer(current: &str) -> Option<&'static str> {
     match current {
+        "vulkan" if !cfg!(windows) => Some("opengl"),
+        "opengl" if !cfg!(windows) => Some("software"),
         "auto" | "directx12" | "vulkan" => Some("software"),
         "software" if cfg!(windows) => Some("opengl"),
         _ => None,
@@ -620,11 +622,6 @@ fn notify_over_dbus(summary: &str, body: &str) -> zbus::Result<()> {
 /// On Linux this asks the desktop's notification service itself, the same
 /// request `notify-send` makes, so it works where that isn't installed.
 /// Nothing depends on it: with no such service there is no notification.
-///
-/// Windows is deliberately absent. Its native idiom for "a window wants
-/// you" is the taskbar flash, which Celeste already requests, and raising a
-/// real toast needs either a module that is not installed by default or
-/// hand-written WinRT XML.
 pub fn desktop_notification(summary: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
@@ -657,10 +654,40 @@ pub fn desktop_notification(summary: &str, body: &str) {
             tracing::debug!(%error, "osascript is unavailable; no desktop notification");
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        let (summary, body) = (summary.to_string(), body.to_string());
+        std::thread::spawn(move || {
+            if let Err(error) = notify_over_winrt(&summary, &body) {
+                tracing::debug!(%error, "Windows did not take a desktop notification");
+            }
+        });
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = (summary, body);
     }
+}
+
+#[cfg(target_os = "windows")]
+fn notify_over_winrt(summary: &str, body: &str) -> windows::core::Result<()> {
+    use windows::core::HSTRING;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager, ToastTemplateType};
+
+    const APP: &str = "KozyBlake.Celeste";
+    // Windows shows nothing from a program it has no name for.
+    windows_registry::CURRENT_USER
+        .create(format!(r"Software\Classes\AppUserModelId\{APP}"))?
+        .set_string("DisplayName", celeste_core::identity::APP_NAME)?;
+
+    let content = ToastNotificationManager::GetTemplateContent(ToastTemplateType::ToastText02)?;
+    let lines = content.GetElementsByTagName(&HSTRING::from("text"))?;
+    for (place, text) in [summary, body].into_iter().enumerate() {
+        // As text, never as markup: a player's name can hold anything.
+        lines.Item(place as u32)?.AppendChild(&content.CreateTextNode(&HSTRING::from(text))?)?;
+    }
+    let toast = ToastNotification::CreateToastNotification(&content)?;
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP))?.Show(&toast)
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -720,7 +747,7 @@ mod tests {
             }
             assert!(seen.len() <= 4, "recovery from {start} took too many steps: {seen:?}");
         }
-        assert_eq!(next_recovery_renderer("opengl"), None);
+        assert_eq!(next_recovery_renderer("opengl"), if cfg!(windows) { None } else { Some("software") });
     }
 
     /// Restricting Windows to Direct3D 12 is what left machines with Vulkan

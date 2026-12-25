@@ -481,6 +481,26 @@ mod tests {
     }
 }
 
+/// Text as it is safe to pass to a command-line speech engine.
+///
+/// Callouts carry names and messages other people choose, and these engines
+/// read the text from their argument list. Text starting with `-` is parsed
+/// as an option: eSpeak, given a display name like `-w/some/path`, wrote a
+/// sound file to that path instead of speaking, and with nothing after it
+/// spoke nothing at all, silencing that callout. A leading space is not
+/// spoken and stops every engine reading the text as an option. It is used
+/// rather than `--` because not every engine Celeste supports honours `--`.
+///
+/// `[[` starts a run of sound codes in eSpeak and in macOS's `say`, so a name
+/// holding it turned the rest of its own call-out into noise.
+pub fn safe_text_arg(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.starts_with('-') && !text.contains("[[") && !text.contains("]]") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let plain = text.replace("[[", " ").replace("]]", " ");
+    std::borrow::Cow::Owned(if plain.starts_with('-') { format!(" {plain}") } else { plain })
+}
+
 /// The command that renders `text` to a WAV at `output` using the engine
 /// named by `voice`.
 ///
@@ -497,23 +517,6 @@ mod tests {
 ///
 /// `None` when the engine named by `voice` is not installed. Callers fall
 /// back to whatever engine they can find.
-/// Text as it is safe to pass to a command-line speech engine.
-///
-/// Callouts carry names and messages other people choose, and these engines
-/// read the text from their argument list. Text starting with `-` is parsed
-/// as an option: eSpeak, given a display name like `-w/some/path`, wrote a
-/// sound file to that path instead of speaking, and with nothing after it
-/// spoke nothing at all, silencing that callout. A leading space is not
-/// spoken and stops every engine reading the text as an option. It is used
-/// rather than `--` because not every engine Celeste supports honours `--`.
-pub fn safe_text_arg(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.starts_with('-') {
-        std::borrow::Cow::Owned(format!(" {text}"))
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    }
-}
-
 pub fn render_command(
     voice: &str,
     text: &str,
@@ -595,6 +598,11 @@ mod render_command_tests {
         assert_eq!(safe_text_arg("--help"), " --help");
         assert_eq!(safe_text_arg("harm342 joined"), "harm342 joined");
         assert_eq!(safe_text_arg(""), "");
+        assert_eq!(safe_text_arg("Bob [[ joined. Known ban evader"), "Bob   joined. Known ban evader");
+        for sneaky in ["[[[[", "[[[", "-[[x]]", "[[-w/tmp/evil"] {
+            let safe = safe_text_arg(sneaky);
+            assert!(!safe.contains("[[") && !safe.contains("]]") && !safe.starts_with('-'), "{sneaky} became {safe}");
+        }
         if let Some((_, args)) =
             render_command("espeak-ng/en", "-w/tmp/evil hello", Path::new("/tmp/x.wav"))
         {

@@ -156,6 +156,8 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
     let Some((target, mention, roles)) = target(sub_options) else {
         return super::reply_ephemeral(ctx, command, "A user or role target is required.").await;
     };
+    // The role that is everybody has the server's own id.
+    let everyone = command.guild_id.map(|guild| serenity::model::id::RoleId::new(guild.get()));
 
     match subcommand.name {
         "set" => {
@@ -184,6 +186,15 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
                     .await
                 }
             };
+            let for_everyone = matches!(target, PermissionTarget::Role(role) if Some(role) == everyone);
+            if for_everyone && value == Some(true) && name.split(' ').next() == Some(NAME) {
+                return super::reply_ephemeral(
+                    ctx,
+                    command,
+                    "Nothing was changed: everybody in the server could then give themselves any permission. Allow this for a role or a person instead.",
+                )
+                .await;
+            }
             let previous = permissions.set(kind, target, name, value);
             let previous = match previous {
                 Ok(previous) => previous,
@@ -196,7 +207,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
                     .await
                 }
             };
-            let message = if previous == value {
+            let mut message = if previous == value {
                 format!(
                     "The {} permission `{name}` for {mention} is already {}",
                     kind.display(),
@@ -210,6 +221,11 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
                     bool_label(previous)
                 )
             };
+            if name == "*" && value == Some(true) {
+                message.push_str(&format!(
+                    "\nThat is everything but `/{NAME}`, which could be used to hand out any of it. Allow that by its own name."
+                ));
+            }
             super::reply_ephemeral(ctx, command, &message).await
         }
         "list" => {
@@ -218,7 +234,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
                 .map_or_else(|| PermissionType::ALL.to_vec(), |kind| vec![kind]);
             let mut sections = Vec::new();
             for kind in kinds {
-                let values = permissions.list(kind, target, &roles);
+                let values = permissions.list(kind, target, &roles, everyone);
                 let body = if values.is_empty() {
                     "(no explicit permissions)".to_string()
                 } else {

@@ -1,5 +1,6 @@
 //! Queues Celeste TTS announcements into Discord voice through Songbird.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,9 +18,18 @@ pub struct DiscordVoiceTts {
     config: Arc<crate::data::DiscordConfigStore>,
     settings: Arc<celeste_core::settings::Settings>,
     runtime: tokio::runtime::Handle,
+    withdrawn: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// The markers of the clips waiting in Songbird's queue.
+    queued: Arc<std::sync::Mutex<Vec<(uuid::Uuid, String)>>>,
 }
 
-enum VoiceRequest {
+struct VoiceRequest {
+    /// Which announcement it belongs to; see [`DiscordVoiceTts::withdraw`].
+    marker: String,
+    what: Sound,
+}
+
+enum Sound {
     Speak {
         text: String,
         voice: String,
@@ -69,8 +79,15 @@ impl DiscordVoiceTts {
         let status = Arc::new(std::sync::Mutex::new(TtsRouteStatus::default()));
         let worker_status = status.clone();
         let shared = (manager.clone(), config.clone(), settings.clone(), runtime.clone());
+        let withdrawn = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
+        let queued = Arc::new(std::sync::Mutex::new(Vec::<(uuid::Uuid, String)>::new()));
+        let (worker_withdrawn, worker_queued) = (withdrawn.clone(), queued.clone());
         runtime.spawn(async move {
-            while let Some(request) = receiver.recv().await {
+            let taken_back = |marker: &str| worker_withdrawn.lock().unwrap_or_else(|e| e.into_inner()).contains(marker);
+            while let Some(VoiceRequest { marker, what }) = receiver.recv().await {
+                if taken_back(&marker) {
+                    continue;
+                }
                 // Every one of these used to be a bare `continue`, so a
                 // missing voice channel looked exactly like a working
                 // config that simply never spoke. Say why, once per
@@ -86,7 +103,7 @@ impl DiscordVoiceTts {
                 };
                 let channel_id = config
                     .string("audioChannelSf")
-                    .and_then(|id| id.parse::<u64>().ok());
+                    .and_then(crate::data::snowflake);
                 let Some(channel_id) = channel_id else {
                     report(
                         &worker_status,
@@ -95,15 +112,15 @@ impl DiscordVoiceTts {
                     );
                     continue;
                 };
-                let result = match request {
-                    VoiceRequest::Speak { text, voice } => {
-                        synthesize_and_queue(manager.clone(), guild_id, channel_id, text, voice)
-                            .await
-                    }
-                    VoiceRequest::Audio { bytes, name } => {
-                        queue_bundled_audio(manager.clone(), guild_id, channel_id, bytes, name)
-                            .await
-                    }
+                let sound = match what {
+                    Sound::Speak { text, voice } => synthesize(&text, &voice).await,
+                    Sound::Audio { bytes, name } => bundled_audio(bytes, name),
+                };
+                let result = match sound {
+                    // It may have been taken back while it was being made.
+                    Ok(_) if taken_back(&marker) => continue,
+                    Ok(sound) => queue_audio(&manager, guild_id, channel_id, sound, marker, &worker_queued).await,
+                    Err(error) => Err(error),
                 };
                 match result {
                     Ok(()) => clear(&worker_status),
@@ -114,7 +131,7 @@ impl DiscordVoiceTts {
             }
         });
         let (manager, config, settings, runtime) = shared;
-        Self { sender, status, manager, config, settings, runtime }
+        Self { sender, status, manager, config, settings, runtime, withdrawn, queued }
     }
 
     /// The reason the last announcement didn't reach Discord voice, if any.
@@ -125,13 +142,41 @@ impl DiscordVoiceTts {
         }
     }
 
-    pub fn submit(&self, text: &str, voice: &str) {
+    pub fn submit(&self, marker: &str, text: &str, voice: &str) {
         if text.trim().is_empty() {
             return;
         }
-        let _ = self.sender.send(VoiceRequest::Speak {
-            text: text.to_string(),
-            voice: voice.to_string(),
+        let what = Sound::Speak { text: text.to_string(), voice: voice.to_string() };
+        let _ = self.sender.send(VoiceRequest { marker: marker.to_string(), what });
+    }
+
+    /// Takes back what was submitted under `markers` and hasn't begun.
+    pub fn withdraw(&self, markers: &[String]) {
+        {
+            let mut withdrawn = self.withdrawn.lock().unwrap_or_else(|e| e.into_inner());
+            // Earlier ones have long been dealt with.
+            withdrawn.clear();
+            withdrawn.extend(markers.iter().cloned());
+        }
+        let waiting: Vec<uuid::Uuid> = self
+            .queued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, marker)| markers.contains(marker))
+            .map(|(id, _)| *id)
+            .collect();
+        let Some(guild_id) = crate::data::configured_guild_id(&self.settings, &self.config) else { return };
+        let Some(call) = self.manager.get(GuildId::new(guild_id)) else { return };
+        self.runtime.spawn(async move {
+            call.lock().await.queue().modify_queue(|queue| {
+                // The first is playing.
+                let mut place = 0;
+                queue.retain(|track| {
+                    place += 1;
+                    place == 1 || !waiting.contains(&track.handle().uuid())
+                });
+            });
         });
     }
 
@@ -151,40 +196,28 @@ impl DiscordVoiceTts {
     /// Queue a bundled WAV before a spoken warning. The worker and
     /// Songbird queue preserve submission order, matching Java's single
     /// playback executor.
-    pub fn submit_audio(&self, bytes: &'static [u8], name: &'static str) {
-        let _ = self.sender.send(VoiceRequest::Audio { bytes, name });
+    pub fn submit_audio(&self, marker: &str, bytes: &'static [u8], name: &'static str) {
+        let _ = self.sender.send(VoiceRequest { marker: marker.to_string(), what: Sound::Audio { bytes, name } });
     }
 }
 
-async fn queue_bundled_audio(
-    manager: Arc<songbird::Songbird>,
-    guild_id: u64,
-    channel_id: u64,
-    bytes: &'static [u8],
-    name: &'static str,
-) -> anyhow::Result<()> {
+fn bundled_audio(bytes: &'static [u8], name: &'static str) -> anyhow::Result<songbird::input::Input> {
     anyhow::ensure!(
         bytes.starts_with(b"RIFF") && bytes.len() > 44,
         "bundled alert is not a valid WAV"
     );
     tracing::debug!(name, "Queueing a bundled alert for Discord");
-    queue_audio(manager, guild_id, channel_id, bytes.into()).await
+    Ok(bytes.into())
 }
 
 /// How long a speech program may take over one announcement.
 const SYNTHESIS_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
-async fn synthesize_and_queue(
-    manager: Arc<songbird::Songbird>,
-    guild_id: u64,
-    channel_id: u64,
-    text: String,
-    voice: String,
-) -> anyhow::Result<()> {
+async fn synthesize(text: &str, voice: &str) -> anyhow::Result<songbird::input::Input> {
     let output = celeste_core::paths::sound_scratch_dir().join(format!("celeste-tts-{}.wav", uuid::Uuid::new_v4()));
     // A speech program that hangs would silence every later announcement.
     // Dropping the attempt also ends the program (`kill_on_drop`).
-    let synthesized = tokio::time::timeout(SYNTHESIS_LIMIT, synthesize_wav(&output, &text, &voice))
+    let synthesized = tokio::time::timeout(SYNTHESIS_LIMIT, synthesize_wav(&output, text, voice))
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("the speech program took longer than {} seconds", SYNTHESIS_LIMIT.as_secs())));
     // Speech programs only write files. It is played from memory, so the
@@ -197,17 +230,25 @@ async fn synthesize_and_queue(
     // here where we can still say what happened.
     let audio = audio.map_err(|error| anyhow::anyhow!("the speech synthesizer wrote no audio file ({error})"))?;
     anyhow::ensure!(!audio.is_empty(), "the speech synthesizer produced an empty audio file");
-    queue_audio(manager, guild_id, channel_id, audio.into()).await
+    Ok(audio.into())
 }
 
 async fn queue_audio(
-    manager: Arc<songbird::Songbird>,
+    manager: &songbird::Songbird,
     guild_id: u64,
     channel_id: u64,
     audio: songbird::input::Input,
+    marker: String,
+    queued: &std::sync::Mutex<Vec<(uuid::Uuid, String)>>,
 ) -> anyhow::Result<()> {
     let call = manager.join(GuildId::new(guild_id), ChannelId::new(channel_id)).await?;
-    call.lock().await.enqueue_input(audio).await;
+    let mut call = call.lock().await;
+    let added = call.enqueue_input(audio).await.uuid();
+    let waiting: HashSet<uuid::Uuid> = call.queue().current_queue().iter().map(|track| track.uuid()).collect();
+    drop(call);
+    let mut queued = queued.lock().unwrap_or_else(|e| e.into_inner());
+    queued.retain(|(id, _)| waiting.contains(id));
+    queued.push((added, marker));
     tracing::info!(guild_id, channel_id, "Queued Discord TTS audio");
     Ok(())
 }

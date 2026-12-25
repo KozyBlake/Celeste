@@ -1,12 +1,13 @@
 //! `/vrchat-animated-emoji` GIF-to-spritesheet commands.
 
-
 use serenity::builder::{
     CreateAttachment, CreateCommand, CreateCommandOption, CreateInteractionResponseFollowup,
 };
 use serenity::client::Context;
 use serenity::model::application::CommandType;
 use serenity::model::application::{CommandInteraction, CommandOptionType, ResolvedValue};
+
+use crate::url_guard::{download_public, Sites};
 
 pub const NAME: &str = "vrchat-animated-emoji";
 
@@ -83,7 +84,11 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
                 .filter(|name| !name.is_empty())
                 .unwrap_or("animated-emoji.gif")
                 .to_string();
-            match download_gif(parsed).await {
+            let sites = match command.member.as_deref() {
+                Some(member) if crate::handler::member_is_owner_or_admin(ctx, command.guild_id, member).await => Sites::Any,
+                _ => Sites::Known,
+            };
+            match download_gif(parsed, sites).await {
                 Ok(bytes) => (name, bytes),
                 Err(err) => {
                     return super::reply_ephemeral(
@@ -118,7 +123,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
                     .await
                 }
             };
-            match crate::url_guard::download_public(parsed, celeste_gif::sprite_sheet::MAX_GIF_BYTES).await {
+            match download_public(parsed, celeste_gif::sprite_sheet::MAX_GIF_BYTES, Sites::Known).await {
                 Ok(bytes) => (attachment.filename.clone(), bytes),
                 Err(err) => {
                     return super::reply_ephemeral(
@@ -151,7 +156,7 @@ async fn run_message(ctx: &Context, command: &CommandInteraction) -> serenity::R
             return super::reply_ephemeral(ctx, command, &format!("Invalid Tenor URL: {err}")).await
         }
     };
-    let bytes = match download_gif(url).await {
+    let bytes = match download_gif(url, Sites::Known).await {
         Ok(bytes) => bytes,
         Err(err) => {
             return super::reply_ephemeral(ctx, command, &format!("Could not download GIF: {err}"))
@@ -203,9 +208,9 @@ async fn send_sheet(
         .map(|_| ())
 }
 
-async fn download_gif(mut url: reqwest::Url) -> Result<Vec<u8>, String> {
+async fn download_gif(mut url: reqwest::Url, sites: Sites) -> Result<Vec<u8>, String> {
     if url.host_str() == Some("tenor.com") && url.path().starts_with("/view/") {
-        let html_bytes = crate::url_guard::download_public(url.clone(), 2 * 1024 * 1024).await?;
+        let html_bytes = download_public(url.clone(), 2 * 1024 * 1024, sites).await?;
         let html = String::from_utf8_lossy(&html_bytes);
         let pattern = regex::Regex::new(
             r#"(?is)<meta[^>]+(?:name|property)=[\"']twitter:image[\"'][^>]+content=[\"']([^\"']+)[\"']|<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:name|property)=[\"']twitter:image[\"']"#,
@@ -221,6 +226,6 @@ async fn download_gif(mut url: reqwest::Url) -> Result<Vec<u8>, String> {
             .as_str();
         url = url.join(image_url).map_err(|err| err.to_string())?;
     }
-    crate::url_guard::download_public(url, celeste_gif::sprite_sheet::MAX_GIF_BYTES).await
+    download_public(url, celeste_gif::sprite_sheet::MAX_GIF_BYTES, sites).await
 }
 

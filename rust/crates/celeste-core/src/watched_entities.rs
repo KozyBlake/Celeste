@@ -32,7 +32,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::unique_strings::UniqueStrings;
-use crate::watched_groups::{ImportCount, WatchedGroupType};
+use crate::watched_groups::{imported_type, tidy_id, usable, without_mark, ImportCount, WatchedGroupType};
 
 /// Port of `VrcIds.id_user`: a legacy 10-character alphanumeric id, or
 /// `usr_<uuid>`.
@@ -105,15 +105,11 @@ pub struct WatchedEntities {
 
 impl WatchedEntities {
     /// Port of the constructor + `load()`: only entries whose `id` passes
-    /// `validate_id` are kept, matching Java's `idValid.test(id)` filter.
+    /// `validate_id` are used, matching Java's `idValid.test(id)` filter.
     pub fn open(dir: &Path, file_name: &str, validate_id: fn(&str) -> bool) -> Self {
         let file = dir.join(file_name);
-        let (loaded, unknown) = crate::file_backups::read_list::<WatchedEntity>(&file);
-        let entities = loaded
-            .into_iter()
-            .filter(|e| validate_id(&e.id))
-            .map(|e| (e.id.clone(), e))
-            .collect();
+        let (loaded, mut unknown) = crate::file_backups::read_list::<WatchedEntity>(&file);
+        let entities = usable(loaded, &mut unknown, |entity| &mut entity.id, validate_id);
         let list = WatchedEntities {
             file,
             validate_id,
@@ -167,7 +163,7 @@ impl WatchedEntities {
 
     pub fn import_json(&self, input: &[u8]) -> Result<ImportCount> {
         let entities: Vec<Option<WatchedEntity>> =
-            serde_json::from_slice(input).context("parsing watched entities JSON")?;
+            serde_json::from_slice(without_mark(input)).context("parsing watched entities JSON")?;
         Ok(self.import_entities(entities.into_iter().flatten()))
     }
 
@@ -187,7 +183,7 @@ impl WatchedEntities {
                 );
             }
             let mut entity = WatchedEntity::new(&record[0]);
-            entity.r#type = legacy_type(&record[1]);
+            entity.r#type = imported_type(&record[1]);
             entity.critical = record[3].eq_ignore_ascii_case("true");
             entity.message = Some(record[4].to_string());
             for tag in record[5]
@@ -206,7 +202,12 @@ impl WatchedEntities {
         let mut count = ImportCount::default();
         {
             let mut current = self.entities.lock().unwrap_or_else(|e| e.into_inner());
-            for entity in entities.into_iter().filter(|entity| (self.validate_id)(&entity.id)) {
+            for mut entity in entities {
+                entity.id = tidy_id(&entity.id);
+                if !(self.validate_id)(&entity.id) {
+                    count.ignored += 1;
+                    continue;
+                }
                 match current.entry(entity.id.clone()) {
                     std::collections::hash_map::Entry::Occupied(_) => count.kept += 1,
                     std::collections::hash_map::Entry::Vacant(slot) => {
@@ -269,16 +270,6 @@ impl WatchedEntities {
         };
         self.save();
         Some(updated)
-    }
-}
-
-fn legacy_type(value: &str) -> WatchedGroupType {
-    match value {
-        "TOXIC" => WatchedGroupType::Malicious,
-        "WATCH" => WatchedGroupType::Nuisance,
-        "SPECIAL" => WatchedGroupType::Community,
-        "PARTNER" => WatchedGroupType::Affiliated,
-        _ => WatchedGroupType::Other,
     }
 }
 

@@ -103,26 +103,49 @@ fn backup(target: &Path, keep: usize) {
     prune(&dir, &name, keep);
 }
 
+/// How many days before the kept backups still have one.
+const DAYS_KEPT: usize = 7;
+
+/// Keeps the newest `keep`, and one from each of the days before those. A
+/// busy minute can fill all of the first group, and then nothing from before
+/// it would be left to go back to.
 fn prune(dir: &Path, base_name: &str, keep: usize) {
-    let mut backups = list_backups(dir, base_name);
-    if backups.len() <= keep {
-        return;
-    }
-    // newest first (the timestamp stamp sorts lexically)
-    backups.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-    for old in &backups[keep..] {
+    let backups = list_backups(dir, base_name);
+    let mut days: Vec<_> = backups.iter().take(keep).filter_map(|path| backup_time(path)).map(|time| time.date()).collect();
+    let recent = days.len();
+    for old in backups.iter().skip(keep) {
+        if let Some(day) = backup_time(old).filter(|time| !is_ahead(*time)).map(|time| time.date()) {
+            if !days.contains(&day) && days.len() < recent + DAYS_KEPT {
+                days.push(day);
+                continue;
+            }
+        }
         if fs::remove_file(old).is_err() {
             tracing::debug!("Could not prune old backup {}", old.display());
         }
     }
 }
 
+/// When a backup was made, from its name.
+fn backup_time(path: &Path) -> Option<chrono::NaiveDateTime> {
+    let stamp = path.file_name()?.to_str()?.strip_suffix(".bak")?.rsplit('.').next()?;
+    chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok()
+}
+
+/// Made while the clock was ahead of where it is now.
+fn is_ahead(time: chrono::NaiveDateTime) -> bool {
+    time > chrono::Local::now().naive_local() + chrono::Duration::minutes(1)
+}
+
+/// The backups of `base_name`, newest first. One made while the clock was
+/// ahead goes last: it would otherwise look newer than every real one, and
+/// push each new backup out as soon as it was made.
 fn list_backups(dir: &Path, base_name: &str) -> Vec<PathBuf> {
     let prefix = format!("{base_name}.");
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    entries
+    let mut backups: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| {
@@ -130,7 +153,11 @@ fn list_backups(dir: &Path, base_name: &str) -> Vec<PathBuf> {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".bak"))
         })
-        .collect()
+        .collect();
+    // The timestamp sorts lexically.
+    backups.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    backups.sort_by_key(|path| backup_time(path).is_some_and(is_ahead));
+    backups
 }
 
 /// Dated backups for `target` (from the sibling `backups/` folder), newest
@@ -143,9 +170,14 @@ pub fn backups_newest_first(target: &Path) -> Vec<PathBuf> {
     let Some(name) = target.file_name().and_then(|n| n.to_str()) else {
         return Vec::new();
     };
-    let mut backups = list_backups(&dir, name);
-    backups.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-    backups
+    list_backups(&dir, name)
+}
+
+/// `bytes` as text, without the mark some Windows editors put at the start,
+/// which no JSON reader accepts.
+pub fn plain_text(bytes: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(text.strip_prefix('\u{feff}').unwrap_or(text))
 }
 
 /// Reads `target` with `parse`, or `None` when there is no such file.
@@ -155,7 +187,7 @@ pub fn backups_newest_first(target: &Path) -> Vec<PathBuf> {
 /// then write that blank over them. The damaged file is kept under another
 /// name and the newest backup that still reads takes its place.
 pub fn read_or_recover<T>(target: &Path, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
-    let read = |path: &Path| fs::read(path).map(|bytes| std::str::from_utf8(&bytes).ok().and_then(&parse));
+    let read = |path: &Path| fs::read(path).map(|bytes| plain_text(&bytes).and_then(&parse));
     let problem = match read(target) {
         Ok(Some(value)) => return Some(value),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
@@ -173,7 +205,7 @@ pub fn read_or_recover<T>(target: &Path, parse: impl Fn(&str) -> Option<T>) -> O
 
 /// The newest backup of `target` that still reads, put back in its place.
 pub fn recover<T>(target: &Path, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
-    let read = |path: &Path| fs::read(path).map(|bytes| std::str::from_utf8(&bytes).ok().and_then(&parse));
+    let read = |path: &Path| fs::read(path).map(|bytes| plain_text(&bytes).and_then(&parse));
     for backup in backups_newest_first(target) {
         if let Ok(Some(value)) = read(&backup) {
             tracing::warn!("Using the backup {} in place of {}", backup.display(), target.display());
@@ -300,6 +332,58 @@ mod tests {
         }
         let backups = backups_newest_first(&target);
         assert!(backups.len() <= 1, "expected at most 1 backup, got {}", backups.len());
+    }
+
+    fn days_ago(days: i64, second: u32) -> String {
+        let day = chrono::Local::now().date_naive() - chrono::Duration::days(days);
+        format!("s.json.{}-0000{second:02}.bak", day.format("%Y%m%d"))
+    }
+
+    /// Dragging one slider used up every backup there was.
+    #[test]
+    fn a_burst_of_saves_leaves_a_backup_from_each_earlier_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        fs::create_dir(&backups).unwrap();
+        for day in 1..=12 {
+            for second in [1, 2] {
+                fs::write(backups.join(days_ago(day, second)), "old").unwrap();
+            }
+        }
+        let target = dir.path().join("s.json");
+        for number in 0..3 {
+            write_keep(&target, &number.to_string(), 1).unwrap();
+        }
+        let left = backups_newest_first(&target);
+        assert_eq!(left.len(), 1 + DAYS_KEPT);
+        assert_eq!(left[1], backups.join(days_ago(1, 2)), "the day's last one");
+        assert_eq!(left[DAYS_KEPT], backups.join(days_ago(7, 2)));
+    }
+
+    #[test]
+    fn backups_made_while_the_clock_was_ahead_come_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        fs::create_dir(&backups).unwrap();
+        for second in 0..10 {
+            fs::write(backups.join(days_ago(-400, second)), "\"ahead\"").unwrap();
+        }
+        let target = dir.path().join("s.json");
+        write(&target, "\"first\"").unwrap();
+        write(&target, "\"second\"").unwrap();
+        assert_eq!(fs::read_to_string(&backups_newest_first(&target)[0]).unwrap(), "\"first\"");
+        fs::write(&target, "dam").unwrap();
+        let recovered: String = read_or_recover(&target, |text| serde_json::from_str(text).ok()).unwrap();
+        assert_eq!(recovered, "first");
+    }
+
+    #[test]
+    fn a_file_saved_by_a_windows_editor_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("s.json");
+        fs::write(&target, "\u{feff}[1, 2]").unwrap();
+        let numbers: Vec<i32> = read_or_recover(&target, |text| serde_json::from_str(text).ok()).unwrap();
+        assert_eq!(numbers, [1, 2]);
     }
 
     #[test]

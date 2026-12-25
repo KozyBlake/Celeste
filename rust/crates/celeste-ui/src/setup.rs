@@ -48,6 +48,7 @@ use celeste_core::settings::file_valued::FileValued;
 use celeste_core::settings::registry::{registry_string_encrypted, RegistryStringValued};
 use celeste_core::settings::store::SettingsStore;
 use celeste_core::settings::Settings;
+use crate::archive_job::ArchiveJob;
 use celeste_vrchat::client::{
     LoginOutcome, VrChatClient, VrChatError, GROUP_ID_KEY as VRCHAT_GROUP_ID_KEY,
 };
@@ -90,6 +91,8 @@ enum Stage {
         overlaps: Vec<String>,
         mode: celeste_core::legacy_import::ImportMode,
         error: Option<String>,
+        /// The archive being unpacked.
+        reading: Option<ArchiveJob>,
     },
     SetupProfile {
         selected: SetupProfile,
@@ -387,10 +390,6 @@ impl SetupWizard {
         wizard
     }
 
-    /// Reopens only the integration steps that are still missing when a
-    /// user changes their mind during the guided tour. Existing secrets and
-    /// configuration are preserved; this merely makes skipped prompts
-    /// eligible to appear again.
     /// Integrations this install does not have, named for a person.
     ///
     /// Used for the final offer at the end of setup. Based on what is
@@ -416,6 +415,10 @@ impl SetupWizard {
         missing
     }
 
+    /// Reopens only the integration steps that are still missing when a
+    /// user changes their mind during the guided tour. Existing secrets and
+    /// configuration are preserved; this merely makes skipped prompts
+    /// eligible to appear again.
     pub fn for_full_setup(
         settings: &Arc<Settings>,
         runtime_handle: tokio::runtime::Handle,
@@ -580,6 +583,7 @@ impl SetupWizard {
             overlaps,
             mode: celeste_core::legacy_import::ImportMode::Merge,
             error: None,
+            reading: None,
         }
     }
 
@@ -851,13 +855,18 @@ impl SetupWizard {
                             format!("Celeste could not check group membership: {error}")
                         })?;
                     match member {
-                        Some(member) => group
-                            .roles
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter(|role| member.role_ids.contains(&role.id))
-                            .flat_map(|role| role.permissions)
-                            .collect::<Vec<_>>(),
+                        Some(member) => {
+                            let held = member
+                                .role_ids
+                                .ok_or("VRChat did not say which roles Celeste's account has.")?;
+                            group
+                                .roles
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|role| held.contains(&role.id))
+                                .flat_map(|role| role.permissions.unwrap_or_default())
+                                .collect::<Vec<_>>()
+                        }
                         None => Vec::new(),
                     }
                 };
@@ -1392,10 +1401,11 @@ impl SetupWizard {
                                 overlaps,
                                 mode,
                                 error,
+                                reading,
                             } => render_legacy_import_stage(
                                 ui,
                                 &self.settings.data_dir,
-                                LegacyImportState { detected, archive, overlaps, mode, error },
+                                LegacyImportState { detected, archive, overlaps, mode, error, reading },
                                 &mut action,
                             ),
                             Stage::SetupProfile { selected } => {
@@ -1501,13 +1511,13 @@ impl SetupWizard {
     }
 }
 
-/// "Discord" / "VRChat" / "Discord and VRChat".
 /// The bot invite link, with the application id left for the person to fill
 /// in.
 fn invite_link() -> String {
     celeste_discord::setup_guide::invite_url(0).replace("client_id=0", "client_id=CLIENT_ID")
 }
 
+/// "Discord" / "VRChat" / "Discord and VRChat".
 fn join_words(words: &[&str]) -> String {
     match words {
         [] => String::new(),
@@ -1785,7 +1795,7 @@ fn render_vibecoded_notice(ui: &mut egui::Ui, action: &mut Action) {
 }
 
 /// The legacy-import stage's own mutable state, lent to the renderer for
-/// one frame. Grouped because these five always travel together and four of
+/// one frame. Grouped because these always travel together and most of
 /// them are `&mut Option<..>`, which positional arguments cannot keep apart.
 struct LegacyImportState<'a> {
     detected: &'a mut Option<std::path::PathBuf>,
@@ -1793,6 +1803,7 @@ struct LegacyImportState<'a> {
     overlaps: &'a mut Vec<String>,
     mode: &'a mut celeste_core::legacy_import::ImportMode,
     error: &'a mut Option<String>,
+    reading: &'a mut Option<ArchiveJob>,
 }
 
 fn render_legacy_import_stage(
@@ -1801,7 +1812,26 @@ fn render_legacy_import_stage(
     state: LegacyImportState<'_>,
     action: &mut Action,
 ) {
-    let LegacyImportState { detected, archive, overlaps, mode, error } = state;
+    let LegacyImportState { detected, archive, overlaps, mode, error, reading } = state;
+    if let Some(result) = reading.as_ref().and_then(ArchiveJob::poll) {
+        *reading = None;
+        match result {
+            Ok((unpacked, from)) => {
+                if archive.take().is_some() {
+                    if let Some(previous) = detected.as_deref() {
+                        celeste_core::legacy_archive::cleanup_staging(previous, destination);
+                    }
+                }
+                *overlaps = celeste_core::legacy_import::inspect(&unpacked, destination)
+                    .map(|plan| plan.overlapping_files)
+                    .unwrap_or_default();
+                *detected = Some(unpacked);
+                *archive = Some(from);
+                *error = None;
+            }
+            Err(message) => *error = Some(message),
+        }
+    }
     ui.heading("Bring your Scarlet data into Celeste");
     ui.add_space(8.0);
     ui.label(
@@ -1868,6 +1898,10 @@ fn render_legacy_import_stage(
         );
     }
     ui.add_space(16.0);
+    if let Some(job) = reading {
+        job.show(ui);
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
         if ui.button("Back").clicked() {
             *action = Action::Back;
@@ -1900,27 +1934,7 @@ fn render_legacy_import_stage(
         }
         if ui.button("Choose archive...").clicked() {
             match crate::dialogs::pick_archive("Choose a Scarlet data archive", None) {
-                Ok(Some(path)) => match celeste_core::legacy_archive::prepare(&path, destination) {
-                    Ok(staged) => {
-                        if archive.take().is_some() {
-                            if let Some(previous) = detected.as_deref() {
-                                celeste_core::legacy_archive::cleanup_staging(
-                                    previous,
-                                    destination,
-                                );
-                            }
-                        }
-                        *overlaps = celeste_core::legacy_import::inspect(&staged, destination)
-                            .map(|plan| plan.overlapping_files)
-                            .unwrap_or_default();
-                        *detected = Some(staged);
-                        *archive = Some(path);
-                        *error = None;
-                    }
-                    Err(import_error) => {
-                        *error = Some(format!("Could not read the archive: {import_error}"))
-                    }
-                },
+                Ok(Some(path)) => *reading = Some(ArchiveJob::start(path, destination)),
                 Ok(None) => {}
                 Err(dialog_error) => {
                     *error = Some(format!("Could not open the archive picker: {dialog_error}"))

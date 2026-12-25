@@ -248,12 +248,40 @@ struct TutorialDemo {
     ambient_present: Vec<String>,
     ambient_should_leave: bool,
     pending_scroll_target: Option<String>,
+    /// Who left the quiet example and is on their way back.
+    away: Option<usize>,
+    raid: Option<TutorialRaid>,
+}
+
+/// The raid example while it plays.
+struct TutorialRaid {
+    began: std::time::Instant,
+    joined: chrono::NaiveDateTime,
+    shown: usize,
+    /// When moderators started removing the raiders.
+    removing: Option<std::time::Instant>,
+    removed: usize,
+}
+
+impl TutorialRaid {
+    /// With the ordinary visitors, about as many as an instance holds.
+    const SIZE: usize = 60;
+    /// How many of them keep leaving and coming back together.
+    const WAVE: usize = 40;
+
+    /// How many raiders are on the list after `elapsed`. All of them join
+    /// within half a second, but VRChat limits how fast Celeste can check
+    /// them. In a real raid, 124 people took about twenty seconds.
+    fn checked(elapsed: std::time::Duration) -> usize {
+        ((10.0 + 6.0 * elapsed.as_secs_f32()) as usize).min(Self::SIZE)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TutorialRosterMode {
     Lightweight,
     Busy,
+    Raid,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,16 +304,20 @@ impl TutorialRosterMode {
         match self {
             Self::Lightweight => "Lightweight community instance",
             Self::Busy => "Busy instance with escalating risk",
+            Self::Raid => "Sudden raid",
         }
     }
 
     fn description(self) -> &'static str {
         match self {
             Self::Lightweight => {
-                "About a dozen people are present. A community moderator, an ordinary watched-group member, and a mixed-character display name demonstrate routine informational and warning callouts."
+                "About fifteen people are present. A community moderator, a watched regular, an ordinary watched-group member, a new account and a mixed-character name arrive. Someone changes avatar, someone comes back, and one person's groups take a second try to check."
             }
             Self::Busy => {
-                "Roughly 35–40 people are present. A real VRChat Nuisance trust rank, a critical watched group, a risky new account, an account advertising a bot service in its bio, and departures appear without simulating a rapid raid."
+                "Roughly 40 people are present. Arrivals include a Nuisance trust rank, a critical watched group, an account with several advisories at once, a name imitating staff, hidden characters, a risky new account and one advertising a bot service. Someone changes into a watched avatar, one account leaves within a second, and another keeps joining and leaving."
+            }
+            Self::Raid => {
+                "An ordinary evening with about twenty people, until sixty throwaway accounts join within half a second and fill the instance. Most then leave and come back in waves, and moderators remove the rest."
             }
         }
     }
@@ -298,6 +330,16 @@ impl TutorialDemo {
 
     /// The bot service named in the tour's harvester row's bio.
     const BOT_MARKER: &'static str = celeste_core::bot_markers::DEFAULT_MARKERS[0];
+
+    const STAFF_NAME: &'static str = "Example Community Moderator";
+    /// Imitates [`Self::STAFF_NAME`]: the `l` is a capital `i`.
+    const LOOKALIKE_NAME: &'static str = "ExampIe Community Moderator";
+    /// Has a zero-width space in it.
+    const HIDDEN_NAME: &'static str = "Example\u{200B} Quiet Account";
+
+    const HOPPER: (&'static str, &'static str) = ("usr_tutorial_hopper", "Example In-and-Out Account");
+    const BRIEF: (&'static str, &'static str) = ("usr_tutorial_brief", "Example Drive-By Account");
+    const UNREAD: (&'static str, &'static str) = ("usr_tutorial_unread", "Example Latecomer");
 
     fn create() -> Option<Self> {
         use celeste_core::trust_rank::TrustRank;
@@ -455,6 +497,8 @@ impl TutorialDemo {
             ambient_present: Vec::new(),
             ambient_should_leave: false,
             pending_scroll_target: None,
+            away: None,
+            raid: None,
         })
     }
 
@@ -470,6 +514,8 @@ impl TutorialDemo {
         self.ambient_present.clear();
         self.ambient_should_leave = false;
         self.pending_scroll_target = None;
+        self.away = None;
+        self.raid = None;
         self.state.clear_instance();
 
         let now = chrono::Local::now().naive_local();
@@ -481,6 +527,9 @@ impl TutorialDemo {
                     }
                     TutorialRosterMode::Busy => {
                         "wrld_tutorial:42421~group(grp_tutorial)~region(us)"
+                    }
+                    TutorialRosterMode::Raid => {
+                        "wrld_tutorial:42422~group(grp_tutorial)~region(us)"
                     }
                 }
                 .to_string(),
@@ -507,6 +556,7 @@ impl TutorialDemo {
         match mode {
             TutorialRosterMode::Lightweight => 9,
             TutorialRosterMode::Busy => 35,
+            TutorialRosterMode::Raid => 18,
         }
     }
 
@@ -520,13 +570,14 @@ impl TutorialDemo {
             self.roster_mode = None;
         }
         self.set_roster_mode(mode);
+        self.tick_raid();
 
         let target = Self::ambient_target(mode);
         let filling = self.ambient_present.len() < target;
         let interval = if filling {
             match mode {
                 TutorialRosterMode::Lightweight => 1.35,
-                TutorialRosterMode::Busy => 0.72,
+                TutorialRosterMode::Busy | TutorialRosterMode::Raid => 0.72,
             }
         } else {
             3.25
@@ -542,8 +593,19 @@ impl TutorialDemo {
             return;
         }
 
+        self.join_next_ambient();
+        if self.ambient_present.len() >= target {
+            self.ambient_should_leave = true;
+        }
+    }
+
+    fn join_next_ambient(&mut self) {
         let number = self.ambient_next_id;
         self.ambient_next_id += 1;
+        self.join_ambient(number);
+    }
+
+    fn join_ambient(&mut self, number: usize) {
         let id = format!("usr_tutorial_ambient_{number}");
         self.join_ordinary(
             &id,
@@ -552,32 +614,139 @@ impl TutorialDemo {
             celeste_core::trust_rank::TrustRank::User,
         );
         self.ambient_present.push(id);
-        if self.ambient_present.len() >= target {
-            self.ambient_should_leave = true;
+    }
+
+    /// The raiders so far checked, and later removed.
+    fn tick_raid(&mut self) {
+        let Some(raid) = &self.raid else { return };
+        let (due, removing) = (TutorialRaid::checked(raid.began.elapsed()), raid.removing);
+        self.show_raiders(due);
+        let (Some(since), Some(raid)) = (removing, &mut self.raid) else { return };
+        let due = ((since.elapsed().as_secs_f32() * 4.0) as usize).min(TutorialRaid::SIZE - TutorialRaid::WAVE);
+        let removed = std::mem::replace(&mut raid.removed, due);
+        for number in TutorialRaid::WAVE + removed + 1..=TutorialRaid::WAVE + due {
+            self.state.player_update(false, &Self::raider(number).0, |player| player.kicked = true);
+            self.raider_leaves(number);
         }
     }
 
-    fn depart_one_ambient(&mut self) {
-        let Some(index) = self
+    fn show_raiders(&mut self, due: usize) {
+        let Some(raid) = &mut self.raid else { return };
+        let (shown, joined) = (raid.shown, raid.joined);
+        raid.shown = shown.max(due);
+        for number in shown + 1..=due {
+            self.raider_joins(number, joined);
+        }
+    }
+
+    /// The ones that cycle, all in the same moment. Celeste already knows
+    /// them by now, so none of them has to wait for a check.
+    fn wave_joins(&self) {
+        let now = chrono::Local::now().naive_local();
+        (1..=TutorialRaid::WAVE).for_each(|number| self.raider_joins(number, now));
+    }
+
+    fn wave_leaves(&self) {
+        (1..=TutorialRaid::WAVE).for_each(|number| self.raider_leaves(number));
+    }
+
+    fn raider(number: usize) -> (String, String) {
+        (format!("usr_tutorial_raider_{number}"), format!("example.bot{number}"))
+    }
+
+    fn raider_leaves(&self, number: usize) {
+        let (id, name) = Self::raider(number);
+        self.leave(&id, &name);
+    }
+
+    /// Throwaway accounts: days old, in no groups, in avatars anyone can
+    /// pick, and with names of one shape.
+    fn raider_joins(&self, number: usize, began: chrono::NaiveDateTime) {
+        use celeste_core::trust_rank::TrustRank;
+        let (id, name) = Self::raider(number);
+        let avatar = [("Robot", "Good"), ("Traffic Cone", "Excellent"), ("Paper Bag", "Excellent")][number % 3];
+        let days = (number % 3) as i32 + 1;
+        let mut player = Self::example(&id, &name, (0, 0, days), TrustRank::Visitor, avatar);
+        player.joined = began + chrono::Duration::milliseconds(8 * number as i64);
+        player.raider = true;
+        let new = format!("DEMO: New account: {days} day{}", if days == 1 { "" } else { "s" });
+        match number % 10 {
+            // Not brand new, so nothing flags them.
+            9 => {
+                player.account_age = Some((0, 8, number as i32 % 28));
+                player.raider = false;
+            }
+            1 | 6 => {
+                player.trust_rank = TrustRank::Nuisance;
+                player.advisory = Some(format!("{new} / \u{26a0} Nuisance rank"));
+                player.text_color = TrustRank::Nuisance.color_rgb();
+                player.priority = 1000;
+            }
+            _ => player.advisory = Some(new),
+        }
+        self.join(player);
+    }
+
+    fn leave(&self, id: &str, name: &str) {
+        self.state.player_leave(false, id, name, chrono::Local::now().naive_local());
+        self.state.fire_sort();
+    }
+
+    /// Someone arriving now with nothing said about them yet.
+    fn example(
+        id: &str,
+        name: &str,
+        age: (i32, i32, i32),
+        rank: celeste_core::trust_rank::TrustRank,
+        (avatar, performance): (&str, &str),
+    ) -> celeste_core::ui::PlayerJoin {
+        let mut player = celeste_core::ui::PlayerJoin::new(id, name, chrono::Local::now().naive_local());
+        player.account_age = Some(age);
+        player.trust_rank = rank;
+        player.avatar_name = Some(avatar.to_string());
+        player.avatar_info = Some(celeste_core::ui::AvatarBundleInfo {
+            performance_rating: Some(performance.to_string()),
+            ..Default::default()
+        });
+        player
+    }
+
+    /// Returns the visitor's number.
+    fn depart_one_ambient(&mut self) -> Option<usize> {
+        let index = self
             .ambient_present
             .iter()
-            .position(|id| id != "usr_tutorial_ambient_host")
-        else {
-            return;
-        };
+            .position(|id| id != "usr_tutorial_ambient_host")?;
         let id = self.ambient_present.remove(index);
         let number = id
             .rsplit('_')
             .next()
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or_default();
-        self.state.player_leave(
-            false,
-            &id,
-            &format!("Example Visitor {number}"),
-            chrono::Local::now().naive_local(),
-        );
-        self.state.fire_sort();
+        self.leave(&id, &format!("Example Visitor {number}"));
+        Some(number)
+    }
+
+    /// The newest visitor changes avatar. Returns who.
+    fn switch_avatar(&mut self, avatar: &'static str, performance: &'static str) -> Option<(String, String)> {
+        let id = self.ambient_present.last()?.clone();
+        let name = self.state.ordered_players().into_iter().find(|player| player.id == id)?.name;
+        self.state.player_update(false, &id, move |player| {
+            player.avatar_name = Some(avatar.to_string());
+            player.avatar_info = Some(celeste_core::ui::AvatarBundleInfo {
+                performance_rating: Some(performance.to_string()),
+                ..Default::default()
+            });
+        });
+        Some((id, name))
+    }
+
+    /// An advisory with no colour of its own, as most have.
+    fn join_flagged(&mut self, mut player: celeste_core::ui::PlayerJoin, advisory: &str, priority: i32) {
+        player.advisory = Some(format!("DEMO: {advisory}"));
+        player.priority = priority;
+        self.pending_scroll_target = Some(player.id.clone());
+        self.join(player);
     }
 
     /// Sorted after every change, as the listener does for a real instance.
@@ -792,20 +961,32 @@ impl TutorialDemo {
         self.pending_scroll_target = Some("usr_tutorial_mixed_name".to_string());
     }
 
+    /// Seconds before each beat of a scenario.
+    fn delays(mode: TutorialRosterMode) -> &'static [f32] {
+        match mode {
+            TutorialRosterMode::Lightweight => &[2.0, 3.0, 2.0, 3.0, 2.0, 3.0, 2.0, 2.5, 3.0, 2.0, 3.0],
+            TutorialRosterMode::Busy => &[
+                2.0, 3.0, 2.0, 0.3, 0.3, 3.0, 3.0, 2.5, 3.5, 3.0, 3.5, 3.0, 0.6, 2.5, 1.0, 1.0, 1.0, 1.0, 1.0, 3.0,
+            ],
+            // The first waits for the instance to fill.
+            TutorialRosterMode::Raid => &[13.0, 1.0, 9.0, 2.5, 0.8, 2.5, 0.8, 3.0],
+        }
+    }
+
     /// Advance one beat of the current tutorial scenario. Delays are relative
     /// to the preceding beat rather than to the start of the page, so a long
     /// callout cannot make the remaining rows rush in all at once.
     fn tick_roster(&mut self, mode: TutorialRosterMode, scene: usize) -> Option<TutorialRosterCue> {
+        use celeste_core::trust_rank::TrustRank;
+        use celeste_core::ui::NO_PRIORITY;
+
         if self.roster_scene != Some(scene) {
             self.roster_scene = Some(scene);
             self.roster_mode = None;
         }
         self.set_roster_mode(mode);
         let elapsed = self.roster_started.elapsed().as_secs_f32();
-        let delays: &[f32] = match mode {
-            TutorialRosterMode::Lightweight => &[2.0, 3.0, 3.0, 3.0],
-            TutorialRosterMode::Busy => &[2.0, 3.0, 3.5, 3.5, 3.0],
-        };
+        let delays = Self::delays(mode);
         if self.roster_event < delays.len() && elapsed >= delays[self.roster_event] {
             let event = self.roster_event;
             self.roster_event += 1;
@@ -829,6 +1010,23 @@ impl TutorialDemo {
                     ));
                 }
                 (TutorialRosterMode::Lightweight, 1) => {
+                    let mut player = Self::example(
+                        "usr_tutorial_regular",
+                        "Example Watched Regular",
+                        (4, 3, 9),
+                        TrustRank::Trusted,
+                        ("Cozy Robot", "Excellent"),
+                    );
+                    player.pronouns = Some("he/him".to_string());
+                    self.join_flagged(player, "Friendly regular", 20);
+                    return Some(TutorialRosterCue::Speech(
+                        "Example Watched Regular joined the lobby. Friendly regular.".to_string(),
+                    ));
+                }
+                (TutorialRosterMode::Lightweight, 2) => {
+                    self.switch_avatar("Paper Crane", "Excellent");
+                }
+                (TutorialRosterMode::Lightweight, 3) => {
                     self.join_watched_group(
                         "usr_tutorial_watched_group",
                         "Example Watched-Group Member",
@@ -845,7 +1043,33 @@ impl TutorialDemo {
                         "Watched-group member joined from Demo General Watchlist.".to_string(),
                     ));
                 }
-                (TutorialRosterMode::Lightweight, 2) => {
+                (TutorialRosterMode::Lightweight, 4) => {
+                    let (id, name) = Self::UNREAD;
+                    let player = Self::example(id, name, (1, 8, 20), TrustRank::User, ("Moonlit Cat", "Medium"));
+                    self.join_flagged(player, "Groups not checked yet", NO_PRIORITY);
+                }
+                (TutorialRosterMode::Lightweight, 5) => {
+                    let mut player = Self::example(
+                        "usr_tutorial_newcomer",
+                        "Example Newcomer",
+                        (0, 0, 3),
+                        TrustRank::NewUser,
+                        ("Neon Fox", "Good"),
+                    );
+                    player.pronouns = Some("she/her".to_string());
+                    self.join_flagged(player, "New account: 3 days", NO_PRIORITY);
+                    return Some(TutorialRosterCue::Speech(
+                        "Example Newcomer joined the lobby. New, 3 days.".to_string(),
+                    ));
+                }
+                (TutorialRosterMode::Lightweight, 6) => self.away = self.depart_one_ambient(),
+                // Asked again, and in nothing that is watched.
+                (TutorialRosterMode::Lightweight, 7) => {
+                    self.state.player_update(false, Self::UNREAD.0, |player| {
+                        player.set_base_advisory(None, None, NO_PRIORITY);
+                    });
+                }
+                (TutorialRosterMode::Lightweight, 8) => {
                     self.join_mixed_character_name();
                     // Worded by the same functions as a real join, so the
                     // demo sounds like the call-out it demonstrates:
@@ -857,7 +1081,14 @@ impl TutorialDemo {
                         celeste_core::names::mixed_letter_clause(Self::MIXED_NAME),
                     )));
                 }
-                (TutorialRosterMode::Lightweight, 3) => self.depart_one_ambient(),
+                (TutorialRosterMode::Lightweight, 9) => {
+                    if let Some(number) = self.away.take() {
+                        self.join_ambient(number);
+                    }
+                }
+                (TutorialRosterMode::Lightweight, 10) => {
+                    self.depart_one_ambient();
+                }
                 (TutorialRosterMode::Busy, 0) => {
                     self.join_nuisance_rank();
                     return Some(TutorialRosterCue::NuisanceAlert(
@@ -883,7 +1114,44 @@ impl TutorialDemo {
                             .to_string(),
                     ));
                 }
-                (TutorialRosterMode::Busy, 2) => {
+                (TutorialRosterMode::Busy, 2..=4) => self.join_next_ambient(),
+                (TutorialRosterMode::Busy, 5) => {
+                    let mut player = Self::example(
+                        "usr_tutorial_several",
+                        "Example Repeat Troublemaker",
+                        (0, 0, 4),
+                        TrustRank::Nuisance,
+                        ("Loud Demo Avatar", "VeryPoor"),
+                    );
+                    player.text_color = Some((235, 165, 65));
+                    self.join_flagged(player, "Known for loud avatars / New account: 4 days / \u{26a0} Nuisance rank", 1000);
+                }
+                (TutorialRosterMode::Busy, 6) => {
+                    let player = Self::example(
+                        "usr_tutorial_lookalike",
+                        Self::LOOKALIKE_NAME,
+                        (0, 5, 12),
+                        TrustRank::NewUser,
+                        ("Community Helper Avatar", "Excellent"),
+                    );
+                    let likeness = format!("Name looks like staff member {}", Self::STAFF_NAME);
+                    self.join_flagged(player, &likeness, NO_PRIORITY);
+                    return Some(TutorialRosterCue::MixedCharacterAlert(format!(
+                        "{} joined the lobby. {likeness}.",
+                        celeste_core::names::sanitize_name_for_speech(Self::LOOKALIKE_NAME),
+                    )));
+                }
+                (TutorialRosterMode::Busy, 7) => {
+                    let player = Self::example(
+                        "usr_tutorial_hidden",
+                        Self::HIDDEN_NAME,
+                        (1, 2, 6),
+                        TrustRank::User,
+                        ("Garden Moth", "Medium"),
+                    );
+                    self.join_flagged(player, "Hidden characters in name", NO_PRIORITY);
+                }
+                (TutorialRosterMode::Busy, 8) => {
                     let mut player = celeste_core::ui::PlayerJoin::new(
                         "usr_tutorial_risky_new",
                         "Example New Risky Account",
@@ -907,7 +1175,21 @@ impl TutorialDemo {
                         "New-account warning in the busy tutorial instance.".to_string(),
                     ));
                 }
-                (TutorialRosterMode::Busy, 3) => {
+                (TutorialRosterMode::Busy, 9) => {
+                    let (id, name) = self.switch_avatar("Crasher Demo Avatar", "VeryPoor")?;
+                    self.state.player_update(false, &id, |player| {
+                        player.set_avatar_advisory(
+                            Some("DEMO: Watched avatar: Known crasher avatar".to_string()),
+                            Some((235, 95, 95)),
+                            200,
+                        );
+                    });
+                    self.pending_scroll_target = Some(id);
+                    return Some(TutorialRosterCue::Speech(format!(
+                        "{name} may be wearing a watched avatar. Known crasher avatar."
+                    )));
+                }
+                (TutorialRosterMode::Busy, 10) => {
                     self.join_bot_marker();
                     // Worded like the real join call-out for an account
                     // whose bio names a bot service.
@@ -916,7 +1198,63 @@ impl TutorialDemo {
                         Self::BOT_MARKER
                     )));
                 }
-                (TutorialRosterMode::Busy, 4) => self.depart_one_ambient(),
+                (TutorialRosterMode::Busy, 11) => {
+                    let (id, name) = Self::BRIEF;
+                    self.join(Self::example(id, name, (0, 0, 0), TrustRank::Visitor, ("Robot", "Good")));
+                }
+                (TutorialRosterMode::Busy, 12) => {
+                    let (id, name) = Self::BRIEF;
+                    self.leave(id, name);
+                    return Some(TutorialRosterCue::Speech(format!(
+                        "Brief visit, {name}, Visitor, 0 days old, left within a second, in 14 groups, wearing Robot."
+                    )));
+                }
+                (TutorialRosterMode::Busy, 13 | 15 | 17) => {
+                    let (id, name) = Self::HOPPER;
+                    self.join(Self::example(id, name, (0, 7, 3), TrustRank::User, ("Neon Fox", "Good")));
+                }
+                (TutorialRosterMode::Busy, 14 | 16) => self.leave(Self::HOPPER.0, Self::HOPPER.1),
+                (TutorialRosterMode::Busy, 18) => {
+                    let (id, name) = Self::HOPPER;
+                    self.leave(id, name);
+                    return Some(TutorialRosterCue::Speech(format!(
+                        "{name} joined and left 3 times in under a minute."
+                    )));
+                }
+                (TutorialRosterMode::Busy, 19) => {
+                    self.depart_one_ambient();
+                }
+                (TutorialRosterMode::Raid, 0) => {
+                    self.raid = Some(TutorialRaid {
+                        began: std::time::Instant::now(),
+                        joined: chrono::Local::now().naive_local(),
+                        shown: 0,
+                        removing: None,
+                        removed: 0,
+                    });
+                    self.tick_raid();
+                    let (id, name) = Self::raider(1);
+                    self.pending_scroll_target = Some(id);
+                    return Some(TutorialRosterCue::NuisanceAlert(format!(
+                        "{name} joined the lobby. New, 2 days. Nuisance rank"
+                    )));
+                }
+                // Worded by the same code as a real alert.
+                (TutorialRosterMode::Raid, 1) => {
+                    let start = celeste_core::raid_watch::RaidStart { accounts: 10, seconds: Some(0) };
+                    return Some(TutorialRosterCue::NuisanceAlert(start.spoken()));
+                }
+                (TutorialRosterMode::Raid, 2) => {
+                    self.show_raiders(TutorialRaid::SIZE);
+                    self.wave_leaves();
+                }
+                (TutorialRosterMode::Raid, 3 | 5) => self.wave_joins(),
+                (TutorialRosterMode::Raid, 4 | 6) => self.wave_leaves(),
+                (TutorialRosterMode::Raid, 7) => {
+                    if let Some(raid) = &mut self.raid {
+                        raid.removing = Some(std::time::Instant::now());
+                    }
+                }
                 _ => {}
             }
         }
@@ -925,11 +1263,8 @@ impl TutorialDemo {
 
     fn roster_complete(&self, mode: TutorialRosterMode) -> bool {
         self.roster_mode == Some(mode)
-            && self.roster_event
-                >= match mode {
-                    TutorialRosterMode::Lightweight => 4,
-                    TutorialRosterMode::Busy => 5,
-                }
+            && self.roster_event >= Self::delays(mode).len()
+            && self.raid.as_ref().is_none_or(|raid| raid.removed == TutorialRaid::SIZE - TutorialRaid::WAVE)
     }
 }
 
@@ -948,7 +1283,7 @@ impl Drop for TutorialDemo {
     }
 }
 
-const TUTORIAL_STEPS: [TutorialStep; 18] = [
+const TUTORIAL_STEPS: [TutorialStep; 19] = [
     TutorialStep {
         preview: TutorialPreview::None,
         chapter: TutorialChapter::Basics,
@@ -1001,8 +1336,8 @@ const TUTORIAL_STEPS: [TutorialStep; 18] = [
         settings_category: None,
         demo_data: true,
         title: "Reading the player roster",
-        body: "This lightweight community-instance simulation starts with its host, fills naturally, and settles around 10–12 people as ordinary players continue to arrive and leave. Rows combine display name, user ID, pronouns, avatar and performance details, account age, join/leave times, age verification, trust rank, groups, and advisories. Present players lead the list; departed players remain dimmed so the session history stays useful.",
-        try_it: "Watch a community moderator, an ordinary watched-group member, and a synthetic mixed-character name arrive without raid-like pacing. Their normal TTS callouts and the mixed-character warning sound play locally. None are real VRChat accounts or groups.",
+        body: "This lightweight community-instance simulation starts with its host, fills naturally, and settles around fifteen people as ordinary players continue to arrive and leave. Rows combine display name, user ID, pronouns, avatar and performance details, account age, join/leave times, age verification, trust rank, groups, and advisories. Present players lead the list; departed players remain dimmed so the session history stays useful.",
+        try_it: "An advisory isn't always bad news: the moderator, the friendly regular and the new account are all harmless. Watch someone leave, drop to the bottom, and move back up when they return, and an advisory saying groups aren't checked yet clear once they are. Only some arrivals are read aloud, so the example stays short. None are real VRChat accounts or groups.",
     },
     TutorialStep {
         preview: TutorialPreview::None,
@@ -1012,8 +1347,19 @@ const TUTORIAL_STEPS: [TutorialStep; 18] = [
         settings_category: None,
         demo_data: true,
         title: "Advisories, columns, and actions",
-        body: "The tour now changes to a busy instance and gradually introduces a user carrying VRChat's Nuisance trust rank, a critical watched-group member, a risky new account, and an account whose bio advertises a bot service. Advisories can also come from watched users or avatars, suspicious names, pronoun validation, account age, and avatar performance. Three checks look for the bots that harvest instances: a bot service named in a bio, an account that keeps joining and leaving within a few minutes, and a Visitor or Nuisance account that leaves within seconds of joining. None of them act on their own; each says what it saw so a person can decide. Click a sortable heading to order rows, drag headings to reorder columns, drag an edge to resize, and right-click a heading to hide or restore columns. The search box above the table, or Ctrl+F, narrows the roster to one person while joins and leaves continue arriving: it matches display name, user ID and worn avatar, and reads decorative fonts, other writing systems and look-alike letters, so the letters visible on a nameplate are the letters to type.",
+        body: "The tour now changes to a busy instance and gradually introduces a user carrying VRChat's Nuisance trust rank, a critical watched-group member, an account with several advisories at once, a name imitating a staff member, a name with hidden characters, a risky new account, someone changing into a watched avatar, and an account whose bio advertises a bot service. Advisories can also come from watched users and pronoun validation. Three checks look for the bots that harvest instances: a bot service named in a bio, an account that keeps joining and leaving within a few minutes, and a Visitor or Nuisance account that leaves within seconds of joining. None of them act on their own; each says what it saw so a person can decide. Click a sortable heading to order rows, drag headings to reorder columns, drag an edge to resize, and right-click a heading to hide or restore columns. The search box above the table, or Ctrl+F, narrows the roster to one person while joins and leaves continue arriving: it matches display name, user ID and worn avatar, and reads decorative fonts, other writing systems and look-alike letters, so the letters visible on a nameplate are the letters to type.",
         try_it: "Compare informational community rows with the Nuisance trust-rank warning, the red critical watched-group warning, and the bot indicator as they arrive. Open Profile, Ban, Unban, Invite, and similar actions require VRChat API sign-in and suitable group permissions, so external actions remain disabled on these fake rows.",
+    },
+    TutorialStep {
+        preview: TutorialPreview::None,
+        chapter: TutorialChapter::InstanceAndRoster,
+        tab: Tab::Instance,
+        target: TutorialTarget::PlayerTable,
+        settings_category: None,
+        demo_data: true,
+        title: "When a raid happens",
+        body: "This instance is having an ordinary evening until sixty accounts join within half a second. The list takes some seconds to fill, because VRChat limits how fast Celeste can check people. Then most of them leave in the same moment and come back in waves, which floods everyone's game and buries anyone real. Nobody here is in a watched group: these are throwaway accounts, so look for what they share. They are days old, joined at the same time, wear avatars anyone can pick, and have names of one shape.",
+        try_it: "Celeste gives one raid alert instead of a callout per account, and keeps calling out anyone you watch. It never acts on a raid by itself. Not every raider is flagged, and a real visitor can arrive in the middle of it, so check a row before acting on it. The Show only raiders button above the list narrows it to the accounts in the alert, sorted by name, and beside it is how many are still here. When a real raid is over, a list of its accounts is in the raids folder of your data folder and in Discord, ready for vrchat-user-ban-multi. Whoever leaves drops to the bottom, where the record stays.",
     },
     TutorialStep {
         preview: TutorialPreview::None,
@@ -1045,7 +1391,7 @@ const TUTORIAL_STEPS: [TutorialStep; 18] = [
         settings_category: Some(SettingCategory::General),
         demo_data: false,
         title: "Finding and saving settings",
-        body: "Categories organize the available settings and show how many controls they contain. Search looks across every category. Changes save as you make them; unavailable subsystems are hidden. Hover a setting's explanation to see the internal ID used by Discord's settings command.",
+        body: "Categories organize the available settings and show how many controls they contain. Search looks across every category. Changes save as you make them. Hover a setting's explanation to see the internal ID used by Discord's settings command.",
         try_it: "Leaving a category safely commits a value you were editing. Actions such as imports or credential resets remain explicit buttons rather than automatic settings.",
     },
     TutorialStep {
@@ -1089,7 +1435,7 @@ const TUTORIAL_STEPS: [TutorialStep; 18] = [
         settings_category: Some(SettingCategory::Moderation),
         demo_data: false,
         title: "Moderation, advisories, and Discord",
-        body: "Moderation and Notifications control evidence, warnings, watched-list behavior, and which events become alerts. Discord controls bot behavior, event routing, voice channels, moderation tags, staff lists, and outstanding actions. Permissions are explained in one place rather than here: Help, \"Setup and permissions\" covers what the bot needs from your server and what people need from Celeste, which are two different things and the usual source of confusion.",
+        body: "Moderation and Notifications control warnings, watched-list behavior, and which events become alerts. Discord controls bot behavior, event routing, voice channels, moderation tags, staff lists, and outstanding actions. Permissions are explained in one place rather than here: Help, \"Setup and permissions\" covers what the bot needs from your server and what people need from Celeste, which are two different things and the usual source of confusion.",
         try_it: "Start conservatively: enable only the notices your staff needs, then expand the notification matrix after confirming where each event is routed.",
     },
     TutorialStep {
@@ -1348,12 +1694,16 @@ fn resolve_instance_location(input: &str) -> Option<String> {
     (!instance.trim().is_empty()).then(|| format!("{world}:{instance}"))
 }
 
-/// Ask for either a live Scarlet folder or a portable archive. Archive data
-/// is extracted to Celeste-owned staging immediately so the normal overlap
-/// review can use the exact same import path as a folder.
-fn pick_legacy_import_source(
-    data_dir: &std::path::Path,
-) -> Result<Option<(std::path::PathBuf, Option<std::path::PathBuf>)>, String> {
+/// Where Scarlet's data is to be imported from.
+enum LegacySource {
+    Folder(std::path::PathBuf),
+    Archive(std::path::PathBuf),
+}
+
+/// Ask for either a live Scarlet folder or a portable archive. An archive is
+/// extracted to Celeste-owned staging, so the normal overlap review can use
+/// the exact same import path as a folder.
+fn pick_legacy_import_source(data_dir: &std::path::Path) -> Result<Option<LegacySource>, String> {
     let choice = crate::dialogs::message(
         "Celeste - choose Scarlet data",
         "Choose how to locate the legacy Scarlet data. Archives may be ZIP, 7Z, TAR, TAR.GZ, TAR.BZ2, or TAR.XZ.",
@@ -1368,33 +1718,21 @@ fn pick_legacy_import_source(
     match choice {
         rfd::MessageDialogResult::Custom(label) if label.contains("folder") => {
             crate::dialogs::pick_folder("Choose the Scarlet data folder", parent)
-                .map(|path| path.map(|path| (path, None)))
+                .map(|path| path.map(LegacySource::Folder))
         }
         rfd::MessageDialogResult::Custom(label) if label.contains("archive") => {
-            let Some(archive) =
-                crate::dialogs::pick_archive("Choose a Scarlet data archive", parent)?
-            else {
-                return Ok(None);
-            };
-            let staged = celeste_core::legacy_archive::prepare(&archive, data_dir)
-                .map_err(|error| format!("could not read {}: {error}", archive.display()))?;
-            Ok(Some((staged, Some(archive))))
+            crate::dialogs::pick_archive("Choose a Scarlet data archive", parent)
+                .map(|path| path.map(LegacySource::Archive))
         }
         // Native backends are inconsistent about whether custom labels come
         // back as Custom/Yes/No. Preserve the visual left-to-right mapping.
         rfd::MessageDialogResult::Yes => {
             crate::dialogs::pick_folder("Choose the Scarlet data folder", parent)
-                .map(|path| path.map(|path| (path, None)))
+                .map(|path| path.map(LegacySource::Folder))
         }
         rfd::MessageDialogResult::No => {
-            let Some(archive) =
-                crate::dialogs::pick_archive("Choose a Scarlet data archive", parent)?
-            else {
-                return Ok(None);
-            };
-            let staged = celeste_core::legacy_archive::prepare(&archive, data_dir)
-                .map_err(|error| format!("could not read {}: {error}", archive.display()))?;
-            Ok(Some((staged, Some(archive))))
+            crate::dialogs::pick_archive("Choose a Scarlet data archive", parent)
+                .map(|path| path.map(LegacySource::Archive))
         }
         _ => Ok(None),
     }
@@ -1402,7 +1740,7 @@ fn pick_legacy_import_source(
 
 fn validate_instance_display_name(name: &str) -> Result<Option<String>, String> {
     let name = name.trim();
-    if name.len() > 32 || name.contains(['.', '/', '\\']) {
+    if name.chars().count() > 32 || name.contains(['.', '/', '\\']) {
         return Err("Instance names can be blank or up to 32 characters, and cannot contain '.', '/', or '\\'.".into());
     }
     Ok((!name.is_empty()).then(|| name.to_string()))
@@ -1441,7 +1779,7 @@ fn create_instance_request(
 
 fn canonicalize_cli_command(op: &str) -> String {
     let low = op.trim().to_ascii_lowercase();
-    const CANONICAL: [&str; 25] = [
+    const CANONICAL: [&str; 22] = [
         "info",
         "help",
         "check",
@@ -1452,14 +1790,11 @@ fn canonicalize_cli_command(op: &str) -> String {
         "stop",
         "reboot",
         "restart",
-        "simulate",
         "explore",
         "tts",
         "link",
         "importgroups",
         "importgroupsjson",
-        "translate-advisories",
-        "restore-advisories",
         "repair-secure-store",
         "vrchatapi-test",
         "popup",
@@ -1720,12 +2055,6 @@ fn fitted_column_widths(
         .collect()
 }
 
-/// Convert a width chosen in the rendered, fitted table back into the
-/// stored preference that will reproduce it. The table has a fixed total
-/// width, so enlarging one column necessarily takes flexible space from the
-/// others. Applying the pointer delta directly to the stored preference is
-/// incorrect whenever the table is compressed and makes a drag appear to
-/// snap back on the following frame.
 /// The flexible width held back for the columns that are not being
 /// dragged, in points.
 const COLUMN_FLEXIBLE_RESERVE: f32 = 0.5;
@@ -1775,6 +2104,12 @@ fn reordered_columns(
     Some(order)
 }
 
+/// Convert a width chosen in the rendered, fitted table back into the
+/// stored preference that will reproduce it. The table has a fixed total
+/// width, so enlarging one column necessarily takes flexible space from the
+/// others. Applying the pointer delta directly to the stored preference is
+/// incorrect whenever the table is compressed and makes a drag appear to
+/// snap back on the following frame.
 fn preference_for_fitted_width(
     columns: &[ColumnId],
     preferred: &std::collections::HashMap<ColumnId, f32>,
@@ -2199,6 +2534,8 @@ pub struct CelesteApp {
     /// outlive the instance it was meant for and silently hide the people
     /// who just joined the next one.
     player_search_instance: Option<String>,
+    /// Whether only a raid's accounts are listed. Reset with the search.
+    raiders_only: bool,
     /// Last native window rectangle written to Java's `uiBounds` registry
     /// key. Keeping the previous value avoids rewriting registry.json on
     /// every immediate-mode frame when the window has not moved.
@@ -2247,6 +2584,8 @@ pub struct CelesteApp {
     cache_cleanup_notice: Option<String>,
     settings_notice: Option<String>,
     legacy_import_result: Option<(bool, String)>,
+    /// The archive being unpacked for an import.
+    legacy_archive_job: Option<crate::archive_job::ArchiveJob>,
     ui_scale_open: bool,
     ui_scale_percent: f32,
     ui_scale: f32,
@@ -2514,6 +2853,7 @@ impl CelesteApp {
             update_check_rx,
             player_search: String::new(),
             player_search_instance: None,
+            raiders_only: false,
             last_window_bounds,
             settings_category: SettingCategory::General,
             settings_search: String::new(),
@@ -2548,6 +2888,7 @@ impl CelesteApp {
             cache_cleanup_notice: None,
             settings_notice,
             legacy_import_result,
+            legacy_archive_job: None,
             ui_scale_open: false,
             ui_scale_percent: ui_scale * 100.0,
             ui_scale,
@@ -2579,6 +2920,18 @@ impl CelesteApp {
             managed_client_error: None,
             managed_profile_pids: std::collections::HashMap::new(),
             managed_profile_scan_at: None,
+        }
+    }
+
+    /// The title of a section, in the accent colour if that is wanted.
+    fn section_title(&self, text: impl Into<String>) -> egui::RichText {
+        let title = egui::RichText::new(text).strong();
+        if self.settings.as_ref().is_some_and(|settings| settings.ui_accent_headers.get()) {
+            // Raised, since an accent dark enough for a button is too dark
+            // for text on a dark window.
+            title.color(crate::theme::tint(self.accent, 0.25))
+        } else {
+            title
         }
     }
 
@@ -3173,11 +3526,6 @@ impl CelesteApp {
             .is_none_or(|settings| settings.show_cli_tab.get())
     }
 
-    /// Port of `ScarletUI`'s `DO_NOTHING_ON_CLOSE` + `uiModalExit`
-    /// (`:1281-1288`, `:1391-1401`). eframe's equivalent is to cancel the
-    /// close, ask, and only then let a second close request through — so the
-    /// X can't end a live session by accident, and shutdown is ordered
-    /// rather than a kill.
     /// Asks the window manager for attention, and chimes, when Celeste
     /// raises a prompt that the operator is not looking at.
     ///
@@ -3227,7 +3575,13 @@ impl CelesteApp {
         }
     }
 
-    /// Turns a close request into the quit prompt. Called from `logic`, not
+    /// Port of `ScarletUI`'s `DO_NOTHING_ON_CLOSE` + `uiModalExit`
+    /// (`:1281-1288`, `:1391-1401`). eframe's equivalent is to cancel the
+    /// close, ask, and only then let a second close request through — so the
+    /// X can't end a live session by accident, and shutdown is ordered
+    /// rather than a kill.
+    ///
+    /// Called from `logic`, not
     /// while drawing: closing Celeste from the taskbar while it is minimised
     /// is the case the chime and spoken prompt exist for, and eframe runs
     /// only `logic` for a minimised window.
@@ -3352,10 +3706,6 @@ impl CelesteApp {
         });
     }
 
-    /// Renders one player's value for `column` into the current cell.
-    /// Split out from `instance_tab` so the drag-to-reorder header can
-    /// change which column an index maps to without duplicating the
-    /// per-column render logic.
     /// A single-line cell: clipped to the column with the full value on
     /// hover, so a long id or avatar name can't make the row taller.
     fn text_cell(ui: &mut egui::Ui, text: &str) {
@@ -3371,17 +3721,18 @@ impl CelesteApp {
         egui::RichText::new(rating).color(crate::theme::performance_rating(rating).unwrap_or(ui.visuals().text_color()))
     }
 
-    /// Table actions need much less horizontal padding than normal toolbar
-    /// buttons, especially after the columns compress with the window.
     /// A time, short enough to be read in a narrow column: the date only
     /// when it isn't today's, and all of it on hover.
-    fn time_cell(ui: &mut egui::Ui, at: Option<chrono::NaiveDateTime>) {
+    fn time_cell(ui: &mut egui::Ui, before: &str, at: Option<chrono::NaiveDateTime>) {
         let Some(at) = at else { return Self::text_cell(ui, "") };
         let today = at.date() == chrono::Local::now().date_naive();
-        let short = at.format(if today { "%H:%M:%S" } else { "%b %-d %H:%M" }).to_string();
-        ui.add(egui::Label::new(short).truncate().show_tooltip_when_elided(false)).on_hover_text(at.format("%Y-%m-%d %H:%M:%S").to_string());
+        let short = format!("{before}{}", at.format(if today { "%H:%M:%S" } else { "%b %-d %H:%M" }));
+        ui.add(egui::Label::new(short).truncate().show_tooltip_when_elided(false))
+            .on_hover_text(format!("{before}{}", at.format("%Y-%m-%d %H:%M:%S")));
     }
 
+    /// Table actions need much less horizontal padding than normal toolbar
+    /// buttons, especially after the columns compress with the window.
     fn table_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         ui.scope(|ui| {
             ui.spacing_mut().button_padding.x = 2.0;
@@ -3393,6 +3744,10 @@ impl CelesteApp {
         .inner
     }
 
+    /// Renders one player's value for `column` into the current cell.
+    /// Split out from `instance_tab` so the drag-to-reorder header can
+    /// change which column an index maps to without duplicating the
+    /// per-column render logic.
     fn render_cell(
         &mut self,
         ui: &mut egui::Ui,
@@ -3466,10 +3821,10 @@ impl CelesteApp {
                 Self::text_cell(ui, &age);
             }
             ColumnId::Joined => {
-                Self::time_cell(ui, Some(player.joined));
+                Self::time_cell(ui, "", Some(player.joined));
             }
             ColumnId::Left => {
-                Self::time_cell(ui, player.left);
+                Self::time_cell(ui, if player.kicked { "Kicked " } else { "" }, player.left);
             }
             ColumnId::Advisory => {
                 Self::text_cell(ui, player.advisory.as_deref().unwrap_or(""));
@@ -3547,7 +3902,7 @@ impl CelesteApp {
                         self.group_action_confirm =
                             Some((GroupAction::Invite, player.id.clone(), player.name.clone()));
                     } else {
-                        self.spawn_group_invite(player.id.clone(), player.name.clone());
+                        self.spawn_group_action(player.id.clone(), player.name.clone(), GroupAction::Invite);
                     }
                 }
             }
@@ -3631,6 +3986,7 @@ impl CelesteApp {
         if self.player_search_instance != current_location {
             self.player_search_instance = current_location;
             self.player_search.clear();
+            self.raiders_only = false;
         }
 
         let mut players = display_state.ordered_players();
@@ -3640,7 +3996,13 @@ impl CelesteApp {
         // Counted before filtering: the search box reports what it is
         // hiding, so a short table is never mistaken for a quiet instance.
         let roster_total = players.len();
-        let searching = filter_roster(&mut players, &self.player_search);
+        let raid = RaidCounts::of(&players);
+        let raiders_only = self.raiders_only && raid.is_some();
+        if raiders_only {
+            only_raiders(&mut players);
+        }
+        let searched = players.len();
+        let filtered = filter_roster(&mut players, &self.player_search) || raiders_only;
         sort_players(&mut players, self.table_sort);
         let tutorial_scroll_row = tutorial_scroll_target
             .as_deref()
@@ -3649,7 +4011,7 @@ impl CelesteApp {
         let compact_height = ui.available_height() < 300.0;
         // Too little room for both: the players are what this tab is for,
         // and the status bar names the instance and counts them as well.
-        let show_instance_card = ui.available_height() >= 240.0;
+        let show_instance_card = ui.available_height() >= if raid.is_some() { 440.0 } else { 240.0 };
         let instance = display_state.instance();
         let instance_name = instance
             .as_ref()
@@ -3776,7 +4138,7 @@ impl CelesteApp {
                         .size(crate::theme::TEXT_HEADING),
                 );
                 ui.separator();
-                if searching {
+                if filtered {
                     ui.label(
                         egui::RichText::new(format!("{} of {roster_total} shown", players.len()))
                             .small()
@@ -3825,6 +4187,9 @@ impl CelesteApp {
                     }
                 });
             });
+            if let Some(raid) = raid {
+                self.raid_strip(ui, raid, !compact_height);
+            }
 
             if players.is_empty() {
                 // A search that matches nobody must not look like an empty
@@ -3849,11 +4214,12 @@ impl CelesteApp {
                             ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "Nothing matches \"{query}\" — {roster_total} {} listed.",
-                                    if roster_total == 1 {
-                                        "player is"
-                                    } else {
-                                        "players are"
+                                    "Nothing matches \"{query}\" — {searched} {} listed.",
+                                    match (raiders_only, searched) {
+                                        (true, 1) => "raider is",
+                                        (true, _) => "raiders are",
+                                        (false, 1) => "player is",
+                                        (false, _) => "players are",
                                     }
                                 ))
                                 .weak(),
@@ -4146,6 +4512,42 @@ impl CelesteApp {
         }
     }
 
+    /// Above the player table once a raid has been noticed, until you change
+    /// instance: how it stands, and a way to list only its accounts.
+    fn raid_strip(&mut self, ui: &mut egui::Ui, raid: RaidCounts, with_advice: bool) {
+        ui.add_space(crate::theme::GAP_TIGHT);
+        ui.horizontal_wrapped(|ui| {
+            let button = if self.raiders_only { "Show everyone" } else { "Show only raiders" };
+            if ui
+                .button(button)
+                .on_hover_text(
+                    "The raiders are the accounts counted by the raid alert, listed by name.\nSomeone real can be among them, so check a row before acting on it.",
+                )
+                .clicked()
+            {
+                self.raiders_only = !self.raiders_only;
+            }
+            ui.label(egui::RichText::new("Raid").strong().color(crate::theme::WARN));
+            let here = if raid.here == 0 { crate::theme::OK } else { crate::theme::WARN };
+            ui.label(egui::RichText::new(format!("{} still here", raid.here)).color(here));
+            ui.separator();
+            ui.label(format!("{} kicked", raid.kicked))
+                .on_hover_text("As far as VRChat's log on this computer says.");
+            ui.separator();
+            ui.label(format!("{} left", raid.left));
+        });
+        if with_advice {
+            ui.label(
+                egui::RichText::new(
+                    "Can't click on them? VRChat's Safe Mode hides their avatars: Shift+Esc, or both triggers and both menu buttons in VR. Then pick them by name in the menu's Here tab.",
+                )
+                .small()
+                .weak(),
+            )
+            .on_hover_text("Safe Mode also mutes everyone who isn't your friend, until you change your shield level back.");
+        }
+    }
+
     /// What the Instance tab shows before anyone has been logged, including
     /// which of the two reasons applies — no instance open, or an
     /// instance open that nobody has joined yet. Java shows a plain "No
@@ -4326,7 +4728,7 @@ impl CelesteApp {
                             "MALICIOUS" => crate::theme::DANGER,
                             "NUISANCE" => crate::theme::WARN,
                             "COMMUNITY" => crate::theme::OK,
-                            "AFFILIATED" => crate::theme::INFO,
+                            "AFFILIATED" | "STAFF" => crate::theme::INFO,
                             _ => crate::theme::TEXT_DIM,
                         };
                         ui.add_space(crate::theme::GAP_TIGHT);
@@ -4589,17 +4991,7 @@ impl CelesteApp {
                 ui.horizontal(|ui| {
                     if ui.button(verb).clicked() {
                         decided = true;
-                        match action {
-                            GroupAction::Ban => {
-                                self.spawn_group_ban(user_id.clone(), display_name.clone())
-                            }
-                            GroupAction::Unban => {
-                                self.spawn_group_unban(user_id.clone(), display_name.clone())
-                            }
-                            GroupAction::Invite => {
-                                self.spawn_group_invite(user_id.clone(), display_name.clone())
-                            }
-                        }
+                        self.spawn_group_action(user_id.clone(), display_name.clone(), action);
                     }
                     if ui.button("Cancel").clicked() {
                         decided = true;
@@ -4611,44 +5003,6 @@ impl CelesteApp {
         }
     }
 
-    fn spawn_group_ban(&mut self, user_id: String, display_name: String) {
-        let Some(settings) = self.settings.clone() else {
-            return;
-        };
-        let Some(group_id) = settings
-            .store
-            .get_string("vrchat_group_id")
-            .filter(|id| !id.trim().is_empty())
-        else {
-            self.state
-                .append_cli_output("Ban failed: no VRChat group is configured.");
-            return;
-        };
-        let slot = self.vrchat_slot.clone();
-        let state = self.state.clone();
-        self.state
-            .append_cli_output(format!("Banning {display_name}..."));
-        self.runtime_handle.spawn(async move {
-            let client = slot.read().await.clone();
-            let Some(client) = client else {
-                state.append_cli_output("Ban failed: not signed in to VRChat.");
-                return;
-            };
-            match client.ban_from_group(&group_id, &user_id).await {
-                Ok(_) => state.append_cli_output(format!("Banned {display_name}.")),
-                Err(err) => state.append_cli_output(format!("Failed to ban {display_name}: {err}")),
-            }
-        });
-    }
-
-    fn spawn_group_unban(&mut self, user_id: String, display_name: String) {
-        self.spawn_group_action(user_id, display_name, GroupAction::Unban);
-    }
-
-    fn spawn_group_invite(&mut self, user_id: String, display_name: String) {
-        self.spawn_group_action(user_id, display_name, GroupAction::Invite);
-    }
-
     fn spawn_group_action(&mut self, user_id: String, display_name: String, action: GroupAction) {
         let Some(settings) = self.settings.clone() else {
             return;
@@ -4658,7 +5012,7 @@ impl CelesteApp {
             .get_string("vrchat_group_id")
             .filter(|id| !id.trim().is_empty())
         else {
-            self.state.append_cli_output(format!(
+            self.state.report_failure(format!(
                 "{} failed: no VRChat group is configured.",
                 match action {
                     GroupAction::Unban => "Unban",
@@ -4680,7 +5034,7 @@ impl CelesteApp {
         self.runtime_handle.spawn(async move {
             let client = slot.read().await.clone();
             let Some(client) = client else {
-                state.append_cli_output(format!("{verb} failed: not signed in to VRChat."));
+                state.report_failure(format!("{verb} {display_name} failed: not signed in to VRChat."));
                 return;
             };
             let result = match action {
@@ -4700,7 +5054,7 @@ impl CelesteApp {
                         GroupAction::Ban => "Banned",
                     }
                 )),
-                Err(err) => state.append_cli_output(format!(
+                Err(err) => state.report_failure(format!(
                     "Failed to {} {display_name}: {err}",
                     match action {
                         GroupAction::Unban => "unban",
@@ -4710,6 +5064,28 @@ impl CelesteApp {
                 )),
             }
         });
+    }
+
+    /// Says that something the user asked for didn't happen.
+    fn failure_window(&mut self, ctx: &egui::Context) {
+        let failures = self.state.failures();
+        if failures.is_empty() {
+            return;
+        }
+        let mut seen = false;
+        Self::show_fitted(ctx, egui::Window::new("That didn't work")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]), |ui| {
+                for failure in &failures {
+                    ui.label(failure);
+                }
+                ui.add_space(8.0);
+                seen = ui.button("OK").clicked();
+            });
+        if seen {
+            self.state.clear_failures();
+        }
     }
 
     /// Desktop port of `ScarletUI.uiCreateGroupInstance`: the same picker,
@@ -5092,24 +5468,6 @@ impl CelesteApp {
         }
     }
 
-    /// Settings that belong to subsystems this port deliberately does not
-    /// have (see PORTING.md's scope section). They stay registered, so a
-    /// `settings.json` shared with the Java build keeps them, but showing a
-    /// field in an app with no way to act on it is just clutter. (The
-    /// mobile companion's settings are gone altogether: its relay no longer
-    /// works.)
-    fn is_dropped_subsystem(id: &str) -> bool {
-        const DROPPED_PREFIXES: [&str; 3] = [
-            "evidence_",           // evidence submission
-            "advisory_translate_", // LibreTranslate advisory translation
-            "vrchat_report_",      // report templates
-        ];
-        const DROPPED_IDS: [&str; 1] = [
-            "training_mode_enabled", // training / simulation mode
-        ];
-        DROPPED_PREFIXES.iter().any(|prefix| id.starts_with(prefix)) || DROPPED_IDS.contains(&id)
-    }
-
     /// Intentional sections based on Java's `SETTINGS_SECTIONS`, while the
     /// six-category sidebar remains the more compact Rust navigation.
     fn setting_group(id: &str) -> &'static str {
@@ -5157,7 +5515,7 @@ impl CelesteApp {
             "Verification"
         } else if id.starts_with("discord_") || id.starts_with("moderation_summary_") {
             "Discord"
-        } else if id.starts_with("attempt_avatar_") || id.starts_with("custom_avatar_") {
+        } else if id.starts_with("custom_avatar_") {
             "Avatar search"
         } else if id.starts_with("cache_") {
             "Cache cleanup"
@@ -5245,6 +5603,7 @@ impl CelesteApp {
     }
 
     fn render_notification_matrix(
+        &self,
         ui: &mut egui::Ui,
         descriptors: &[std::sync::Arc<dyn SettingDescriptor>],
     ) {
@@ -5289,11 +5648,7 @@ impl CelesteApp {
         ];
         let find = |id: &str| descriptors.iter().find(|descriptor| descriptor.id() == id);
         Self::card_frame().show(ui, |ui| {
-            ui.label(
-                egui::RichText::new("Event notifications")
-                    .strong()
-                    .size(crate::theme::TEXT_HEADING),
-            );
+            ui.label(self.section_title("Event notifications").size(crate::theme::TEXT_HEADING));
             ui.label(
                 egui::RichText::new("Choose how each event should get your attention.")
                     .small()
@@ -5336,7 +5691,7 @@ impl CelesteApp {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.set_max_width((ui.available_width() - 180.0).max(120.0));
-                ui.heading("Managed VRChat clients");
+                ui.heading(self.section_title("Managed VRChat clients"));
                 ui.label(
                     egui::RichText::new(
                         "Keep VRChat processes in exact group instances without signing those accounts into Celeste.",
@@ -5746,6 +6101,7 @@ impl CelesteApp {
     /// install is a supported way to run Celeste, and warning one that its
     /// moderation posts have stalled would teach everybody to ignore this
     /// indicator within a day.
+    ///
     /// How long moderation has not been reaching Discord, if that is
     /// happening at all.
     ///
@@ -5795,7 +6151,6 @@ impl CelesteApp {
         // "nothing here" message agree with the list.
         let visible: Vec<_> = all
             .iter()
-            .filter(|descriptor| !Self::is_dropped_subsystem(descriptor.id()))
             .filter(|descriptor| {
                 query.is_empty()
                     || descriptor.name().to_lowercase().contains(&query)
@@ -5850,14 +6205,6 @@ impl CelesteApp {
                         );
                     }
                 }
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(5.0);
-                ui.label(
-                    egui::RichText::new("Unavailable features are hidden.")
-                        .small()
-                        .weak(),
-                );
             });
         self.tutorial_layout.settings_sidebar = Some(settings_sidebar.response.rect);
 
@@ -5871,7 +6218,7 @@ impl CelesteApp {
                 let category = self.settings_category;
 
                 ui.horizontal(|ui| {
-                    ui.heading(category.label());
+                    ui.heading(self.section_title(category.label()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // The field needs a stable id of its own. egui derives
                         // one from the widget's position in the layout
@@ -5970,7 +6317,7 @@ impl CelesteApp {
                     .show(ui, |ui| {
                         if show_notification_matrix {
                             ui.add_space(10.0);
-                            Self::render_notification_matrix(ui, &all);
+                            self.render_notification_matrix(ui, &all);
                             ui.add_space(12.0);
                         }
 
@@ -5982,11 +6329,7 @@ impl CelesteApp {
                                 end += 1;
                             }
                             Self::card_frame().show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(group)
-                                        .strong()
-                                        .size(crate::theme::TEXT_HEADING),
-                                );
+                                ui.label(self.section_title(group).size(crate::theme::TEXT_HEADING));
                                 ui.add_space(5.0);
                                 for (offset, descriptor) in rows[start..end].iter().enumerate() {
                                     ui.horizontal(|ui| {
@@ -6069,7 +6412,7 @@ impl CelesteApp {
         }
         ui.add_space(2.0);
         Self::card_frame().show(ui, |ui| {
-            ui.label(egui::RichText::new("Actions").strong().size(crate::theme::TEXT_HEADING));
+            ui.label(self.section_title("Actions").size(crate::theme::TEXT_HEADING));
             ui.add_space(5.0);
             match category {
                 SettingCategory::General => {
@@ -7087,6 +7430,9 @@ impl CelesteApp {
             TutorialRosterMode::Busy => {
                 "Now here is how a busy instance looks as its risk level changes."
             }
+            TutorialRosterMode::Raid => {
+                "Last, here is an ordinary evening that turns into a raid."
+            }
         };
         format!(
             "{opening} {} I will pause while the example plays. Watch each row appear and listen for Celeste's normal local callouts and alert sounds.",
@@ -7100,6 +7446,7 @@ impl CelesteApp {
             match mode {
                 TutorialRosterMode::Lightweight => "lightly populated instance",
                 TutorialRosterMode::Busy => "busy and higher-risk instance",
+                TutorialRosterMode::Raid => "raid",
             },
             step.try_it
         )
@@ -7109,7 +7456,7 @@ impl CelesteApp {
         let Some(step) = TUTORIAL_STEPS.get(index).copied() else {
             return;
         };
-        self.tts.skip();
+        self.tts.stop();
         self.tutorial_revealed_example_guide = None;
         let spoken = if let Some(mode) = Self::tutorial_roster_mode(index) {
             self.tutorial_scenario_phase =
@@ -7133,7 +7480,7 @@ impl CelesteApp {
     }
 
     fn stop_tutorial_narration(&mut self) {
-        self.tts.skip();
+        self.tts.stop();
         self.tutorial_narrated_step = None;
         self.tutorial_scenario_phase = None;
         self.tutorial_revealed_example_guide = None;
@@ -7248,10 +7595,11 @@ impl CelesteApp {
             .iter()
             .position(|step| *step == index)?;
         match within_chapter {
-            // The instance-detection lesson uses the stable fixture. The two
+            // The instance-detection lesson uses the stable fixture. The three
             // roster lessons are the narrated, live examples.
             1 => Some(TutorialRosterMode::Lightweight),
             2 => Some(TutorialRosterMode::Busy),
+            3 => Some(TutorialRosterMode::Raid),
             _ => None,
         }
     }
@@ -7382,9 +7730,6 @@ impl CelesteApp {
         }
     }
 
-    /// The chapter chooser: shown after the essential path, and reachable
-    /// from Help so a single chapter can be revisited without replaying
-    /// the whole tour.
     /// Draw a sample of what Celeste posts to a Discord channel.
     ///
     /// Shape and colour come from the emitter itself - the accent is the
@@ -7500,6 +7845,9 @@ impl CelesteApp {
         }
     }
 
+    /// The chapter chooser: shown after the essential path, and reachable
+    /// from Help so a single chapter can be revisited without replaying
+    /// the whole tour.
     fn tutorial_menu_window(&mut self, ctx: &egui::Context) {
         if !self.tutorial_menu {
             return;
@@ -7963,7 +8311,7 @@ impl CelesteApp {
                 self.stop_tutorial_narration();
             }
         } else if test_voice {
-            self.tts.skip();
+            self.tts.stop();
             self.tutorial_tts_notice = self
                 .tts
                 .submit_accessibility(
@@ -8942,7 +9290,7 @@ impl CelesteApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]), |ui| {
                 ui.label(format!(
-                    "Celeste will close, copy its data to\n{}\nand open again.\n\nThe old folder is left as it is at\n{}\nDelete it once you have seen the new one work.",
+                    "Celeste will close, copy its data to\n{}\nand open again.\n\nThe old folder is left as it is at\n{}\nYour saved logins are still in it, so delete it once you have seen the new one work.",
                     target.display(),
                     self.data_dir.display()
                 ));
@@ -8963,6 +9311,9 @@ impl CelesteApp {
     }
 
     fn begin_legacy_import(&mut self) {
+        if self.legacy_archive_job.is_some() {
+            return;
+        }
         let detected = celeste_core::paths::find_legacy_data_dirs(&self.data_dir)
             .into_iter()
             .next();
@@ -8983,7 +9334,7 @@ impl CelesteApp {
                     self.settings_notice = Some(message);
                     return;
                 }
-                Ok(rfd::MessageDialogResult::Yes) => Some((detected, None)),
+                Ok(rfd::MessageDialogResult::Yes) => Some(LegacySource::Folder(detected)),
                 Ok(rfd::MessageDialogResult::No) => match pick_legacy_import_source(&self.data_dir)
                 {
                     Ok(selection) => selection,
@@ -9007,9 +9358,37 @@ impl CelesteApp {
                 }
             }
         };
-        let Some((source, archive)) = selection else {
+        match selection {
+            Some(LegacySource::Folder(folder)) => self.review_legacy_import(folder, None),
+            Some(LegacySource::Archive(archive)) => {
+                self.legacy_archive_job = Some(crate::archive_job::ArchiveJob::start(archive, &self.data_dir));
+            }
+            None => {}
+        }
+    }
+
+    fn legacy_archive_window(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.legacy_archive_job else { return };
+        let Some(result) = job.poll() else {
+            Self::show_fitted(ctx, egui::Window::new("Import Scarlet data")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]), |ui| job.show(ui));
             return;
         };
+        self.legacy_archive_job = None;
+        match result {
+            Ok((unpacked, archive)) => self.review_legacy_import(unpacked, Some(archive)),
+            Err(message) => {
+                self.state.report_failure(message.clone());
+                self.settings_notice = Some(message);
+            }
+        }
+    }
+
+    /// Checks what an import from `source` would do, asks, and queues it.
+    /// `archive` is where `source` was unpacked from.
+    fn review_legacy_import(&mut self, source: std::path::PathBuf, archive: Option<std::path::PathBuf>) {
         if !celeste_core::paths::settings_file_usable(&source) {
             let message = format!(
                 "{} does not contain a readable, non-empty settings.json, so it was not imported.",
@@ -9259,7 +9638,6 @@ impl CelesteApp {
         }
     }
 
-    /// The control for one setting, sized so the column lines up.
     /// Commits any text setting whose buffer differs from what is stored.
     ///
     /// Called before anything that stops the settings list being drawn.
@@ -9293,6 +9671,7 @@ impl CelesteApp {
         }
     }
 
+    /// The control for one setting, sized so the column lines up.
     fn render_setting_control(
         &mut self,
         ui: &mut egui::Ui,
@@ -9319,16 +9698,24 @@ impl CelesteApp {
                 }
             }
             SettingKind::IntegerRange { default, min, max } => {
-                let mut value: i32 = descriptor.get_as_string().parse().unwrap_or(*default);
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut value)
-                            .range(*min..=*max)
-                            .speed(1.0),
-                    )
-                    .changed()
-                {
-                    descriptor.set_from_string(&value.to_string(), "ui");
+                let stored: i32 = descriptor.get_as_string().parse().unwrap_or(*default);
+                // Every save makes a backup, so a drag is saved once, where
+                // it ends, and a typed number once it is whole.
+                let dragged_to = egui::Id::unique(descriptor.id()).with("dragged-to");
+                let mut value = ui.data(|data| data.get_temp(dragged_to)).unwrap_or(stored);
+                let number = ui.add(
+                    egui::DragValue::new(&mut value)
+                        .range(*min..=*max)
+                        .speed(1.0)
+                        .update_while_editing(false),
+                );
+                if number.dragged() {
+                    ui.data_mut(|data| data.insert_temp(dragged_to, value));
+                } else {
+                    ui.data_mut(|data| data.remove_temp::<i32>(dragged_to));
+                    if value != stored {
+                        descriptor.set_from_string(&value.to_string(), "ui");
+                    }
                 }
                 if value != *default {
                     ui.scope(|ui| {
@@ -9790,7 +10177,7 @@ impl CelesteApp {
         if ui.available_height() >= 200.0 {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.heading("Command console");
+                    ui.heading(self.section_title("Command console"));
                     ui.label(
                         egui::RichText::new(
                             "Run local Celeste maintenance commands and inspect their output.",
@@ -9923,7 +10310,10 @@ impl CelesteApp {
                     return;
                 };
                 let user_id = user_id.to_string();
-                let snowflake = snowflake.to_string();
+                let Some(snowflake) = celeste_discord::data::snowflake(snowflake).map(|id| id.to_string()) else {
+                    self.state.append_cli_output(format!("[warn] Not a Discord user id: {snowflake}. It is a number of about 18 digits."));
+                    return;
+                };
                 let slot = self.vrchat_slot.clone();
                 let data = self.celeste_data.clone();
                 let state = self.state.clone();
@@ -9940,8 +10330,6 @@ impl CelesteApp {
             }
             "importgroups" => self.cli_import_groups(rest, "csv"),
             "importgroupsjson" => self.cli_import_groups(rest, "json"),
-            "translate-advisories" | "restore-advisories" => self.state.append_cli_output("This command belongs to the intentionally omitted advisory-translation integration."),
-            "simulate" => self.state.append_cli_output("Simulation/training mode is intentionally omitted from the Rust port."),
             "repair-secure-store" | "vrchatapi-test" | "popup" | "popups" | "popup-test" => self.state.append_cli_output(format!("The `{op}` diagnostic command is not available in this build.")),
             other => self.state.append_cli_output(format!("Unknown command: {other} (type 'help')")),
         }
@@ -10485,6 +10873,8 @@ impl eframe::App for CelesteApp {
         self.import_groups_windows(ctx);
         self.avatar_stats_window(ctx);
         self.group_action_confirm_window(ctx);
+        self.failure_window(ctx);
+        self.legacy_archive_window(ctx);
         self.cache_cleanup_windows(ctx);
         self.settings_action_windows(ctx);
         self.reset_confirm_window(ctx);
@@ -10549,6 +10939,37 @@ fn format_account_age((years, months, days): (i32, i32, i32)) -> String {
     }
 }
 
+/// How the accounts of a raid stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RaidCounts {
+    here: usize,
+    kicked: usize,
+    left: usize,
+}
+
+impl RaidCounts {
+    /// `None` when nobody listed was part of one.
+    fn of(players: &[celeste_core::ui::ConnectedPlayer]) -> Option<Self> {
+        let mut counts = RaidCounts { here: 0, kicked: 0, left: 0 };
+        for player in players.iter().filter(|player| player.raider) {
+            *match (player.left, player.kicked) {
+                (None, _) => &mut counts.here,
+                (Some(_), true) => &mut counts.kicked,
+                (Some(_), false) => &mut counts.left,
+            } += 1;
+        }
+        (counts != RaidCounts { here: 0, kicked: 0, left: 0 }).then_some(counts)
+    }
+}
+
+/// Lists only a raid's accounts, those still here first. By name, so a row
+/// keeps its place while they leave and come back, and can be looked up in
+/// VRChat's own list.
+fn only_raiders(players: &mut Vec<celeste_core::ui::ConnectedPlayer>) {
+    players.retain(|player| player.raider);
+    players.sort_by_cached_key(|player| (player.left.is_some(), player.name.to_lowercase()));
+}
+
 fn sort_players(players: &mut [celeste_core::ui::ConnectedPlayer], sort: Option<TableSort>) {
     let Some(sort) = sort else {
         return;
@@ -10603,19 +11024,6 @@ fn sort_players(players: &mut [celeste_core::ui::ConnectedPlayer], sort: Option<
     });
 }
 
-/// Whether a text setting's buffer should be written to the store.
-///
-/// Split out so the rule is testable and so the dead expression it
-/// replaces cannot come back: it read
-/// `lost_focus() && enter_pressed() || lost_focus()`, which — since `&&`
-/// binds tighter than `||` — is just `lost_focus()`. The Enter branch had
-/// no effect at all.
-/// A stable id for the settings search field.
-///
-/// Without one, egui derives the id from where the widget lands in the
-/// layout, and anything that changes the layout around it — here, a
-/// conditional button appearing as soon as the query is non-empty — silently
-/// becomes a *different widget* as far as focus is concerned.
 /// The named values a list setting can hold, when they come from a known
 /// catalogue rather than being free text. `(label, stored value)`.
 ///
@@ -10990,6 +11398,12 @@ fn format_stall(stuck: std::time::Duration) -> String {
     }
 }
 
+/// A stable id for the settings search field.
+///
+/// Without one, egui derives the id from where the widget lands in the
+/// layout, and anything that changes the layout around it — here, a
+/// conditional button appearing as soon as the query is non-empty — silently
+/// becomes a *different widget* as far as focus is concerned.
 fn settings_search_id() -> egui::Id {
     egui::Id::unique("settings-search")
 }
@@ -11017,6 +11431,13 @@ fn filter_roster(players: &mut Vec<celeste_core::ui::ConnectedPlayer>, query: &s
     }
 }
 
+/// Whether a text setting's buffer should be written to the store.
+///
+/// Split out so the rule is testable and so the dead expression it
+/// replaces cannot come back: it read
+/// `lost_focus() && enter_pressed() || lost_focus()`, which — since `&&`
+/// binds tighter than `||` — is just `lost_focus()`. The Enter branch had
+/// no effect at all.
 fn commit_text_setting(lost_focus: bool, enter_pressed: bool) -> bool {
     lost_focus || enter_pressed
 }
@@ -12157,7 +12578,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_roster_lessons_run_live_scenarios() {
+    fn only_the_three_roster_lessons_run_live_scenarios() {
         let chapter = TutorialChapter::InstanceAndRoster.steps();
         assert_eq!(CelesteApp::tutorial_roster_mode(chapter[0]), None);
         assert_eq!(
@@ -12168,6 +12589,11 @@ mod tests {
             CelesteApp::tutorial_roster_mode(chapter[2]),
             Some(TutorialRosterMode::Busy)
         );
+        assert_eq!(
+            CelesteApp::tutorial_roster_mode(chapter[3]),
+            Some(TutorialRosterMode::Raid)
+        );
+        assert_eq!(CelesteApp::tutorial_roster_mode(chapter[4]), None);
     }
 
     #[test]
@@ -12183,126 +12609,161 @@ mod tests {
         assert!(wrap.contains("temporary demonstration data"));
     }
 
+    /// Fills the instance, then plays every beat, collecting what is said.
+    fn play_tour_example(demo: &mut TutorialDemo, mode: TutorialRosterMode, scene: usize) -> Vec<TutorialRosterCue> {
+        let long_ago = || std::time::Instant::now() - std::time::Duration::from_secs(20);
+        demo.tick_ambient_activity(mode, scene);
+        assert_eq!(demo.state.status_counts(), (1, 0, 1));
+        for _ in 1..TutorialDemo::ambient_target(mode) {
+            demo.ambient_last_event = long_ago();
+            demo.tick_ambient_activity(mode, scene);
+        }
+        let filled = TutorialDemo::ambient_target(mode);
+        assert_eq!(demo.state.status_counts(), (filled, 0, filled));
+        let mut said = Vec::new();
+        for _ in TutorialDemo::delays(mode) {
+            assert!(!demo.roster_complete(mode));
+            demo.roster_started = long_ago();
+            said.extend(demo.tick_roster(mode, scene));
+        }
+        said
+    }
+
+    fn cue_text(cue: &TutorialRosterCue) -> &str {
+        match cue {
+            TutorialRosterCue::Speech(text)
+            | TutorialRosterCue::NuisanceAlert(text)
+            | TutorialRosterCue::MixedCharacterAlert(text) => text,
+        }
+    }
+
+    /// The order a real instance has: whoever left at the bottom, and
+    /// everyone with an advisory above everyone without.
+    fn assert_in_real_order(players: &[celeste_core::ui::ConnectedPlayer]) {
+        let place = |player: &celeste_core::ui::ConnectedPlayer| (player.left.is_some(), player.advisory.is_none());
+        assert!(players.windows(2).all(|pair| place(&pair[0]) <= place(&pair[1])));
+    }
+
     #[test]
-    fn roster_tour_progresses_from_lightweight_to_busy_risk_examples() {
+    fn the_quiet_tour_example_shows_harmless_advisories_and_a_return() {
+        let mode = TutorialRosterMode::Lightweight;
         let mut demo = TutorialDemo::create().expect("tutorial fixture");
+        let said = play_tour_example(&mut demo, mode, 1);
+        assert!(demo.roster_complete(mode));
+        assert_eq!(said.len(), 5);
+        assert!(said.contains(&TutorialRosterCue::MixedCharacterAlert(
+            "Example Regular joined the lobby. Cyrillic letters in name.".to_string()
+        )));
 
-        demo.tick_ambient_activity(TutorialRosterMode::Lightweight, 1);
-        assert_eq!(demo.state.status_counts(), (1, 0, 1));
-        for _ in 1..TutorialDemo::ambient_target(TutorialRosterMode::Lightweight) {
-            demo.ambient_last_event = std::time::Instant::now() - std::time::Duration::from_secs(2);
-            demo.tick_ambient_activity(TutorialRosterMode::Lightweight, 1);
-        }
-        assert_eq!(demo.state.status_counts(), (9, 0, 9));
-        let light_players = demo.state.ordered_players();
-        assert!(
-            light_players
-                .iter()
-                .filter_map(|player| player.account_age)
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-                > 3
-        );
-        assert!(
-            light_players
-                .iter()
-                .filter_map(|player| player.pronouns.as_deref())
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-                > 3
-        );
-        assert!(
-            light_players
-                .iter()
-                .filter_map(|player| player.avatar_name.as_deref())
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-                > 3
-        );
-        demo.roster_started = std::time::Instant::now() - std::time::Duration::from_secs(3);
-        assert!(matches!(
-            demo.tick_roster(TutorialRosterMode::Lightweight, 1),
-            Some(TutorialRosterCue::Speech(_))
-        ));
-        demo.roster_started = std::time::Instant::now() - std::time::Duration::from_secs(4);
-        assert!(matches!(
-            demo.tick_roster(TutorialRosterMode::Lightweight, 1),
-            Some(TutorialRosterCue::Speech(_))
-        ));
-        demo.roster_started = std::time::Instant::now() - std::time::Duration::from_secs(4);
-        assert!(matches!(
-            demo.tick_roster(TutorialRosterMode::Lightweight, 1),
-            Some(TutorialRosterCue::MixedCharacterAlert(text))
-                if text == "Example Regular joined the lobby. Cyrillic letters in name."
-        ));
-        assert_eq!(demo.state.status_counts(), (12, 0, 12));
-        assert!(demo.state.ordered_players().iter().any(|player| player
-            .advisory
-            .as_deref()
-            .is_some_and(|text| text.contains("mixed character"))));
-        demo.roster_started = std::time::Instant::now() - std::time::Duration::from_secs(4);
-        assert_eq!(demo.tick_roster(TutorialRosterMode::Lightweight, 1), None);
-        assert_eq!(demo.state.status_counts(), (11, 1, 12));
-        assert!(demo.roster_complete(TutorialRosterMode::Lightweight));
-        // In the order a real instance has: advisories, everyone else, and
-        // whoever left at the bottom.
-        let shown = demo.state.ordered_players();
-        assert_eq!(
-            shown[..4].iter().map(|player| player.id.as_str()).collect::<Vec<_>>(),
-            ["usr_tutorial_mixed_name", "usr_tutorial_watched_group", "usr_tutorial_mod", "usr_tutorial_ambient_host"]
-        );
-        assert!(shown[11].left.is_some());
+        let players = demo.state.ordered_players();
+        assert_in_real_order(&players);
+        // One came back, so only the last departure is left.
+        assert_eq!(demo.state.status_counts(), (14, 1, 15));
+        let find = |id: &str| players.iter().find(|player| player.id == id).unwrap();
+        assert!(find("usr_tutorial_ambient_1").left.is_none(), "back again");
+        assert_eq!(find(TutorialDemo::UNREAD.0).advisory, None, "checked at last");
+        assert!(players.iter().any(|player| player.avatar_name.as_deref() == Some("Paper Crane")));
+        let different = |values: Vec<Option<String>>| values.into_iter().flatten().collect::<std::collections::HashSet<_>>().len();
+        assert!(different(players.iter().map(|player| player.pronouns.clone()).collect()) > 3);
+        assert!(different(players.iter().map(|player| player.avatar_name.clone()).collect()) > 3);
+    }
 
-        demo.tick_ambient_activity(TutorialRosterMode::Busy, 2);
-        assert_eq!(demo.state.status_counts(), (1, 0, 1));
-        for _ in 1..TutorialDemo::ambient_target(TutorialRosterMode::Busy) {
-            demo.ambient_last_event = std::time::Instant::now() - std::time::Duration::from_secs(1);
-            demo.tick_ambient_activity(TutorialRosterMode::Busy, 2);
+    #[test]
+    fn the_busy_tour_example_shows_what_the_step_describes() {
+        let mode = TutorialRosterMode::Busy;
+        let mut demo = TutorialDemo::create().expect("tutorial fixture");
+        let said = play_tour_example(&mut demo, mode, 2);
+        assert!(demo.roster_complete(mode));
+        assert!(matches!(said[0], TutorialRosterCue::NuisanceAlert(_)));
+        for part in ["may be wearing a watched avatar", "hexed.cc in bio", "left within a second", "joined and left 3 times"] {
+            assert!(said.iter().any(|cue| cue_text(cue).contains(part)), "{part}");
         }
-        assert_eq!(demo.state.status_counts(), (35, 0, 35));
-        demo.roster_started = std::time::Instant::now() - std::time::Duration::from_secs(3);
-        assert!(matches!(
-            demo.tick_roster(TutorialRosterMode::Busy, 2),
-            Some(TutorialRosterCue::NuisanceAlert(_))
-        ));
-        let nuisance = demo
-            .state
-            .ordered_players()
-            .into_iter()
-            .find(|player| player.id == "usr_tutorial_nuisance_rank")
-            .expect("nuisance-rank tutorial user");
+
+        let players = demo.state.ordered_players();
+        assert_in_real_order(&players);
+        let find = |id: &str| players.iter().find(|player| player.id == id).unwrap();
         assert_eq!(
-            nuisance.trust_rank,
+            find("usr_tutorial_nuisance_rank").trust_rank,
             celeste_core::trust_rank::TrustRank::Nuisance
         );
-        assert!(nuisance.watched_memberships.is_empty());
-        for _ in 0..2 {
-            demo.roster_started = std::time::Instant::now() - std::time::Duration::from_secs(4);
-            assert!(matches!(
-                demo.tick_roster(TutorialRosterMode::Busy, 2),
-                Some(TutorialRosterCue::Speech(_))
-            ));
+        for (id, _) in [TutorialDemo::BRIEF, TutorialDemo::HOPPER] {
+            assert!(find(id).left.is_some());
         }
-        assert_eq!(demo.state.status_counts(), (38, 0, 38));
-        assert!(demo.state.ordered_players().iter().any(|player| player
-            .advisory
-            .as_deref()
-            .is_some_and(|text| text.contains("critical"))));
-        demo.roster_started = std::time::Instant::now() - std::time::Duration::from_secs(4);
-        assert!(matches!(
-            demo.tick_roster(TutorialRosterMode::Busy, 2),
-            Some(TutorialRosterCue::Speech(text))
-                if text == "Example Harvester Account joined the lobby. New, 2 days. Bot indicator, hexed.cc in bio."
-        ));
-        assert_eq!(demo.state.status_counts(), (39, 0, 39));
-        assert!(demo.state.ordered_players().iter().any(|player| player
-            .advisory
-            .as_deref()
-            .is_some_and(|text| text.contains("Bot indicator: hexed.cc in bio"))));
-        demo.roster_started = std::time::Instant::now() - std::time::Duration::from_secs(4);
-        assert_eq!(demo.tick_roster(TutorialRosterMode::Busy, 2), None);
-        assert_eq!(demo.state.status_counts(), (38, 1, 39));
-        assert!(demo.roster_complete(TutorialRosterMode::Busy));
+        // The names really are what the advisories say about them.
+        use celeste_core::names::{has_hidden_characters, name_skeleton};
+        assert_ne!(TutorialDemo::LOOKALIKE_NAME, TutorialDemo::STAFF_NAME);
+        assert_eq!(name_skeleton(TutorialDemo::LOOKALIKE_NAME), name_skeleton(TutorialDemo::STAFF_NAME));
+        assert!(has_hidden_characters(TutorialDemo::HIDDEN_NAME));
+    }
+
+    #[test]
+    fn the_raid_tour_example_floods_the_list_and_is_cleared() {
+        let mode = TutorialRosterMode::Raid;
+        let mut demo = TutorialDemo::create().expect("tutorial fixture");
+        let said = play_tour_example(&mut demo, mode, 3);
+        assert_eq!(said.len(), 2);
+        assert!(cue_text(&said[1]).contains("10 new accounts joined"));
+        assert!(!demo.roster_complete(mode), "some raiders are still there");
+        let raiders = |demo: &TutorialDemo| -> Vec<_> {
+            demo.state.ordered_players().into_iter().filter(|player| player.id.contains("raider")).collect()
+        };
+        assert_eq!(raiders(&demo).len(), TutorialRaid::SIZE);
+        assert_eq!(raiders(&demo).iter().filter(|player| player.left.is_some()).count(), TutorialRaid::WAVE);
+        let counts = |demo: &TutorialDemo| RaidCounts::of(&demo.state.ordered_players()).unwrap();
+        assert_eq!(counts(&demo), RaidCounts { here: 18, kicked: 0, left: 36 }, "all but the six nothing flags");
+
+        demo.wave_joins();
+        assert_in_real_order(&demo.state.ordered_players());
+        assert!(raiders(&demo).iter().all(|player| player.left.is_none()));
+        assert!(raiders(&demo).iter().any(|player| player.advisory.is_none()), "not every raider is flagged");
+        demo.wave_leaves();
+
+        demo.raid.as_mut().unwrap().removing = Some(std::time::Instant::now() - std::time::Duration::from_secs(20));
+        demo.tick_raid();
+        assert!(demo.roster_complete(mode));
+        assert_in_real_order(&demo.state.ordered_players());
+        assert!(raiders(&demo).iter().all(|player| player.left.is_some()));
+        assert_eq!(counts(&demo), RaidCounts { here: 0, kicked: 18, left: 36 });
+    }
+
+    #[test]
+    fn a_raid_is_listed_by_name_with_those_still_here_first() {
+        let row = |name: &str, raider, left: bool| {
+            let mut player = roster_player(name, name);
+            player.raider = raider;
+            player.left = left.then_some(player.joined);
+            player
+        };
+        let mut players = vec![
+            row("bot2", true, false),
+            row("Regular", false, false),
+            row("bot0", true, true),
+            row("Bot1", true, false),
+        ];
+        assert_eq!(RaidCounts::of(&players), Some(RaidCounts { here: 2, kicked: 0, left: 1 }));
+        only_raiders(&mut players);
+        assert_eq!(players.iter().map(|player| player.name.as_str()).collect::<Vec<_>>(), ["Bot1", "bot2", "bot0"]);
+        assert_eq!(RaidCounts::of(&[row("Regular", false, false)]), None);
+    }
+
+    #[test]
+    fn what_is_said_about_raiders_matches_their_rows() {
+        let demo = TutorialDemo::create().expect("tutorial fixture");
+        let now = chrono::Local::now().naive_local();
+        (1..=TutorialRaid::SIZE).for_each(|number| demo.raider_joins(number, now));
+        let players = demo.state.ordered_players();
+        let find = |number| players.iter().find(|player| player.id == TutorialDemo::raider(number).0).unwrap();
+        assert_eq!(find(1).account_age, Some((0, 0, 2)));
+        assert_eq!(find(1).trust_rank, celeste_core::trust_rank::TrustRank::Nuisance);
+        assert!(find(TutorialRaid::SIZE).joined - find(1).joined < chrono::Duration::milliseconds(500));
+    }
+
+    #[test]
+    fn raiders_appear_as_fast_as_vrchat_allows_them_to_be_checked() {
+        let after = |seconds| TutorialRaid::checked(std::time::Duration::from_secs(seconds));
+        assert_eq!(after(0), 10);
+        assert!(after(5) < TutorialRaid::SIZE);
+        assert_eq!(after(9), TutorialRaid::SIZE);
     }
 
     /// A chapter's steps must be contiguous. The window numbers steps as

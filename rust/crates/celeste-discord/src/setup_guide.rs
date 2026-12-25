@@ -37,6 +37,11 @@ pub fn required_permissions() -> Permissions {
         // Spoken announcements in a voice channel.
         | Permissions::CONNECT
         | Permissions::SPEAK
+        // `/discord-kick` and `/discord-ban`, and the member role given to
+        // somebody who links their VRChat account.
+        | Permissions::KICK_MEMBERS
+        | Permissions::BAN_MEMBERS
+        | Permissions::MANAGE_ROLES
 }
 
 /// Privileged intents that must be switched on in the Developer Portal.
@@ -67,6 +72,7 @@ pub fn bot_steps() -> Vec<&'static str> {
         "Still in Bot, turn on both Server Members Intent and Message Content Intent. A bot without these cannot connect at all, which looks like a bad token.",
         "Invite the bot with the link below, which already carries the right scopes and permissions.",
         "Check the bot can see and post in the channels you plan to use. Channel overrides win over the invite.",
+        "In Server Settings, Roles, drag the bot's role above any role it should give out, and above the people it may need to kick or ban.",
         "Paste the token here.",
     ]
 }
@@ -105,6 +111,9 @@ mod tests {
             (Permissions::SEND_MESSAGES_IN_THREADS, "and then writes into it"),
             (Permissions::CONNECT, "join a voice channel for spoken alerts"),
             (Permissions::SPEAK, "and be audible in it"),
+            (Permissions::KICK_MEMBERS, "run /discord-kick"),
+            (Permissions::BAN_MEMBERS, "run /discord-ban"),
+            (Permissions::MANAGE_ROLES, "give the member role to somebody who links their account"),
         ] {
             assert!(permissions.contains(permission), "the bot needs to {why}");
         }
@@ -121,10 +130,6 @@ mod tests {
         assert!(!permissions.contains(Permissions::ADMINISTRATOR));
         assert!(!permissions.contains(Permissions::MANAGE_GUILD));
         assert!(!permissions.contains(Permissions::MANAGE_CHANNELS));
-        assert!(
-            !permissions.contains(Permissions::BAN_MEMBERS),
-            "Celeste bans in VRChat, not in Discord"
-        );
     }
 
     /// Without `applications.commands` the bot joins and then appears to

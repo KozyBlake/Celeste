@@ -167,7 +167,7 @@ pub(crate) async fn emit_action_log(
     let config = { ctx.data.read().await.get::<DiscordConfigKey>().cloned() };
     let Some(channel_id) = config
         .and_then(|config| config.json("discordActionLogChannelSf"))
-        .and_then(|value| value.as_str().and_then(|id| id.parse::<u64>().ok()))
+        .and_then(|value| value.as_str().and_then(crate::data::snowflake))
     else {
         return;
     };
@@ -364,7 +364,7 @@ pub async fn run(
                 .content(format!(
                     "{} **{}** (`{}`) from the server?{reason_line}",
                     action.title(),
-                    target_name,
+                    escape_markdown(&target_name),
                     target_user.name
                 ))
                 .components(vec![CreateActionRow::Buttons(vec![
@@ -411,14 +411,14 @@ pub(crate) async fn perform(
             return Err(format!(
                 "Cannot {} **{}** — their highest role is equal to or above yours.",
                 draft.action.verb(),
-                target.display_name()
+                escape_markdown(target.display_name())
             ));
         }
         if guild.owner_id == target.user.id {
             return Err(format!(
                 "Cannot {} **{}** — they are the server owner.",
                 draft.action.verb(),
-                target.display_name()
+                escape_markdown(target.display_name())
             ));
         }
         if !bot_can_interact(ctx, draft.guild_id, &target.roles)
@@ -428,7 +428,7 @@ pub(crate) async fn perform(
             return Err(format!(
                 "Cannot {} **{}** — their highest role is equal to or above mine.",
                 draft.action.verb(),
-                target.display_name()
+                escape_markdown(target.display_name())
             ));
         }
     }
@@ -511,7 +511,7 @@ pub(crate) async fn perform(
             .await;
             Ok(format!(
                 "**{}** has been {} from the server.",
-                draft.target_name,
+                escape_markdown(&draft.target_name),
                 draft.action.past()
             ))
         }
@@ -531,7 +531,7 @@ pub(crate) async fn perform(
             Err(format!(
                 "Failed to {} **{}**: {err}",
                 draft.action.verb(),
-                draft.target_name
+                escape_markdown(&draft.target_name)
             ))
         }
     }

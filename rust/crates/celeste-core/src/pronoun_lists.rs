@@ -85,67 +85,39 @@ impl PronounLists {
     /// Reloads both files, creating them with defaults when missing. Safe to
     /// call at any time; the in-memory sets are swapped in atomically.
     pub fn load(&self) {
-        let good = Self::load_file(&self.good_file, DEFAULT_GOOD, "good_pronoun");
-        let bad = Self::load_file(&self.bad_file, DEFAULT_BAD, "bad_pronoun");
-        *self.good.write().unwrap() = good;
-        *self.bad.write().unwrap() = bad;
-    }
-
-    fn load_file(file: &Path, defaults: &[&str], label: &str) -> BTreeSet<String> {
-        if !file.is_file() {
-            let values: Vec<&str> = defaults.to_vec();
-            match serde_json::to_string_pretty(&values) {
-                Ok(json) => {
-                    if let Err(err) = crate::file_backups::write(file, &json) {
-                        tracing::error!("Exception saving {}.json: {}", label, err);
-                    }
-                }
-                Err(err) => tracing::error!("Exception serializing {}.json: {}", label, err),
-            }
-            return defaults.iter().map(|s| s.to_ascii_lowercase()).collect();
-        }
-        match std::fs::read_to_string(file).ok().and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok()) {
-            Some(values) => values.into_iter().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(),
-            None => {
-                tracing::error!("Exception loading {}.json — using defaults", label);
-                defaults.iter().map(|s| s.to_ascii_lowercase()).collect()
-            }
-        }
+        let good = crate::profile_text::word_list(&self.good_file, DEFAULT_GOOD);
+        let bad = crate::profile_text::word_list(&self.bad_file, DEFAULT_BAD);
+        *self.good.write().unwrap_or_else(|e| e.into_inner()) = good;
+        *self.bad.write().unwrap_or_else(|e| e.into_inner()) = bad;
     }
 
     /// Exact lowercase match against the allow-list.
     pub fn is_known_good(&self, normalised: &str) -> bool {
-        self.good.read().unwrap().contains(normalised)
+        self.good.read().unwrap_or_else(|e| e.into_inner()).contains(normalised)
     }
 
-    /// Exact lowercase match against the deny-list.
-    pub fn is_known_bad(&self, normalised: &str) -> bool {
-        self.bad.read().unwrap().contains(normalised)
-    }
-
-    /// True if any deny-list entry appears anywhere in the field, compared
-    /// with whitespace stripped from both sides of the comparison, so
-    /// embedded entries are caught: the deny-list entry `call/me/daddy`
-    /// flags the field `she/her call/me/daddy`.
+    /// Whether anything on the deny-list appears in the field, which is
+    /// expected in lower case and [as it was typed](crate::profile_text::as_typed).
     ///
-    /// Note that Java's own doc comment on this method claims the example
-    /// `she/her call me daddy` (spaces, no slashes) is caught. It isn't —
-    /// `despace` only removes whitespace, so the entry's slashes still have
-    /// to be present in the field. This port reproduces the code's real
-    /// behaviour rather than the comment's claim; "fixing" it to match the
-    /// comment would silently widen a moderation deny-list, which is not a
-    /// change to make on a doc comment's say-so.
-    pub fn contains_known_bad(&self, normalised: &str) -> bool {
-        if normalised.is_empty() {
-            return false;
-        }
-        let haystack = despace(normalised);
-        self.bad.read().unwrap().iter().filter(|bad| !bad.is_empty()).any(|bad| haystack.contains(&despace(bad)))
+    /// An entry that is a single word is looked for as a word, with `1` for
+    /// `i` and the like seen through: `spic` is not in `spicy`. One of six
+    /// letters or more is also found inside a longer word. Any other entry
+    /// (`call/me/daddy`) is found anywhere, whatever the spacing.
+    pub fn contains_known_bad(&self, field: &str) -> bool {
+        let words = crate::pronoun_validator::Words::of(field);
+        let spaceless = despace(field);
+        self.bad.read().unwrap_or_else(|e| e.into_inner()).iter().any(|bad| {
+            if bad.chars().all(char::is_alphabetic) {
+                words.say(bad) || (bad.chars().count() >= 6 && words.hide(bad))
+            } else {
+                spaceless.contains(&despace(bad))
+            }
+        })
     }
 
     /// Number of active allow-list and deny-list entries.
     pub fn counts(&self) -> (usize, usize) {
-        (self.good.read().unwrap().len(), self.bad.read().unwrap().len())
+        (self.good.read().unwrap_or_else(|e| e.into_inner()).len(), self.bad.read().unwrap_or_else(|e| e.into_inner()).len())
     }
 }
 
@@ -164,7 +136,7 @@ mod tests {
         assert!(lists.good_file.is_file());
         assert!(lists.bad_file.is_file());
         assert!(lists.is_known_good("she/her"));
-        assert!(lists.is_known_bad("who/cares"));
+        assert!(lists.contains_known_bad("who/cares"));
         // A second open reads the written files rather than the defaults.
         let reopened = PronounLists::open(dir.path());
         assert!(reopened.is_known_good("they/them"));
@@ -177,11 +149,22 @@ mod tests {
         assert!(lists.contains_known_bad("she/her call/me/daddy"));
         // Whitespace inside the field is ignored on both sides...
         assert!(lists.contains_known_bad("she/her call / me / daddy"));
-        // ...but the entry's own non-space characters still have to match,
-        // which is why Java's doc-comment example does not actually trip.
+        // ...but the entry's own non-space characters still have to match.
         assert!(!lists.contains_known_bad("she/her call me daddy"));
         assert!(!lists.contains_known_bad("she/her"));
         assert!(!lists.contains_known_bad(""));
+    }
+
+    #[test]
+    fn a_word_is_not_found_inside_an_innocent_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let lists = PronounLists::open(dir.path());
+        for fine in ["she/her spicy", "spicy", "conspicuous", "suspicious"] {
+            assert!(!lists.contains_known_bad(fine), "{fine}");
+        }
+        for bad in ["she/her spic", "spics", "s.p.i.c", "xxfaggotxx", "n1gger", "r3tard/them"] {
+            assert!(lists.contains_known_bad(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -189,7 +172,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("bad_pronoun.json"), "{ not an array").unwrap();
         let lists = PronounLists::open(dir.path());
-        assert!(lists.is_known_bad("who/cares"));
+        assert!(lists.contains_known_bad("who/cares"));
     }
 
     #[test]
@@ -201,6 +184,6 @@ mod tests {
         lists.load();
         assert_eq!(lists.counts(), (1, 2));
         assert!(lists.is_known_good("custom/good"));
-        assert!(lists.is_known_bad("custom/bad"));
+        assert!(lists.contains_known_bad("custom/bad"));
     }
 }

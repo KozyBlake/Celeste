@@ -44,7 +44,9 @@ pub fn spawn(
     settings: Arc<celeste_core::settings::Settings>,
     store: Arc<ManagedClientStore>,
 ) {
-    handle.spawn(run(vrchat, settings, store));
+    celeste_core::jobs::keep_running(handle, "managed VRChat clients", move || {
+        run(vrchat.clone(), settings.clone(), store.clone())
+    });
 }
 
 async fn run(

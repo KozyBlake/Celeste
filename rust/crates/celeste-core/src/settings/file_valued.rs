@@ -20,9 +20,8 @@
 //! describing the shape (with enum variants pre-stringified at
 //! registration time, since Rust enums aren't reflectable the way Java's
 //! are), and string-based get/set for building a generic command or UI
-//! widget. `neither celeste-discord nor celeste-ui exist yet
-//! (see PORTING.md), but the registry is built now so those layers have a
-//! real foundation instead of retrofitting one later.
+//! widget. `celeste-discord`'s `/settings` and `celeste-ui`'s Settings tab are
+//! those two consumers here.
 
 use std::sync::{Arc, Mutex};
 
@@ -161,7 +160,13 @@ where
     pub fn get(&self) -> T {
         let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
         if cached.is_none() {
-            *cached = self.store.get_object::<T>(&self.id);
+            // Someone may have edited the file. What a setting can hold is
+            // enforced here too, but a value that merely isn't on offer right
+            // now (a voice whose engine hasn't answered yet) is left alone.
+            *cached = self
+                .store
+                .get_object::<T>(&self.id)
+                .map(|stored| (self.validate)(stored.clone()).unwrap_or(stored));
         }
         if cached.is_none() {
             *cached = Some((self.if_null)());
@@ -169,26 +174,23 @@ where
         cached.clone().unwrap()
     }
 
-    /// Port of `FileValued.set(T, String)`. `value` may be `None` to reset
-    /// to the default (matching the Java `.set(null, source)` idiom).
+    /// `None` resets to the default. What is stored is what the check made
+    /// of the value: a number brought into range, or the id out of a pasted
+    /// link. Returns whether it could be used at all.
     pub fn set(&self, value: Option<T>, source: &str) -> bool {
-        let prev = {
-            let cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
-            cached.clone()
-        };
+        let prev = self.cached.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if prev == value {
             return true;
         }
         let value = value.unwrap_or_else(|| (self.if_null)());
-        let validated = (self.validate)(value.clone());
-        let valid = validated.is_some();
-        if valid {
-            *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some(value.clone());
-            self.store.set_object(&self.id, &value);
-        }
-        let notify_next = if valid { validated } else { Some(value) };
-        self.listeners.on_maybe_change(&prev, &notify_next, valid, source);
-        valid
+        let Some(checked) = (self.validate)(value.clone()) else {
+            self.listeners.on_maybe_change(&prev, &Some(value), false, source);
+            return false;
+        };
+        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some(checked.clone());
+        self.store.set_object(&self.id, &checked);
+        self.listeners.on_maybe_change(&prev, &Some(checked), true, source);
+        true
     }
 }
 
@@ -511,17 +513,30 @@ mod tests {
     }
 
     #[test]
-    fn int_range_clamps_but_matches_javas_cache_quirk() {
-        let (_dir, reg) = registry();
+    fn a_number_out_of_range_is_brought_into_it() {
+        let (dir, reg) = registry();
         let setting = reg.int_range("heuristicKickCount", "Heuristic Kick Count", SettingCategory::General, 3, 1, 10);
         assert_eq!(setting.get(), 3);
-        // The Java FileValuedIntRange.set() caches/persists the *unclamped*
-        // value_ even though `validate` (Maths.clamp) never returns null
-        // (so `valid` is always true here) -- only the listener
-        // notification sees the clamped result. This port preserves that
-        // exact quirk rather than "fixing" it silently.
         assert!(setting.set(Some(999), "test"));
-        assert_eq!(setting.get(), 999, "matches Java: the raw value is cached/persisted, not the clamped one");
+        assert_eq!(setting.get(), 10);
+        assert!(std::fs::read_to_string(dir.path().join("settings.json")).unwrap().contains("10"));
+
+        // Written into the file by hand.
+        std::fs::write(dir.path().join("settings.json"), r#"{"heuristicKickCount": -5}"#).unwrap();
+        let store = Arc::new(SettingsStore::new(dir.path().join("settings.json")));
+        let reg = SettingsRegistry::new(store);
+        let setting = reg.int_range("heuristicKickCount", "Heuristic Kick Count", SettingCategory::General, 3, 1, 10);
+        assert_eq!(setting.get(), 1);
+    }
+
+    /// The voice list is filled in after the settings are first read.
+    #[test]
+    fn a_stored_choice_that_is_not_on_offer_yet_is_kept() {
+        let (dir, _) = registry();
+        std::fs::write(dir.path().join("settings.json"), r#"{"tts_voice_name": "rhvoice/alan"}"#).unwrap();
+        let reg = SettingsRegistry::new(Arc::new(SettingsStore::new(dir.path().join("settings.json"))));
+        let setting = reg.string_choice("tts_voice_name", "Voice", SettingCategory::Notifications, "", Vec::new);
+        assert_eq!(setting.get(), "rhvoice/alan");
     }
 
     #[test]
@@ -567,12 +582,7 @@ mod tests {
         let (_dir, reg) = registry();
         let setting = reg.string_pattern("verified_role_snowflake", "Role", SettingCategory::General, "0", Some(r"\d{1,20}"), true);
         assert!(setting.set(Some("role:123456789".to_string()), "test"));
-        // Same cache/persist-the-raw-value quirk as the int-range test above:
-        // Java's FileValued.set() caches/persists `value_` (the raw input),
-        // not `validated` (the pattern-extracted result) -- the extracted
-        // value is only ever seen by change listeners. Confirmed against
-        // the actual FileValued.set() logic, not assumed.
-        assert_eq!(setting.get(), "role:123456789");
+        assert_eq!(setting.get(), "123456789");
     }
 
     #[test]
@@ -597,10 +607,8 @@ mod tests {
 
     #[test]
     fn string_array_pattern_validates_every_element() {
-        // Pattern shape mirrors VRChat world ids (wrld_<uuid>); the real
-        // pattern will come from a ported VrcIds once the VRChat crate
-        // exists (see PORTING.md) -- inlined here since this test only
-        // exercises FileValuedStringArrayPattern's own validation logic.
+        // Pattern shape mirrors VRChat world ids (wrld_<uuid>), inlined here
+        // since this test only exercises FileValuedStringArrayPattern's own validation logic.
         let world_id_pattern = r"^wrld_[0-9a-f-]{36}$";
         let (_dir, reg) = registry();
         let setting = reg.string_array_pattern("worlds", "Worlds", SettingCategory::General, vec![], Some(world_id_pattern), true);

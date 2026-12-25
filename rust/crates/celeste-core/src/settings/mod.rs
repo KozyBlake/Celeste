@@ -16,8 +16,7 @@
 //! back to console I/O when headless. Since there's no Swing in Rust, this
 //! module defines [`UserPrompt`] as the seam: [`ConsolePrompt`] ports the
 //! headless fallback path faithfully (it's plain stdin/stdout, no
-//! Java-specific dependency), and a GUI-backed implementation belongs in
-//! `celeste-ui` once that crate's toolkit is chosen (see PORTING.md).
+//! Java-specific dependency), and `celeste-ui` asks in its own dialogs.
 //! Likewise, `warnBackupBeforeSecureStoreChanges`'s message content and
 //! ack-file gating are ported (any UI can reuse
 //! [`backup_warning::is_acknowledged`]/[`backup_warning::acknowledge`]),
@@ -53,10 +52,8 @@ use store::SettingsStore;
 /// random 256-bit key at `<data_dir>/global-prefs.key`, generated once and
 /// reused thereafter.
 pub fn resolve_global_password(data_dir: &Path) -> String {
-    if let Ok(pw) = std::env::var("CELESTE_GLOBAL_PW")
-        .or_else(|_| std::env::var("SCARLET_GLOBAL_PW"))
-    {
-        return pw;
+    if let Some(password) = crate::key_storage::password_from_environment() {
+        return password;
     }
     let key_path = data_dir.join("global-prefs.key");
     // A key written by an older version may be readable by every account
@@ -93,9 +90,11 @@ pub struct Settings {
     pub last_audit_query: RegistryStringValued<DateTime<Utc>>,
     pub last_instances_check: RegistryStringValued<DateTime<Utc>>,
     pub last_auth_refresh: RegistryStringValued<DateTime<Utc>>,
-    pub next_poll_action: RegistryStringValued<DateTime<Utc>>,
     pub next_mod_summary: RegistryStringValued<DateTime<Utc>>,
     pub next_outstanding_mod: RegistryStringValued<DateTime<Utc>>,
+    /// The time of day and time zone those two are set to, as `HH:MM Zone`.
+    pub mod_summary_time: RegistryStringValued<String>,
+    pub outstanding_mod_time: RegistryStringValued<String>,
     pub last_cache_cleanup: RegistryStringValued<DateTime<Utc>>,
     pub last_instance_joined: RegistryStringValued<chrono::NaiveDateTime>,
     pub ui_bounds: RegistryStringValued<registry::Rectangle>,
@@ -113,25 +112,20 @@ pub struct Settings {
     /// is not VRChat or Discord, so it is worth being able to say no
     /// to.
     pub update_check_on_launch: Arc<FileValued<bool>>,
-    pub show_ui_during_load: Arc<FileValued<bool>>,
     pub show_cli_tab: Arc<FileValued<bool>>,
     pub ui_accent_headers: Arc<FileValued<bool>>,
     pub graphics_renderer: Arc<FileValued<String>>,
     pub ui_left_player_dim_percent: Arc<FileValued<i32>>,
 
     // --- Scarlet.java: Moderation ---
-    pub training_mode: Arc<FileValued<bool>>,
     pub enforce_instances_18_plus: Arc<FileValued<EnforcementAgeState>>,
     pub enforce_instances_worlds: Arc<FileValued<EnforcementListState>>,
     pub enforce_instances_world_list: Arc<FileValued<Vec<String>>>,
     pub moderation_log_lookback_days: Arc<FileValued<i32>>,
     pub timed_bans_enabled: Arc<FileValued<bool>>,
-    pub evidence_capture_enabled: Arc<FileValued<bool>>,
-    pub evidence_capture_hotkey: Arc<FileValued<String>>,
 
     // --- Scarlet.java: Discord ---
     pub discord_kick_ban_enabled: Arc<FileValued<bool>>,
-    pub discord_kick_ban_prompted: Arc<FileValued<bool>>,
     pub verified_role_sf: Arc<FileValued<String>>,
     pub members_role_sf: Arc<FileValued<String>>,
 
@@ -144,8 +138,6 @@ pub struct Settings {
     pub audit_polling_interval: Arc<FileValued<i32>>,
     pub audit_catchup_max_days: Arc<FileValued<i32>>,
     pub instance_follow_fast_poll_seconds: Arc<FileValued<i32>>,
-    pub advisory_translate_endpoint: Arc<FileValued<String>>,
-    pub advisory_translate_api_key: Arc<FileValued<String>>,
 
     // --- Scarlet.java: Notifications ---
     pub announce_verify_complete: Arc<FileValued<bool>>,
@@ -157,15 +149,13 @@ pub struct Settings {
     pub discord_setup_prompted: Arc<FileValued<bool>>,
     pub vrchat_setup_prompted: Arc<FileValued<bool>>,
 
-    // --- ScarletDiscordJDA.java: Integrations (VRChat Help Desk reporting) ---
-    pub requesting_email: Arc<FileValued<String>>,
-    pub append_template_footer: Arc<FileValued<bool>>,
+    // --- ScarletDiscordJDA.java: Integrations ---
     pub vrchat_client_launch_on_instance_create: Arc<FileValued<bool>>,
     pub avatar_search_providers_enabled: Arc<FileValued<bool>>,
     pub avatar_search_providers: Arc<FileValued<Vec<String>>>,
 
     // --- ScarletDiscordJDA.java: Discord (moderation pings) ---
-    pub bundle_moderations_instance_kick_to_user_ban: Arc<FileValued<bool>>,
+    pub bundle_kick_with_ban: Arc<FileValued<bool>>,
     pub moderation_summary_only_activity: Arc<FileValued<bool>>,
     pub ping_on_moderation_instance_warn: Arc<FileValued<bool>>,
     pub ping_on_moderation_instance_kick: Arc<FileValued<bool>>,
@@ -177,10 +167,6 @@ pub struct Settings {
     pub ping_on_outstanding_moderation_member_remove: Arc<FileValued<bool>>,
     pub ping_on_outstanding_moderation_user_ban: Arc<FileValued<bool>>,
     pub ping_on_outstanding_moderation_user_unban: Arc<FileValued<bool>>,
-
-    // --- ScarletDiscordJDA.java: Moderation (evidence capture) ---
-    pub evidence_enabled: Arc<FileValued<bool>>,
-    pub evidence_file_path_format: Arc<FileValued<String>>,
 
     // --- ScarletEventListener.java: Notifications (TTS + advisory) ---
     pub tts_voice_name: Arc<FileValued<String>>,
@@ -220,9 +206,13 @@ pub struct Settings {
     pub announce_brief_visit: Arc<FileValued<bool>>,
     /// How short a visit counts as brief, in seconds.
     pub brief_visit_seconds: Arc<FileValued<i32>>,
+    /// One alert for many throwaway accounts arriving together; see
+    /// [`crate::raid_watch`].
+    pub advisory_flag_raid: Arc<FileValued<bool>>,
+    pub announce_raid: Arc<FileValued<bool>>,
+    pub raid_accounts: Arc<FileValued<i32>>,
 
     // --- ScarletEventListener.java: Moderation ---
-    pub attempt_avatar_image_match: Arc<FileValued<bool>>,
 
     pub notify_desktop_enabled: Arc<FileValued<bool>>,
     pub toast_notify_watched_users: Arc<FileValued<bool>>,
@@ -295,9 +285,10 @@ impl Settings {
             last_audit_query: registry::registry_offset_date_time(registry_store.clone(), "lastAuditQuery"),
             last_instances_check: registry::registry_offset_date_time(registry_store.clone(), "lastInstancesCheck"),
             last_auth_refresh: registry::registry_offset_date_time(registry_store.clone(), "lastAuthRefresh"),
-            next_poll_action: registry::registry_offset_date_time(registry_store.clone(), "nextPollAction"),
             next_mod_summary: registry::registry_offset_date_time(registry_store.clone(), "nextModSummary"),
             next_outstanding_mod: registry::registry_offset_date_time(registry_store.clone(), "nextOutstandingMod"),
+            mod_summary_time: registry::registry_string(registry_store.clone(), "modSummaryTime"),
+            outstanding_mod_time: registry::registry_string(registry_store.clone(), "outstandingModTime"),
             last_cache_cleanup: registry::registry_offset_date_time(registry_store.clone(), "lastCacheCleanup"),
             last_instance_joined: registry::registry_local_date_time(registry_store.clone(), "lastInstanceJoined"),
             ui_bounds: registry::registry_rectangle(registry_store.clone(), "uiBounds"),
@@ -347,12 +338,6 @@ impl Settings {
                 SettingCategory::System,
                 true,
             ),
-            show_ui_during_load: registry.boolean(
-                "ui_show_during_load",
-                "Show UI during load",
-                SettingCategory::General,
-                false,
-            ),
             show_cli_tab: registry.boolean("ui_show_cli_tab", "Show CLI tab", SettingCategory::General, true),
             ui_accent_headers: registry.boolean(
                 "ui_accent_headers",
@@ -383,12 +368,6 @@ impl Settings {
             ),
 
             // --- Scarlet.java: Moderation ---
-            training_mode: registry.boolean(
-                "training_mode_enabled",
-                "Training mode (enable the event simulator)",
-                SettingCategory::Moderation,
-                false,
-            ),
             enforce_instances_18_plus: registry.enum_setting(
                 "enforce_instances_18_plus",
                 "Instances: enforce 18+",
@@ -425,31 +404,11 @@ impl Settings {
                 SettingCategory::Moderation,
                 true,
             ),
-            evidence_capture_enabled: registry.boolean(
-                "evidence_capture_enabled",
-                "Evidence: trigger capture hotkey on kick/ban",
-                SettingCategory::Moderation,
-                false,
-            ),
-            evidence_capture_hotkey: registry.string_pattern(
-                "evidence_capture_hotkey",
-                "Evidence: capture hotkey (e.g. CTRL+SHIFT+F9) for OBS/Medal",
-                SettingCategory::Moderation,
-                "F9",
-                None,
-                true,
-            ),
 
             // --- Scarlet.java: Discord ---
             discord_kick_ban_enabled: registry.boolean(
                 "discord_kick_ban_enabled",
                 "Enable built-in Discord moderation commands",
-                SettingCategory::Discord,
-                false,
-            ),
-            discord_kick_ban_prompted: registry.boolean(
-                "discord_kick_ban_prompted",
-                "Discord moderation prompt shown",
                 SettingCategory::Discord,
                 false,
             ),
@@ -481,7 +440,7 @@ impl Settings {
                 "link_vrchat_manual_verify_message",
                 "Message shown when a member can't be auto-verified and needs manual verification (blank to disable)",
                 SettingCategory::Integrations,
-                "Please open a ticket so an Orchard administrator can verify you manually.",
+                "Please ask this server's staff to verify you manually.",
                 None,
                 true,
             ),
@@ -531,27 +490,11 @@ impl Settings {
                 0,
                 300,
             ),
-            advisory_translate_endpoint: registry.string_pattern(
-                "advisory_translate_endpoint",
-                "Advisory translation endpoint (optional; blank uses the free built-in service)",
-                SettingCategory::Integrations,
-                "",
-                None,
-                true,
-            ),
-            advisory_translate_api_key: registry.string_pattern(
-                "advisory_translate_api_key",
-                "Translation API key, or a MyMemory email to raise the free limit (optional)",
-                SettingCategory::Integrations,
-                "",
-                None,
-                true,
-            ),
 
             // --- Scarlet.java: Notifications ---
             announce_verify_complete: registry.boolean(
                 "announce_verify_complete",
-                "Announce when a verified member is auto-invited (staff log channel + the user's ticket)",
+                "Announce in the Discord action-log channel when somebody links their account or is auto-invited",
                 SettingCategory::Notifications,
                 true,
             ),
@@ -598,20 +541,6 @@ impl Settings {
             ),
 
             // --- ScarletDiscordJDA.java: Integrations ---
-            requesting_email: registry.string_pattern(
-                "vrchat_report_email",
-                "VRChat Help Desk report email",
-                SettingCategory::Integrations,
-                "",
-                Some(r".+@.+"),
-                false,
-            ),
-            append_template_footer: registry.boolean(
-                "vrchat_report_template_footer",
-                "Append footer to template",
-                SettingCategory::Integrations,
-                true,
-            ),
             vrchat_client_launch_on_instance_create: registry.boolean(
                 "vrchat_client_launch_on_instance_create",
                 "VRChat Client: Launch on Instance Create",
@@ -640,7 +569,7 @@ impl Settings {
             ),
 
             // --- ScarletDiscordJDA.java: Discord (moderation pings) ---
-            bundle_moderations_instance_kick_to_user_ban: registry.boolean(
+            bundle_kick_with_ban: registry.boolean(
                 "discord_bundle_instance_kick_with_user_ban",
                 "Discord: Bundle Instance Kicks with causing User Ban",
                 SettingCategory::Discord,
@@ -710,17 +639,6 @@ impl Settings {
                 "discord_ping_outstanding_user_unban",
                 "Discord: Ping on outstanding User Unban",
                 SettingCategory::Discord,
-                false,
-            ),
-
-            // --- ScarletDiscordJDA.java: Moderation (evidence capture) ---
-            evidence_enabled: registry.boolean("evidence_enabled", "Evidence submission", SettingCategory::Moderation, false),
-            evidence_file_path_format: registry.string_pattern(
-                "evidence_file_path_format",
-                "Evidence file path format",
-                SettingCategory::Moderation,
-                "",
-                Some(r".+"),
                 false,
             ),
 
@@ -902,6 +820,26 @@ impl Settings {
                 1,
                 120,
             ),
+            advisory_flag_raid: registry.boolean(
+                "advisory_flag_raid",
+                "Raid alert: warn when many new or low-rank accounts join together",
+                SettingCategory::Notifications,
+                true,
+            ),
+            announce_raid: registry.boolean(
+                "tts_announce_raid",
+                "TTS: announce a raid once, in place of a call-out per account",
+                SettingCategory::Notifications,
+                true,
+            ),
+            raid_accounts: registry.int_range(
+                "raid_accounts",
+                "Raid alert: accounts joining within 30 seconds",
+                SettingCategory::Notifications,
+                10,
+                3,
+                80,
+            ),
             announce_bot_indicator: registry.boolean(
                 "tts_announce_bot_indicator",
                 "TTS: announce a bot indicator",
@@ -921,13 +859,6 @@ impl Settings {
                 false,
             ),
 
-            // --- ScarletEventListener.java: Moderation ---
-            attempt_avatar_image_match: registry.boolean(
-                "attempt_avatar_image_match",
-                "Attempt avatar image match",
-                SettingCategory::Moderation,
-                false,
-            ),
 
             notify_desktop_enabled: registry.boolean(
                 "notify_desktop_enabled",
@@ -1042,6 +973,7 @@ impl Settings {
 /// Enumerates voices from the platform engine used by the Rust desktop TTS
 /// service. Kept here so `FileValuedStringChoice` validates the same values
 /// the Settings UI offers instead of rejecting every non-empty voice.
+///
 /// Every installed speech voice, as `engine/voice`.
 ///
 /// Previously this asked only eSpeak, and returned on the first engine that

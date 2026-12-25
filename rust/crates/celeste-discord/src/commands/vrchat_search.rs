@@ -24,7 +24,7 @@ use serenity::model::application::{
 
 use celeste_vrchat::models::{Group, UserSearchResult, World};
 
-use crate::avatar_search::{VrcxAvatar, BUILTIN_PROVIDERS};
+use crate::avatar_search::{AvatarAnswers, VrcxAvatar, BUILTIN_PROVIDERS};
 use crate::data::{AvatarSearchKey, SettingsKey};
 
 pub const NAME: &str = "vrchat-search";
@@ -218,12 +218,11 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
                     .map(|url| (*url).to_string())
                     .collect(),
             };
-            let results = search.search_all(&providers, query).await;
-            if results.is_empty() {
-                return super::reply_ephemeral(ctx, command, "No avatars matched that search.")
-                    .await;
+            let found = search.search_all(&providers, query).await;
+            if found.avatars.is_empty() {
+                return super::reply_ephemeral(ctx, command, &nothing_found(&found)).await;
             }
-            let lines: Vec<String> = results.iter().map(avatar_line).collect();
+            let lines: Vec<String> = found.avatars.iter().map(avatar_line).collect();
             super::send_pages(
                 ctx,
                 command,
@@ -234,6 +233,20 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
         other => {
             super::reply_ephemeral(ctx, command, &format!("Unknown subcommand: {other}")).await
         }
+    }
+}
+
+/// Says whether there was nothing to find or nobody to ask. The databases
+/// belong to other people, and VRChat has made it hard to keep them up.
+fn nothing_found(found: &AvatarAnswers) -> String {
+    match (found.answered, found.silent) {
+        (0, 0) => "No avatar database is set up to search.".to_string(),
+        (0, _) => "None of the avatar databases answered, so this says nothing about whether the avatar exists. Try again later.".to_string(),
+        (_, 0) => "No avatars matched that search.".to_string(),
+        (answered, silent) => format!(
+            "No avatars matched that search. Only {answered} of {} avatar databases answered.",
+            answered + silent
+        ),
     }
 }
 
@@ -309,6 +322,14 @@ fn group_line(group: &Group) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn databases_that_are_down_are_not_no_match() {
+        let answer = |answered, silent| nothing_found(&AvatarAnswers { avatars: Vec::new(), answered, silent });
+        assert!(answer(0, 5).starts_with("None of the avatar databases answered"));
+        assert!(answer(2, 3).ends_with("Only 2 of 5 avatar databases answered."));
+        assert_eq!(answer(5, 0), "No avatars matched that search.");
+    }
 
     #[test]
     fn world_line_includes_name_id_and_author() {

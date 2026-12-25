@@ -132,6 +132,11 @@ impl CrashWatch {
         self.saw_clean_quit = true;
     }
 
+    /// That marker was followed by more of the session, so it wasn't one.
+    pub fn still_running(&mut self) {
+        self.saw_clean_quit = false;
+    }
+
     pub fn set_location(&mut self, location: Option<String>) {
         self.location = location;
     }

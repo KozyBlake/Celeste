@@ -1,9 +1,8 @@
 //! Port of the app-identity constants from `net.sybyline.scarlet.Scarlet`
 //! (lines ~156-198 of the Java source). `Scarlet.java` is a 3,655-line
 //! god-class mixing these constants with executors, Swing bootstrap, and
-//! data-folder migration; only the plain constant block is ported here so
-//! far — see ../../PORTING.md for what's still outstanding from that file
-//! (data-dir resolution/migration, the settings/executor wiring).
+//! data-folder migration; only the plain constant block is here. The data
+//! folder is [`crate::paths`], and the start-up is the `celeste` crate.
 
 pub const GROUP: &str = "KozyBlake";
 /// The organization name used by upstream Scarlet. Data discovery keeps

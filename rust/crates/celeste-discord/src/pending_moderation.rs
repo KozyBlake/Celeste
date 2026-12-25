@@ -51,7 +51,9 @@ pub struct TimedBan {
 
 /// How far a ban's recorded start may fall after its timer was set and
 /// still be the same ban: the ban request and the timer are written a
-/// moment apart, and VRChat's clock is not Celeste's.
+/// moment apart. Both times are VRChat's (`VrChatClient::now`): on a computer
+/// whose clock was slow, every timed ban looked like a later one, and was
+/// never lifted.
 const BAN_TIMER_SLACK_MS: i64 = 2 * 60 * 1000;
 
 /// Whether the ban VRChat reports now is the one `timed` was set for.
@@ -69,6 +71,38 @@ pub fn ban_belongs_to_timer(banned_at: Option<&str>, timed: &TimedBan) -> bool {
         Ok(banned_at) => banned_at.timestamp_millis() <= set_at + BAN_TIMER_SLACK_MS,
         Err(_) => true,
     }
+}
+
+/// The entries of one map that can be read. A damaged one used to make the
+/// whole map look empty, and the next change then wrote it out that way: every
+/// timed ban lost its timer and became permanent.
+fn read_map<T: serde::de::DeserializeOwned>(value: &serde_json::Value, name: &str) -> HashMap<String, T> {
+    let entries = value.get(name).and_then(serde_json::Value::as_object).into_iter().flatten();
+    entries
+        .filter_map(|(key, entry)| match T::deserialize(entry) {
+            Ok(entry) => Some((key.clone(), entry)),
+            Err(error) => {
+                tracing::warn!("Leaving alone the {name} entry for {key}, which can't be read: {error}");
+                None
+            }
+        })
+        .collect()
+}
+
+/// Puts a map back, with the entries that couldn't be read as they were.
+fn write_map<T>(value: &mut serde_json::Value, name: &str, entries: HashMap<String, T>) -> anyhow::Result<()>
+where
+    T: Serialize + serde::de::DeserializeOwned,
+{
+    let object = value.as_object_mut().ok_or_else(|| anyhow::anyhow!("the file does not hold an object"))?;
+    let unread = object.get(name).and_then(serde_json::Value::as_object).cloned().unwrap_or_default();
+    let mut map: serde_json::Map<_, _> =
+        unread.into_iter().filter(|(_, entry)| T::deserialize(entry).is_err()).collect();
+    for (key, entry) in entries {
+        map.insert(key, serde_json::to_value(entry)?);
+    }
+    object.insert(name.to_string(), serde_json::Value::Object(map));
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -153,9 +187,7 @@ impl PendingModeration {
         let _file_guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut value = self.value.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(fresh) = self.read_disk() { *value = fresh; }
-        value.get("timedBans").cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default()
+        read_map(&value, "timedBans")
     }
 
     pub fn is_ban_info_owner(&self, target: &str, owner: &str) -> bool {
@@ -203,9 +235,7 @@ impl PendingModeration {
         if let Some(fresh) = self.read_disk() {
             *value = fresh;
         }
-        value.get("pendingBanInfo").cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default()
+        read_map(&value, "pendingBanInfo")
     }
 
     fn edit_bans<T>(&self, edit: impl FnOnce(&mut HashMap<String, PendingBanInfo>) -> T) -> anyhow::Result<T> {
@@ -214,12 +244,9 @@ impl PendingModeration {
         if let Some(fresh) = self.read_disk() {
             *value = fresh;
         }
-        let mut bans: HashMap<String, PendingBanInfo> = value.get("pendingBanInfo").cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
+        let mut bans: HashMap<String, PendingBanInfo> = read_map(&value, "pendingBanInfo");
         let output = edit(&mut bans);
-        value.as_object_mut().expect("object established by open").insert(
-            "pendingBanInfo".to_string(), serde_json::to_value(bans)?);
+        write_map(&mut value, "pendingBanInfo", bans)?;
         let text = serde_json::to_string_pretty(&*value)?;
         celeste_core::file_backups::write(&self.file, &text)?;
         Ok(output)
@@ -237,19 +264,13 @@ impl PendingModeration {
         if let Some(fresh) = self.read_disk() {
             *value = fresh;
         }
-        let mut pending: HashMap<String, String> = value.get("pendingModActions").cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
-        let mut written: HashMap<String, i64> = value.get("pendingModActionTimes").cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
+        let mut pending: HashMap<String, String> = read_map(&value, "pendingModActions");
+        let mut written: HashMap<String, i64> = read_map(&value, "pendingModActionTimes");
         let output = edit(&mut pending, &mut written);
         // A time with no marker is left over from a marker Java removed.
         written.retain(|key, _| pending.contains_key(key));
-        let object = value.as_object_mut().expect("object established by open");
-        object.insert("pendingModActionTimes".to_string(), serde_json::to_value(written)?);
-        object.insert(
-            "pendingModActions".to_string(), serde_json::to_value(pending)?);
+        write_map(&mut value, "pendingModActionTimes", written)?;
+        write_map(&mut value, "pendingModActions", pending)?;
         let text = serde_json::to_string_pretty(&*value)?;
         celeste_core::file_backups::write(&self.file, &text)?;
         Ok(output)
@@ -259,12 +280,9 @@ impl PendingModeration {
         let _file_guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut value = self.value.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(fresh) = self.read_disk() { *value = fresh; }
-        let mut timed: HashMap<String, TimedBan> = value.get("timedBans").cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
+        let mut timed: HashMap<String, TimedBan> = read_map(&value, "timedBans");
         let output = edit(&mut timed);
-        value.as_object_mut().expect("object established by open").insert(
-            "timedBans".to_string(), serde_json::to_value(timed)?);
+        write_map(&mut value, "timedBans", timed)?;
         let text = serde_json::to_string_pretty(&*value)?;
         celeste_core::file_backups::write(&self.file, &text)?;
         Ok(output)
@@ -385,6 +403,26 @@ mod tests {
         assert_eq!(timed["usr_target"].expires_at, 1234);
         assert_eq!(timed["usr_target"].actor_user_id, "usr_actor");
         assert!(store.remove_timed_ban("usr_target").unwrap());
+    }
+
+    /// One of these used to make every other timed ban permanent.
+    #[test]
+    fn one_damaged_timer_costs_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pending_moderation_actions.json");
+        std::fs::write(
+            &file,
+            r#"{"timedBans":{"usr_a":{"expiresAt":1,"actorUserId":"m"},"usr_b":{"expiresAt":"soon"},"usr_c":{"expiresAt":2,"actorUserId":"m"}}}"#,
+        )
+        .unwrap();
+        let store = PendingModeration::open(dir.path());
+        assert_eq!(store.timed_bans().len(), 2);
+        store.set_timed_ban("usr_d", TimedBan { expires_at: 3, actor_user_id: "m".into(), set_at: None }).unwrap();
+        assert!(store.remove_timed_ban("usr_a").unwrap());
+        let mut left: Vec<_> = PendingModeration::open(dir.path()).timed_bans().into_keys().collect();
+        left.sort();
+        assert_eq!(left, ["usr_c", "usr_d"]);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("soon"), "kept for somebody to look at");
     }
 
     #[test]

@@ -39,6 +39,16 @@ pub struct PresentPlayer {
     pub avatar_name: Option<String>,
 }
 
+/// What to post about a raid.
+#[derive(Debug, Clone)]
+pub struct RaidPost {
+    pub title: &'static str,
+    pub summary: String,
+    pub advice: &'static str,
+    /// The accounts, once it is over, as files to attach: name and contents.
+    pub files: Vec<(String, String)>,
+}
+
 /// Port of the `ScarletDiscordJDA.emitExtended*` surface the event listener
 /// calls, plus `isEmitting`.
 ///
@@ -76,6 +86,10 @@ pub trait AuditEmitter: Send + Sync {
         false
     }
 
+    /// Something Celeste was meant to do by itself and couldn't. `user` is
+    /// the id and name of who it was about.
+    async fn emit_action_failure(&self, _what: &str, _user: Option<(&str, &str)>, _why: &str) {}
+
     /// Everyone in the group's instance as Celeste starts following it, for
     /// the live player list. They joined earlier, so nothing else is posted
     /// about them.
@@ -94,6 +108,11 @@ pub trait AuditEmitter: Send + Sync {
         _display_name: &str,
         _summary: &str,
     ) {
+    }
+    /// A raid beginning or over; see [`celeste_core::raid_watch`]. Whether it
+    /// was posted, or `None` when no channel is set for it.
+    async fn emit_raid(&self, _location: &str, _raid: &RaidPost) -> Option<bool> {
+        None
     }
     async fn emit_staff_join(&self, timestamp: NaiveDateTime, location: &str, user_id: &str, display_name: &str);
     async fn emit_staff_leave(&self, timestamp: NaiveDateTime, location: &str, user_id: &str, display_name: &str);
@@ -215,6 +234,8 @@ pub trait TtsSink: Send + Sync {
     /// Play the bundled mixed-character-name alert, then speak `text`: the
     /// combined join call-out for an account whose name mixes alphabets.
     fn speak_mixed_character_name_alert(&self, marker: &str, text: &str);
+    /// Take back what was submitted under these markers and hasn't begun.
+    fn withdraw(&self, _markers: &[String]) {}
 }
 
 /// Used when TTS is unavailable (headless, no speech engine installed).

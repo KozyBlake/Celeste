@@ -1,14 +1,11 @@
 //! Rust port of `net.sybyline.scarlet.server.discord` (JDA -> serenity).
 //!
-//! **Status: real, working skeleton, not a full port.** `ScarletDiscordJDA`
-//! (4,068 lines) and `ScarletDiscordCommands` (5,765 lines) are ported
-//! incrementally, one command/feature at a time, not all at once — see
-//! PORTING.md. What's here is genuinely functional: [`client::build_client`]
-//! stands up a real serenity client with a token, [`handler::Handler`]
-//! handles the gateway `ready` event and dispatches slash-command
-//! interactions, and [`commands::version`] is one real end-to-end command
-//! (registration -> dispatch -> reply) proving the pipeline works, for
-//! future commands to follow the same shape.
+//! [`client::build_client`] makes the serenity client and keeps it
+//! connected. [`handler::Handler`] receives what Discord sends and hands
+//! slash commands to [`commands`] and buttons, menus and forms to
+//! [`interactions`]. [`events`] is the other direction: what Celeste posts by
+//! itself, from the VRChat log, the group's audit log and the clock.
+//! [`commands::version`] is the smallest command, for the shape of one.
 
 pub mod setup_guide;
 pub mod avatar_search;

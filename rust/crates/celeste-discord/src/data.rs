@@ -308,6 +308,13 @@ impl DiscordConfigStore {
     }
 }
 
+/// A Discord id from a setting or a saved record. `0` is what people type
+/// for "none", and Discord has no such id: the library ends the task that
+/// is handed one, which for an event channel silenced every later event.
+pub fn snowflake(text: impl AsRef<str>) -> Option<u64> {
+    text.as_ref().trim().parse().ok().filter(|id| *id != 0)
+}
+
 /// Returns the one Discord guild Celeste is configured to serve.
 ///
 /// The Rust setup wizard originally stored this in encrypted preferences as
@@ -329,8 +336,8 @@ pub fn configured_guild_id(
 
 fn resolve_guild_id(primary: Option<&str>, legacy: Option<&str>) -> Option<u64> {
     primary
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .or_else(|| legacy.and_then(|value| value.trim().parse::<u64>().ok()))
+        .and_then(crate::data::snowflake)
+        .or_else(|| legacy.and_then(crate::data::snowflake))
 }
 
 /// Keeps both the Rust setup key and Java-compatible config field populated.
@@ -447,6 +454,7 @@ impl TypeMapKey for ProcessControllerKey {
 /// value instead of an ever-growing positional-argument list as more of
 /// `Celeste`'s fields get ported. Construct with all fields, then
 /// [`SharedState::insert_into`] once before `Client::start`.
+#[derive(Clone)]
 pub struct SharedState {
     pub vrchat_client: SharedVrChatClient,
     /// Shared so the `/vrchat-search avatar` command and the player table's
@@ -517,6 +525,13 @@ impl SharedState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zero_is_no_id() {
+        assert_eq!(snowflake("0"), None);
+        assert_eq!(snowflake("none"), None);
+        assert_eq!(snowflake(" 123 "), Some(123));
+    }
 
     #[tokio::test]
     async fn process_controller_queues_only_one_restart() {

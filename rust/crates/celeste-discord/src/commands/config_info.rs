@@ -8,6 +8,8 @@ use serenity::model::application::CommandInteraction;
 
 use crate::data::{DiscordConfigKey, DiscordConfigStore, SettingsKey};
 
+use crate::events::schedule::Daily;
+
 pub const NAME: &str = "config-info";
 
 pub fn register() -> CreateCommand {
@@ -50,11 +52,16 @@ fn config_lines(
             "### Last Auth Refresh:\n<t:{epoch}:F> (<t:{epoch}:R>)"
         ));
     }
-    if let Some(ts) = settings.next_mod_summary.get_or_null() {
-        let epoch = ts.timestamp();
-        lines.push(format!(
-            "### Next Moderation Summary:\n<t:{epoch}:F> (<t:{epoch}:R>)"
-        ));
+    for (daily, title, next) in [
+        (Daily::Summary, "Moderation Summary", &settings.next_mod_summary),
+        (Daily::Outstanding, "Outstanding Moderation", &settings.next_outstanding_mod),
+    ] {
+        let Some(next) = next.get_or_null() else { continue };
+        let epoch = next.timestamp();
+        lines.push(match daily.channel(config) {
+            Some(_) => format!("### Next {title}:\n<t:{epoch}:F> (<t:{epoch}:R>)"),
+            None => format!("### Next {title}:\nNot posted: it has no channel"),
+        });
     }
 
     lines.push("### Auditing Channels:".to_string());

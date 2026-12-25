@@ -599,10 +599,13 @@ async fn run_list(
     if all.is_empty() {
         return super::reply_ephemeral(ctx, command, "No groups are watched.").await;
     }
+    let client = super::vrchat_client(ctx).await;
     let mut lines = Vec::new();
     for group in &all {
+        let known = client.as_ref().and_then(|client| client.known_group_name(&group.id));
         lines.push(format!(
-            "[`{}`](<https://vrchat.com/home/group/{}>) — type: {}, priority: {}, critical: {}, silent: {}",
+            "[{}](<https://vrchat.com/home/group/{}>) `{}` — type: {}, priority: {}, critical: {}, silent: {}",
+            super::list_name(known, group.last_seen_name.as_deref()),
             group.id,
             group.id,
             group.r#type.as_str(),
@@ -699,7 +702,7 @@ async fn run_delete(
             .map(|g| g.name),
         Err(_) => None,
     };
-    let name = name.unwrap_or_else(|| group_id.to_string());
+    let name = crate::events::audit_emitter::escape_markdown(name.as_deref().unwrap_or(group_id));
     super::reply_ephemeral(
         ctx,
         command,

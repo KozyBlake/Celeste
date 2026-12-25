@@ -4,11 +4,8 @@
 //! Java picks a Swing dialog when a display is available and otherwise
 //! falls back to console I/O. Rust has no Swing, so [`UserPrompt`] is the
 //! seam: this module ports the console fallback path faithfully (plain
-//! stdin/stdout, nothing Java-specific about it), and a graphical
-//! implementation belongs in `celeste-ui` once its toolkit is chosen (see
-//! PORTING.md) -- it implements the same trait, so callers (settings code,
-//! future Discord command handlers needing user confirmation) don't care
-//! which one is wired in.
+//! stdin/stdout, nothing Java-specific about it). The window asks in its own
+//! dialogs.
 
 use std::io::Write;
 

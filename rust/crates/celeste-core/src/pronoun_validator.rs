@@ -16,7 +16,7 @@
 //! built-in abuse → deny-list → link → recognised pronoun → structural
 //! fallback → not flagged.
 //!
-//! The only structural difference: Java reaches a global
+//! The main structural difference: Java reaches a global
 //! `Scarlet.pronounLists` static, returning null before startup finishes.
 //! Here the lists are passed in ([`flag_reason`] takes an `Option`), which is
 //! the same behaviour without the global — `None` means "not loaded yet" and
@@ -73,8 +73,7 @@ const PRONOUN_TOKENS: &[&str] = &[
     "mirror", "pronoun", "pronouns", "neopronouns",
 ];
 
-/// Abuse substrings, matched against a leet-folded letters-only collapse of
-/// the whole field so separators and basic character swaps don't hide them.
+/// Abuse, looked for through separators and basic character swaps.
 const ABUSE_SUBSTRINGS: &[&str] = & [
     "killyourself", "killyourselves", "killurself", "killyaself",
     "gokillyourself", "kysnow", "neckyourself", "neckurself",
@@ -85,22 +84,50 @@ const ABUSE_SUBSTRINGS: &[&str] = & [
 
 const ABUSE_TOKENS: &[&str] = &["kys", "kms", "kysw"];
 
+/// A phrase this long can't turn up by accident where two words meet, the
+/// way `godie` does in `mango diet`.
+const UNMISTAKABLE: usize = 8;
+
+/// A field's words, with letters swapped for digits put back.
+pub(crate) struct Words(Vec<String>);
+
+impl Words {
+    pub(crate) fn of(field: &str) -> Self {
+        let folded: String = field.to_lowercase().chars().map(unleet).collect();
+        Words(tokens(&folded))
+    }
+
+    /// Whether `phrase` is there as whole words, however it is spaced: `k y
+    /// s` and `k.y.s` say `kys`. A plural counts.
+    pub(crate) fn say(&self, phrase: &str) -> bool {
+        (0..self.0.len()).any(|start| {
+            let mut said = String::new();
+            self.0[start..].iter().any(|word| {
+                said.push_str(word);
+                said.strip_prefix(phrase).is_some_and(|rest| matches!(rest, "" | "s"))
+            })
+        })
+    }
+
+    /// Whether `phrase` is inside one of the words.
+    pub(crate) fn hide(&self, phrase: &str) -> bool {
+        self.0.iter().any(|word| word.contains(phrase))
+    }
+}
+
 fn pronoun_token_set() -> &'static HashSet<&'static str> {
     static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
     SET.get_or_init(|| PRONOUN_TOKENS.iter().copied().collect())
-}
-
-/// True if the pronouns field should be flagged.
-pub fn is_flagged(pronouns: Option<&str>, lists: Option<&PronounLists>) -> bool {
-    flag_reason(pronouns, lists).is_some()
 }
 
 /// A short human-readable reason if the pronouns are flagged, or `None` if
 /// they look legitimate. The raw value is deliberately not echoed back —
 /// callers that want it (TTS, Discord) already have it.
 pub fn flag_reason(pronouns: Option<&str>, lists: Option<&PronounLists>) -> Option<&'static str> {
-    let pronouns = pronouns?;
-    let trimmed = pronouns.trim();
+    // VRChat hands profile text back with some of its punctuation swapped
+    // for lookalikes, and people swap letters themselves.
+    let typed = crate::profile_text::as_typed(pronouns?);
+    let trimmed = typed.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -112,25 +139,25 @@ pub fn flag_reason(pronouns: Option<&str>, lists: Option<&PronounLists>) -> Opti
     }
 
     // 2. Abuse always flags — even if a real pronoun is also present.
-    let folded = leet_fold(trimmed);
-    if ABUSE_SUBSTRINGS.iter().any(|bad| folded.contains(bad)) {
-        return Some("abusive or self-harm content");
-    }
-    let tokens = tokens(&lower);
-    if tokens.iter().any(|t| ABUSE_TOKENS.contains(&t.as_str())) {
+    let seen = crate::names::map_visual_latin_confusables(&lower);
+    let words = Words::of(&seen);
+    let run_together = words.0.concat();
+    let abusive = |phrase: &&str| words.say(phrase) || (phrase.len() >= UNMISTAKABLE && run_together.contains(*phrase));
+    if ABUSE_SUBSTRINGS.iter().chain(ABUSE_TOKENS).any(abusive) {
         return Some("abusive or self-harm content");
     }
 
-    // 3. User deny-list (substring, so embedded entries are caught).
-    if lists.is_some_and(|l| l.contains_known_bad(&lower)) {
+    // 3. User deny-list.
+    if lists.is_some_and(|l| l.contains_known_bad(&lower) || l.contains_known_bad(&seen)) {
         return Some("matches deny-list");
     }
 
     // 4. Links / invites don't belong in a pronouns field.
-    if contains_link(trimmed) {
+    if contains_link(&seen) {
         return Some("contains a link or invite");
     }
 
+    let tokens = tokens(&lower);
     // 5. Contains a recognised pronoun → legitimate, extra words allowed.
     if tokens.iter().any(|t| pronoun_token_set().contains(t.as_str())) {
         return None;
@@ -160,11 +187,16 @@ fn tokens(lower: &str) -> Vec<String> {
 /// a bare `something.tld` in the common abused TLDs.
 fn contains_link(value: &str) -> bool {
     let lower = value.to_lowercase();
-    const MARKERS: [&str; 6] = ["http://", "https://", "www.", "discord.gg", "discord.com/invite", "t.me/"];
+    const MARKERS: [&str; 7] =
+        ["http://", "https://", "www.", "discord.gg", "discord.com/invite", "t.me/", "youtu.be/"];
     if MARKERS.iter().any(|m| lower.contains(m)) {
         return true;
     }
-    const TLDS: [&str; 7] = [".com", ".net", ".org", ".gg", ".io", ".xyz", ".me"];
+    // Not the endings that are pronouns or words people write there.
+    const TLDS: [&str; 20] = [
+        ".com", ".net", ".org", ".gg", ".io", ".xyz", ".me", ".tv", ".group", ".cc", ".ee", ".ly", ".link", ".app",
+        ".dev", ".gay", ".lgbt", ".shop", ".club", ".site",
+    ];
     for tld in TLDS {
         let mut rest = lower.as_str();
         while let Some(at) = rest.find(tld) {
@@ -182,22 +214,17 @@ fn contains_link(value: &str) -> bool {
     false
 }
 
-/// Collapses to lowercase ASCII letters only, mapping common leetspeak so
-/// simple obfuscation (`k1ll y0urs3lf`) still matches the abuse substrings.
-fn leet_fold(s: &str) -> String {
-    s.chars()
-        .map(|c| c.to_ascii_lowercase())
-        .map(|c| match c {
-            '0' => 'o',
-            '1' | '!' | '|' => 'i',
-            '3' => 'e',
-            '4' | '@' => 'a',
-            '5' | '$' => 's',
-            '7' => 't',
-            other => other,
-        })
-        .filter(|c| c.is_ascii_lowercase())
-        .collect()
+/// The letter a digit or symbol commonly stands in for.
+fn unleet(c: char) -> char {
+    match c {
+        '0' => 'o',
+        '1' | '!' | '|' => 'i',
+        '3' => 'e',
+        '4' | '@' => 'a',
+        '5' | '$' => 's',
+        '7' => 't',
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -232,6 +259,28 @@ mod tests {
         assert_eq!(flag_reason(Some("myshop.xyz"), None), Some("contains a link or invite"));
         // A pronoun set with a slash is not a domain.
         assert_eq!(flag_reason(Some("he/him"), None), None);
+    }
+
+    #[test]
+    fn abuse_is_found_through_spacing_and_lookalikes_but_not_inside_other_words() {
+        for bad in ["k y s", "k.y.s", "k\u{443}s", "k\u{200b}ys", "KYS", "ky5", "she/her go die", "k!ll your self", "go-kill-yourself-pls"] {
+            assert_eq!(flag_reason(Some(bad), None), Some("abusive or self-harm content"), "{bad}");
+        }
+        for fine in ["she/they, mango diet", "sky/skys", "whiskys/they", "they/them kin", "dinkys", "она/ее"] {
+            assert_eq!(flag_reason(Some(fine), None), None, "{fine}");
+        }
+    }
+
+    /// The field as VRChat returns it.
+    #[test]
+    fn swapped_punctuation_hides_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let lists = PronounLists::open(dir.path());
+        for link in ["discord\u{2024}gg\u{2044}abc", "https\u{02F8}\u{2044}\u{2044}evil\u{2024}com", "vrc.group/ABC.1234", "twitch\u{2024}tv/x"] {
+            assert_eq!(flag_reason(Some(link), Some(&lists)), Some("contains a link or invite"), "{link}");
+        }
+        assert_eq!(flag_reason(Some("call\u{2044}me\u{2044}daddy"), Some(&lists)), Some("matches deny-list"));
+        assert_eq!(flag_reason(Some("she\u{2044}her"), Some(&lists)), None);
     }
 
     #[test]

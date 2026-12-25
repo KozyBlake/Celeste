@@ -18,8 +18,11 @@ on:
     tags: ["Celeste-*", "v*"]
   workflow_dispatch:
 
+# Read-only for everything that compiles or runs code, which includes every
+# library's build script. Only the last job, which runs none of it, may
+# create the release.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,7 +35,9 @@ jobs:
       version: ${{ steps.read.outputs.version }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Read the version and compare it with the tag
         id: read
@@ -57,10 +62,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Check out source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Restore Cargo cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -86,7 +93,7 @@ jobs:
             "Celeste-${{ needs.version.outputs.version }}-Windows-x64.exe"
 
       - name: Upload
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-x64
           path: Celeste-*-Windows-x64.exe
@@ -103,10 +110,12 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Check out source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Restore Cargo cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -127,12 +136,24 @@ jobs:
         working-directory: rust
         run: cargo build --release --locked
 
+      # Fixed versions, checked before they are run: appimagetool writes the
+      # file people download, and the runtime becomes the start of it. Left
+      # alone, appimagetool fetches whatever runtime is newest. To update,
+      # change the version and the checksum together.
       - name: Fetch appimagetool
         run: |
-          curl -sSLf -o "$RUNNER_TEMP/appimagetool" \
-            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-          chmod +x "$RUNNER_TEMP/appimagetool"
+          cd "$RUNNER_TEMP"
+          curl -sSLf -o appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl -sSLf -o appimage-runtime \
+            https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          sha256sum --check --strict <<'SUMS'
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  appimage-runtime
+          SUMS
+          chmod +x appimagetool
           echo "APPIMAGETOOL=$RUNNER_TEMP/appimagetool" >> "$GITHUB_ENV"
+          echo "APPIMAGE_RUNTIME=$RUNNER_TEMP/appimage-runtime" >> "$GITHUB_ENV"
 
       # The AppImage is written inside rust/target/, which is restored from
       # the Cargo cache, so without this every previously built AppImage
@@ -152,7 +173,7 @@ jobs:
             | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1
 
       - name: Upload
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-x86_64
           path: rust/target/appimage/Celeste-${{ needs.version.outputs.version }}-x86_64.AppImage
@@ -163,9 +184,11 @@ jobs:
     needs: [version, windows, linux]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Collect the downloads
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           path: dist
           merge-multiple: true

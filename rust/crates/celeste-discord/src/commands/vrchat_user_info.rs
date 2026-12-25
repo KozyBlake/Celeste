@@ -84,6 +84,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
                     {
                         line.push_str(&format!(" <t:{}:f>:", created_at.timestamp()));
                     }
+                    let description = crate::events::audit_emitter::escape_markdown(description);
                     match entry_meta.message_url() {
                         Some(url) => line.push_str(&format!(" [{description}]({url})")),
                         None => line.push_str(&format!(" {description}")),
@@ -111,7 +112,7 @@ fn evidence_line(
 ) -> String {
     let file_name = submission.file_name.as_deref().unwrap_or("(unnamed)");
     let url = submission.url.as_deref().unwrap_or("");
-    let mut line = format!("[`{file_name}`](<{url}>)");
+    let mut line = format!("[{}](<{url}>)", crate::events::audit_emitter::code_span(file_name, 200));
     if let Some(proxy) = &submission.proxy_url {
         line.push_str(&format!(" [(proxy)](<{proxy}>)"));
     }
@@ -123,7 +124,7 @@ fn evidence_line(
         }
     }
     if let Some(display_name) = submission.submitter_display_name.as_deref() {
-        line.push_str(&format!(" from {display_name}"));
+        line.push_str(&format!(" from {}", crate::events::audit_emitter::escape_markdown(display_name)));
         if let Some(snowflake) = submission.submitter_snowflake.as_deref() {
             line.push_str(&format!(" (<@{snowflake}>)"));
         }

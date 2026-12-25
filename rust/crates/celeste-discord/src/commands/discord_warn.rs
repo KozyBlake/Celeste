@@ -173,7 +173,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
                 super::discord_member_action::WARNING_COLOUR,
             )
             .await;
-            super::reply_ephemeral(ctx, command, &format!("Warned **{target_name}**.")).await
+            super::reply_ephemeral(ctx, command, &format!("Warned **{}**.", super::discord_member_action::escape_markdown(&target_name))).await
         }
         Err(err) => {
             super::discord_member_action::emit_action_log(
@@ -191,7 +191,10 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> serenity::Resul
             super::reply_ephemeral(
                 ctx,
                 command,
-                &format!("Could not DM **{target_name}**; warning was not delivered: {err}"),
+                &format!(
+                    "Could not DM **{}**; warning was not delivered: {err}",
+                    super::discord_member_action::escape_markdown(&target_name)
+                ),
             )
             .await
         }

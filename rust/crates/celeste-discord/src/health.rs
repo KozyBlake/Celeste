@@ -63,6 +63,15 @@ impl HealthState {
     }
 }
 
+/// What became of an alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// It is in Discord, or never will be.
+    Done,
+    /// Worth sending again once Discord answers.
+    Later,
+}
+
 /// Shared health reporter used by both the Discord supervisor and Celeste's
 /// VRChat session watchdog.
 pub struct OpsHealthReporter {
@@ -111,7 +120,7 @@ impl OpsHealthReporter {
 
         let mut outbound = outbound.into_iter();
         while let Some(message) = outbound.next() {
-            if !self.send_with(&http, message.clone()).await {
+            if self.send_with(&http, message.clone()).await == Sent::Later {
                 self.queue(message);
                 for unsent in outbound {
                     self.queue(unsent);
@@ -167,38 +176,40 @@ impl OpsHealthReporter {
             self.queue(content);
             return;
         };
-        if !self.send_with(&http, content.clone()).await {
+        if self.send_with(&http, content.clone()).await == Sent::Later {
             self.queue(content);
         }
     }
 
-    async fn send_with(&self, http: &Http, content: String) -> bool {
+    async fn send_with(&self, http: &Http, content: String) -> Sent {
         let Some(channel) = self.configured_channel() else {
-            return true;
+            return Sent::Done;
         };
-        if let Err(error) = channel
-            .send_message(http, CreateMessage::new().content(content))
-            .await
-        {
-            tracing::warn!(%error, channel_id = channel.get(), "Could not deliver ops health alert");
-            return false;
+        let message = CreateMessage::new().content(crate::commands::clip(content));
+        match channel.send_message(http, message).await {
+            Ok(_) => Sent::Done,
+            Err(error) => {
+                tracing::warn!(%error, channel_id = channel.get(), "Could not deliver ops health alert");
+                // One that Discord will never take must not hold up the
+                // rest: it was put back at the head of the queue every time.
+                if crate::events::audit_poller::is_transient(&error) { Sent::Later } else { Sent::Done }
+            }
         }
-        true
     }
 
     fn queue(&self, content: String) {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .pending_messages
-            .push(content);
+        const LONGEST_QUEUE: usize = 50;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.pending_messages.len() >= LONGEST_QUEUE {
+            state.pending_messages.remove(0);
+        }
+        state.pending_messages.push(content);
     }
 
     fn configured_channel(&self) -> Option<ChannelId> {
         self.config
             .string(OPS_ALERT_CHANNEL_FIELD)
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .filter(|id| *id != 0)
+            .and_then(crate::data::snowflake)
             .map(ChannelId::new)
     }
 }

@@ -103,8 +103,6 @@ pub fn install(log_file: &std::path::Path) -> bool {
     true
 }
 
-/// No-op off unix: Windows has no signal disposition to install into, and
-/// its fatal-error path is structured exceptions rather than signals.
 /// Whether this process was started with `SIGHUP` ignored, which is what
 /// `nohup` does so a program outlives its terminal.
 #[cfg(unix)]

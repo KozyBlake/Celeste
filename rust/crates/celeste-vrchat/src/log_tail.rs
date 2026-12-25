@@ -407,7 +407,10 @@ pub fn parse_entry_text(text: &str) -> Option<LogEventKind> {
             });
         }
         if let Some(rest) = after_behaviour.strip_prefix("Switching ") {
-            if let Some(cidx) = rest.rfind(" to avatar ") {
+            // An avatar's name can hold this too, far more often than a
+            // player's. The listener, which knows the players, has the last
+            // word (`who_switched`).
+            if let Some(cidx) = rest.find(" to avatar ") {
                 return Some(LogEventKind::PlayerSwitchAvatar {
                     display_name: rest[..cidx].to_string(),
                     avatar_display_name: rest[cidx + " to avatar ".len()..].to_string(),
@@ -612,7 +615,7 @@ pub fn spawn_tailer(handle: &tokio::runtime::Handle) -> mpsc::UnboundedReceiver<
     let (tx, rx) = mpsc::unbounded_channel();
     let app_data_dir = resolve_vrc_app_data_dir();
     tracing::info!("VRChat log tailer watching {}", app_data_dir.display());
-    handle.spawn(tail_forever(app_data_dir, tx));
+    celeste_core::jobs::keep_running(handle, "VRChat log reader", move || tail_forever(app_data_dir.clone(), tx.clone()));
     rx
 }
 
@@ -642,7 +645,11 @@ pub fn spawn_tailer(handle: &tokio::runtime::Handle) -> mpsc::UnboundedReceiver<
 /// events, just without the one-line delay. Continuation lines match no
 /// branch in either implementation.
 pub async fn tail_forever(app_data_dir: PathBuf, sender: mpsc::UnboundedSender<TailerEvent>) {
-    let mut app_data_dir = app_data_dir;
+    tail(app_data_dir, dirs_home(), sender).await
+}
+
+/// [`tail_forever`], looking for Steam's folders under `home`.
+async fn tail(mut app_data_dir: PathBuf, home: PathBuf, sender: mpsc::UnboundedSender<TailerEvent>) {
     if !app_data_dir.is_dir() {
         if sender.send(TailerEvent::CatchUp { file: None }).is_err() {
             return;
@@ -658,7 +665,7 @@ pub async fn tail_forever(app_data_dir: PathBuf, sender: mpsc::UnboundedSender<T
             }
             tokio::time::sleep(WAIT_FOR_FOLDER_INTERVAL).await;
             if cfg!(target_os = "linux") {
-                if let Some(found) = find_in_steam_libraries(&dirs_home(), APP_DATA_DIR_RELATIVE) {
+                if let Some(found) = find_in_steam_libraries(&home, APP_DATA_DIR_RELATIVE) {
                     app_data_dir = found;
                 }
             }
@@ -1417,7 +1424,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("VRChat");
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = tokio::spawn(tail_forever(folder.clone(), tx));
+        // Not the real home folder, which may well have VRChat in it.
+        let handle = tokio::spawn(tail(folder.clone(), dir.path().to_path_buf(), tx));
         let limit = Duration::from_secs(10);
         let event = tokio::time::timeout(limit, rx.recv()).await.unwrap().unwrap();
         assert_eq!(event, TailerEvent::CatchUp { file: None });
@@ -1435,7 +1443,7 @@ mod tests {
     #[tokio::test]
     async fn waiting_for_the_folder_ends_when_nobody_is_listening() {
         let (tx, rx) = mpsc::unbounded_channel();
-        let handle = tokio::spawn(tail_forever(PathBuf::from("/definitely/not/a/vrchat/install"), tx));
+        let handle = tokio::spawn(tail("/definitely/not/a/vrchat/install".into(), "/definitely/not/a/home".into(), tx));
         tokio::time::sleep(Duration::from_millis(100)).await;
         drop(rx);
         tokio::time::timeout(Duration::from_secs(10), handle).await.unwrap().unwrap();

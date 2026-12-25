@@ -16,8 +16,8 @@ pub const AUTO_RESPONSE_NAME: &str = "set-ticket-tool-auto-response";
 pub const MESSAGE_NAME: &str = "set-ticket-age-verify-message";
 pub const MESSAGE_MODAL_ID: &str = "settings:ticketToolAgeVerificationMessage";
 pub const DEFAULT_REGEX: &str = "(?i).*ticket.*";
-pub const DEFAULT_NOTIFY_ROLE: &str = "1479385524786696242";
-pub const DEFAULT_MESSAGE: &str = "If your ticket is regarding age verification;\n\nYou have 2 options.\n\nTake a photo of your ID with everything but your birthday covered, with a piece of paper next to it with todays date, the server name, your Discord username, and your VRChat username.\n\nIf you're an NSFW content creator and have a verified Fansly account, you can write within your bio the server name. Once that is done, take a screenshot and also send the link of your profile here.\n\nPlease run `/link-vrchat-account` in this ticket to link your VRChat account to get a group invite after you've verified.\n\nNote: you won't receive a VRChat group invite unless you've been verified and have the verified member role.";
+/// Used until a server writes its own, so it can't know that server's rules.
+pub const DEFAULT_MESSAGE: &str = "If your ticket is about verification, please tell us your VRChat username and wait for a member of staff, who will explain what this server needs.\n\nRun `/link-vrchat-account` in this ticket to link your VRChat account.";
 
 pub fn register_auto_response() -> CreateCommand {
     CreateCommand::new(AUTO_RESPONSE_NAME)
@@ -75,11 +75,10 @@ pub async fn run_auto_response(
     let mut category = config
         .json("ticketToolCategorySf")
         .and_then(|value| value.as_str().map(str::to_string));
-    let mut notify_role = Some(config_string(
-        &config,
-        "ticketToolNotifyRoleSf",
-        DEFAULT_NOTIFY_ROLE,
-    ));
+    let mut notify_role = config
+        .json("ticketToolNotifyRoleSf")
+        .and_then(|value| value.as_str().map(str::to_string))
+        .filter(|value| !value.trim().is_empty());
     let mut channel_regex = Some(config_string(
         &config,
         "ticketToolChannelNameRegex",
@@ -167,7 +166,8 @@ pub async fn run_message(ctx: &Context, command: &CommandInteraction) -> serenit
             )
             .await;
     };
-    let current = config_string(&config, "ticketToolAgeVerificationMessage", DEFAULT_MESSAGE);
+    let current: String =
+        config_string(&config, "ticketToolAgeVerificationMessage", DEFAULT_MESSAGE).chars().take(1800).collect();
     command
         .create_response(
             &ctx.http,
@@ -181,7 +181,8 @@ pub async fn run_message(ctx: &Context, command: &CommandInteraction) -> serenit
                         )
                         .value(current)
                         .required(false)
-                        .max_length(4000),
+                        // It is posted as one message, with who it is for.
+                        .max_length(1800),
                     )],
                 ),
             ),

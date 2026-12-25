@@ -45,8 +45,9 @@ use serenity::model::application::{
 };
 use serenity::model::prelude::ButtonStyle;
 
+use celeste_vrchat::models::GroupMember;
 use celeste_vrchat::client::{
-    NewGroupPost, PERMISSION_ALL, PERMISSION_GROUP_ANNOUNCEMENT_MANAGE, PERMISSION_GROUP_AUDIT_VIEW,
+    NewGroupPost, VrChatError, PERMISSION_ALL, PERMISSION_GROUP_ANNOUNCEMENT_MANAGE, PERMISSION_GROUP_AUDIT_VIEW,
     PERMISSION_GROUP_BANS_MANAGE, PERMISSION_GROUP_INSTANCE_MANAGE,
     PERMISSION_GROUP_INVITES_MANAGE, PERMISSION_GROUP_MEMBERS_VIEWALL,
 };
@@ -108,10 +109,10 @@ pub fn register() -> CreateCommand {
             CreateCommandOption::new(
                 CommandOptionType::Integer,
                 "result-limit",
-                "Maximum results to fetch (1-100)",
+                "Maximum results to fetch (1-1000)",
             )
             .min_int_value(1)
-            .max_int_value(100),
+            .max_int_value(MAX_RESULTS),
         )
         .add_sub_option(super::pagination_option()),
     );
@@ -125,10 +126,10 @@ pub fn register() -> CreateCommand {
             CreateCommandOption::new(
                 CommandOptionType::Integer,
                 "result-limit",
-                "Maximum results to fetch (1-100)",
+                "Maximum results to fetch (1-1000)",
             )
             .min_int_value(1)
-            .max_int_value(100),
+            .max_int_value(MAX_RESULTS),
         )
         .add_sub_option(super::pagination_option()),
     );
@@ -143,10 +144,10 @@ pub fn register() -> CreateCommand {
             CreateCommandOption::new(
                 CommandOptionType::Integer,
                 "result-limit",
-                "Maximum results to fetch (1-100)",
+                "Maximum results to fetch (1-1000)",
             )
             .min_int_value(1)
-            .max_int_value(100),
+            .max_int_value(MAX_RESULTS),
         )
         .add_sub_option(super::pagination_option()),
     );
@@ -165,10 +166,10 @@ pub fn register() -> CreateCommand {
             CreateCommandOption::new(
                 CommandOptionType::Integer,
                 "result-limit",
-                "Maximum results to fetch (1-100)",
+                "Maximum results to fetch (1-1000)",
             )
             .min_int_value(1)
-            .max_int_value(100),
+            .max_int_value(MAX_RESULTS),
         )
         .add_sub_option(super::pagination_option()),
     );
@@ -246,10 +247,10 @@ pub fn register() -> CreateCommand {
             CreateCommandOption::new(
                 CommandOptionType::Integer,
                 "result-limit",
-                "Maximum results to fetch (1-100)",
+                "Maximum results to fetch (1-1000)",
             )
             .min_int_value(1)
-            .max_int_value(100),
+            .max_int_value(MAX_RESULTS),
         )
         .add_sub_option(super::pagination_option()),
     );
@@ -651,8 +652,8 @@ async fn role_change(
         .get_group_member(&context.group_id, user_id)
         .await
     {
-        let has_role = member.role_ids.contains(&role_id.to_string());
-        if add && has_role {
+        let has_role = member.role_ids.map(|held| held.iter().any(|id| id == role_id));
+        if add && has_role == Some(true) {
             return super::reply_ephemeral(
                 ctx,
                 command,
@@ -662,7 +663,7 @@ async fn role_change(
             )
             .await;
         }
-        if !add && !has_role {
+        if !add && has_role == Some(false) {
             return super::reply_ephemeral(
                 ctx,
                 command,
@@ -724,28 +725,61 @@ pub(crate) async fn role_names(
     }
 }
 
-fn member_line(
-    member: &celeste_vrchat::models::GroupMember,
+/// The most one list command reads.
+const MAX_RESULTS: u64 = 1000;
+
+fn result_limit(sub_options: &[ResolvedOption<'_>]) -> usize {
+    find_int(sub_options, "result-limit").unwrap_or(25).clamp(1, MAX_RESULTS as i64) as usize
+}
+
+/// Reads up to `limit` entries of a list VRChat gives at most a hundred of
+/// at a time. `page` takes how many and how many to skip.
+async fn read_pages<T, F, Fut>(limit: usize, mut page: F) -> Result<Vec<T>, VrChatError>
+where
+    F: FnMut(u32, u32) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<T>, VrChatError>>,
+{
+    let mut found = Vec::new();
+    while found.len() < limit {
+        let wanted = (limit - found.len()).min(100);
+        let answer = page(wanted as u32, found.len() as u32).await?;
+        let last = answer.len() < wanted;
+        found.extend(answer);
+        if last {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+/// One line for each of them, by name.
+fn member_lines(
+    client: &celeste_vrchat::client::VrChatClient,
+    members: &[GroupMember],
     roles_by_id: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    let known = |member: &GroupMember| client.known_user_name(member.user_id.as_deref()?).flatten();
+    members.iter().map(|member| member_line(member, roles_by_id, known(member))).collect()
+}
+
+/// `known_name` is what Celeste knows them as, for an answer that only gives
+/// their id.
+fn member_line(
+    member: &GroupMember,
+    roles_by_id: &std::collections::HashMap<String, String>,
+    known_name: Option<String>,
 ) -> String {
     let user_id = member.user_id.as_deref().unwrap_or("unknown");
-    let role_names: Vec<&str> = member
-        .role_ids
-        .iter()
-        .map(|id| {
-            roles_by_id
-                .get(id)
-                .map(String::as_str)
-                .unwrap_or(id.as_str())
-        })
-        .collect();
-    let roles = if role_names.is_empty() {
-        "(none)".to_string()
-    } else {
-        role_names.join(", ")
+    let given = member.user.as_ref().and_then(|user| user.display_name.as_deref());
+    let name = given.or(known_name.as_deref()).map_or_else(|| "*(name unknown)*".to_string(), crate::events::audit_emitter::escape_markdown);
+    let name_of = |id: &String| roles_by_id.get(id).unwrap_or(id).clone();
+    let roles = match &member.role_ids {
+        None => "(not known)".to_string(),
+        Some(held) if held.is_empty() => "(none)".to_string(),
+        Some(held) => held.iter().map(name_of).collect::<Vec<_>>().join(", "),
     };
     let status = member.membership_status.as_deref().unwrap_or("unknown");
-    format!("[`{user_id}`](<https://vrchat.com/home/user/{user_id}>) — status: {status}, roles: {roles}")
+    format!("[{name}](<https://vrchat.com/home/user/{user_id}>) `{user_id}` — status: {status}, roles: {roles}")
 }
 
 async fn search_members(
@@ -756,9 +790,7 @@ async fn search_members(
     let Some(query) = find_string(sub_options, "member-search") else {
         return super::reply_ephemeral(ctx, command, "`member-search` is required.").await;
     };
-    let limit = find_int(sub_options, "result-limit")
-        .unwrap_or(25)
-        .clamp(1, 100) as u32;
+    let limit = result_limit(sub_options);
 
     let context =
         match super::group_moderation_context(ctx, command, PERMISSION_GROUP_MEMBERS_VIEWALL, "search group members").await {
@@ -766,12 +798,13 @@ async fn search_members(
             Err(message) => return super::reply_ephemeral(ctx, command, &message).await,
         };
 
-    let result = match context
-        .client
-        .search_group_members(&context.group_id, query, limit, 0)
-        .await
-    {
-        Ok(result) => result,
+    let (client, group_id) = (&context.client, &context.group_id);
+    let search = |n, skip| async move {
+        let answer = client.search_group_members(group_id, query, n, skip).await?;
+        Ok(answer.results)
+    };
+    let results = match read_pages(limit, search).await {
+        Ok(results) => results,
         Err(err) => {
             return super::reply_ephemeral(
                 ctx,
@@ -781,13 +814,12 @@ async fn search_members(
             .await
         }
     };
-    if result.results.is_empty() {
+    if results.is_empty() {
         return super::reply_ephemeral(ctx, command, "No group members matched that search.").await;
     }
 
     let roles_by_id = role_names(&context.client, &context.group_id).await;
-    let mut lines = Vec::new();
-    lines.extend(result.results.iter().map(|m| member_line(m, &roles_by_id)));
+    let lines = member_lines(&context.client, &results, &roles_by_id);
 
     super::send_pages(
         ctx,
@@ -807,9 +839,7 @@ async fn list_bans(
     command: &CommandInteraction,
     sub_options: &[ResolvedOption<'_>],
 ) -> serenity::Result<()> {
-    let limit = find_int(sub_options, "result-limit")
-        .unwrap_or(25)
-        .clamp(1, 100) as u32;
+    let limit = result_limit(sub_options);
 
     let context = match super::group_moderation_context(ctx, command, PERMISSION_GROUP_BANS_MANAGE, "list group bans").await
     {
@@ -817,11 +847,7 @@ async fn list_bans(
         Err(message) => return super::reply_ephemeral(ctx, command, &message).await,
     };
 
-    let bans = match context
-        .client
-        .get_group_bans(&context.group_id, limit, 0)
-        .await
-    {
+    let bans = match read_pages(limit, |n, skip| context.client.get_group_bans(&context.group_id, n, skip)).await {
         Ok(bans) => bans,
         Err(err) => {
             return super::reply_ephemeral(
@@ -837,8 +863,7 @@ async fn list_bans(
     }
 
     let roles_by_id = role_names(&context.client, &context.group_id).await;
-    let mut lines = Vec::new();
-    lines.extend(bans.iter().map(|m| member_line(m, &roles_by_id)));
+    let lines = member_lines(&context.client, &bans, &roles_by_id);
 
     super::send_pages(
         ctx,
@@ -853,9 +878,7 @@ async fn list_invites(
     command: &CommandInteraction,
     sub_options: &[ResolvedOption<'_>],
 ) -> serenity::Result<()> {
-    let limit = find_int(sub_options, "result-limit")
-        .unwrap_or(25)
-        .clamp(1, 100) as u32;
+    let limit = result_limit(sub_options);
 
     let context =
         match super::group_moderation_context(ctx, command, PERMISSION_GROUP_INVITES_MANAGE, "list group invites").await {
@@ -863,11 +886,7 @@ async fn list_invites(
             Err(message) => return super::reply_ephemeral(ctx, command, &message).await,
         };
 
-    let invites = match context
-        .client
-        .get_group_invites(&context.group_id, limit, 0)
-        .await
-    {
+    let invites = match read_pages(limit, |n, skip| context.client.get_group_invites(&context.group_id, n, skip)).await {
         Ok(invites) => invites,
         Err(err) => {
             return super::reply_ephemeral(
@@ -884,8 +903,7 @@ async fn list_invites(
     }
 
     let roles_by_id = role_names(&context.client, &context.group_id).await;
-    let mut lines = Vec::new();
-    lines.extend(invites.iter().map(|m| member_line(m, &roles_by_id)));
+    let lines = member_lines(&context.client, &invites, &roles_by_id);
 
     super::send_pages(
         ctx,
@@ -901,9 +919,7 @@ async fn list_join_requests(
     sub_options: &[ResolvedOption<'_>],
 ) -> serenity::Result<()> {
     let blocked = find_bool(sub_options, "blocked-requests").unwrap_or(false);
-    let limit = find_int(sub_options, "result-limit")
-        .unwrap_or(25)
-        .clamp(1, 100) as u32;
+    let limit = result_limit(sub_options);
 
     let context =
         match super::group_moderation_context(ctx, command, PERMISSION_GROUP_INVITES_MANAGE, "list group join requests").await {
@@ -911,11 +927,8 @@ async fn list_join_requests(
             Err(message) => return super::reply_ephemeral(ctx, command, &message).await,
         };
 
-    let requests = match context
-        .client
-        .get_group_join_requests(&context.group_id, blocked, limit, 0)
-        .await
-    {
+    let requests =
+        match read_pages(limit, |n, skip| context.client.get_group_join_requests(&context.group_id, blocked, n, skip)).await {
         Ok(requests) => requests,
         Err(err) => {
             return super::reply_ephemeral(
@@ -941,8 +954,7 @@ async fn list_join_requests(
     } else {
         "### Join Request list"
     };
-    let mut lines = Vec::new();
-    lines.extend(requests.iter().map(|m| member_line(m, &roles_by_id)));
+    let lines = member_lines(&context.client, &requests, &roles_by_id);
 
     super::send_pages(
         ctx,
@@ -1082,9 +1094,7 @@ async fn list_posts(
     sub_options: &[ResolvedOption<'_>],
 ) -> serenity::Result<()> {
     let public_only = find_bool(sub_options, "public-only").unwrap_or(false);
-    let limit = find_int(sub_options, "result-limit")
-        .unwrap_or(25)
-        .clamp(1, 100) as u32;
+    let limit = result_limit(sub_options);
 
     let context =
         match super::group_moderation_context(ctx, command, PERMISSION_GROUP_ANNOUNCEMENT_MANAGE, "list group posts").await {
@@ -1092,11 +1102,8 @@ async fn list_posts(
             Err(message) => return super::reply_ephemeral(ctx, command, &message).await,
         };
 
-    let posts = match context
-        .client
-        .get_group_posts(&context.group_id, public_only, limit, 0)
-        .await
-    {
+    let posts =
+        match read_pages(limit, |n, skip| context.client.get_group_posts(&context.group_id, public_only, n, skip)).await {
         Ok(posts) => posts,
         Err(err) => {
             return super::reply_ephemeral(
@@ -1617,7 +1624,7 @@ async fn open_instance(
         CreateActionRow::Buttons(buttons),
     ]);
     command.create_followup(&ctx.http, CreateInteractionResponseFollowup::new()
-        .content(format!("Create a new [{}](https://vrchat.com/home/world/{}) instance:\nLeave avatar gate unchecked for no limit; select one Poor, Medium, or Good preset to set the minimum avatar performance.", world.name, world.id))
+        .content(format!("Create a new [{}](https://vrchat.com/home/world/{}) instance:\nLeave avatar gate unchecked for no limit; select one Poor, Medium, or Good preset to set the minimum avatar performance.", crate::events::audit_emitter::escape_markdown(&world.name), world.id))
         .components(components).ephemeral(true)).await.map(|_| ())
 }
 
@@ -1639,8 +1646,6 @@ async fn close_instance(
     };
     let hard_close = find_bool(sub_options, "close-hard");
     let close_in_minutes = find_int(sub_options, "close-in-minutes");
-    let closed_at =
-        close_in_minutes.map(|minutes| chrono::Utc::now() + chrono::Duration::minutes(minutes));
 
     let context = match super::member_only_moderation_context(
         ctx,
@@ -1653,6 +1658,7 @@ async fn close_instance(
         Ok(context) => context,
         Err(message) => return super::reply_ephemeral(ctx, command, &message).await,
     };
+    let closed_at = close_in_minutes.map(|minutes| context.client.now() + chrono::Duration::minutes(minutes));
 
     match context
         .client
@@ -1677,13 +1683,12 @@ async fn close_instance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use celeste_vrchat::models::GroupMember;
     use std::collections::HashMap;
 
     fn member(user_id: &str, role_ids: Vec<&str>, status: Option<&str>) -> GroupMember {
         GroupMember {
             user_id: Some(user_id.to_string()),
-            role_ids: role_ids.into_iter().map(String::from).collect(),
+            role_ids: Some(role_ids.into_iter().map(String::from).collect()),
             membership_status: status.map(String::from),
             ..Default::default()
         }
@@ -1693,7 +1698,7 @@ mod tests {
     fn member_line_resolves_role_names_when_known() {
         let mut roles = HashMap::new();
         roles.insert("grol_1".to_string(), "Moderator".to_string());
-        let line = member_line(&member("usr_1", vec!["grol_1"], Some("member")), &roles);
+        let line = member_line(&member("usr_1", vec!["grol_1"], Some("member")), &roles, None);
         assert!(
             line.contains("Moderator"),
             "expected resolved role name in: {line}"
@@ -1705,7 +1710,7 @@ mod tests {
     #[test]
     fn member_line_falls_back_to_raw_role_id_when_unknown() {
         let roles = HashMap::new();
-        let line = member_line(&member("usr_1", vec!["grol_unknown"], None), &roles);
+        let line = member_line(&member("usr_1", vec!["grol_unknown"], None), &roles, None);
         assert!(line.contains("grol_unknown"));
         assert!(line.contains("status: unknown"));
     }
@@ -1713,8 +1718,37 @@ mod tests {
     #[test]
     fn member_line_shows_none_for_no_roles() {
         let roles = HashMap::new();
-        let line = member_line(&member("usr_1", vec![], Some("member")), &roles);
+        let line = member_line(&member("usr_1", vec![], Some("member")), &roles, None);
         assert!(line.contains("roles: (none)"));
+    }
+
+    #[test]
+    fn member_line_leads_with_the_name() {
+        let mut someone = member("usr_1", vec![], None);
+        let line = |someone: &GroupMember, known: Option<&str>| member_line(someone, &HashMap::new(), known.map(String::from));
+        assert!(line(&someone, None).starts_with("[*(name unknown)*]("));
+        assert!(line(&someone, Some("Cached")).starts_with("[Cached]("));
+        someone.user = serde_json::from_str(r#"{"id":"usr_1","displayName":"Given_name"}"#).unwrap();
+        assert!(line(&someone, Some("Cached")).starts_with(r"[Given\_name]("));
+        assert!(line(&someone, None).contains("`usr_1`"));
+    }
+
+    #[tokio::test]
+    async fn lists_are_read_past_the_first_hundred() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let list = |total: usize| {
+            let asked = &asked;
+            move |n: u32, skip: u32| {
+                asked.borrow_mut().push((n, skip));
+                let left = total.saturating_sub(skip as usize).min(n as usize);
+                async move { Ok(vec![GroupMember::default(); left]) }
+            }
+        };
+        assert_eq!(read_pages(250, list(1000)).await.unwrap().len(), 250);
+        assert_eq!(asked.take(), [(100, 0), (100, 100), (50, 200)]);
+        assert_eq!(read_pages(1000, list(130)).await.unwrap().len(), 130);
+        assert_eq!(asked.take(), [(100, 0), (100, 100)]);
+        assert_eq!(read_pages(25, list(0)).await.unwrap().len(), 0);
     }
 
     #[test]

@@ -72,15 +72,17 @@ pub fn prepare(archive: &Path, data_dir: &Path) -> Result<PathBuf> {
     let staging = staging_parent.join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir(&staging)?;
 
-    let result = extract_entries(archive, kind, &staging, &selected);
+    let result = extract_entries(archive, kind, &staging, &selected).and_then(|()| {
+        anyhow::ensure!(
+            crate::paths::settings_file_usable(&staging),
+            "the archive's Scarlet folder does not contain a readable, non-empty settings.json"
+        );
+        Ok(())
+    });
     if let Err(error) = result {
-        let _ = std::fs::remove_dir_all(&staging);
+        cleanup_staging(&staging, data_dir);
         return Err(error);
     }
-    anyhow::ensure!(
-        crate::paths::settings_file_usable(&staging),
-        "the archive's Scarlet folder does not contain a readable, non-empty settings.json"
-    );
     Ok(staging)
 }
 
@@ -149,22 +151,22 @@ fn recognized(relative: &[String]) -> bool {
 }
 
 fn find_root(entries: &[Entry]) -> Result<Vec<String>> {
+    // How many files each folder would have for the import, counted in one go:
+    // asking every folder about every file took minutes with enough of both.
+    let mut counts: HashMap<&[String], usize> = HashMap::new();
+    for entry in entries {
+        for depth in 1..=entry.parts.len().min(2) {
+            let (root, relative) = entry.parts.split_at(entry.parts.len() - depth);
+            if recognized(relative) {
+                *counts.entry(root).or_default() += 1;
+            }
+        }
+    }
     let mut candidates = entries
         .iter()
-        .filter(|entry| {
-            entry
-                .parts
-                .last()
-                .is_some_and(|part| part == "settings.json")
-        })
-        .map(|entry| {
-            let root = entry.parts[..entry.parts.len() - 1].to_vec();
-            let score = entries
-                .iter()
-                .filter(|candidate| candidate.parts.starts_with(&root))
-                .filter(|candidate| recognized(&candidate.parts[root.len()..]))
-                .count();
-            (score, root)
+        .filter_map(|entry| {
+            let (last, root) = entry.parts.split_last()?;
+            (last == "settings.json").then(|| (counts.get(root).copied().unwrap_or_default(), root.to_vec()))
         })
         .collect::<Vec<_>>();
     candidates.sort_by(|(score_a, root_a), (score_b, root_b)| {
@@ -239,17 +241,13 @@ fn list_entries(path: &Path, kind: Kind) -> Result<Vec<Entry>> {
             }
         }
         Kind::SevenZip => {
-            let mut archive = sevenz_rust::SevenZReader::open(path, sevenz_rust::Password::empty())
+            let archive = open_seven_zip(path)
                 .map_err(|error| anyhow::anyhow!("could not read 7Z archive: {error}"))?;
-            archive
-                .for_each_entries(|entry, _reader| {
-                    if !entry.is_directory() {
-                        push_entry(&mut entries, entry.name(), entry.size())
-                            .map_err(sevenz_rust::Error::io)?;
-                    }
-                    Ok(true)
-                })
-                .map_err(|error| anyhow::anyhow!("could not read 7Z archive: {error}"))?;
+            for entry in &archive.archive().files {
+                if !entry.is_directory() {
+                    push_entry(&mut entries, entry.name(), entry.size())?;
+                }
+            }
         }
         _ => {
             let reader = tar_reader(path, kind)?;
@@ -304,13 +302,12 @@ fn extract_entries(
             }
         }
         Kind::SevenZip => {
-            let mut archive = sevenz_rust::SevenZReader::open(path, sevenz_rust::Password::empty())
+            let mut archive = open_seven_zip(path)
                 .map_err(|error| anyhow::anyhow!("could not extract 7Z archive: {error}"))?;
             archive
                 .for_each_entries(|entry, reader| {
                     if let Some(relative) = selected.get(entry.name()) {
-                        write_limited(reader, &destination.join(relative), entry.size())
-                            .map_err(sevenz_rust::Error::io)?;
+                        write_limited(reader, &destination.join(relative), entry.size())?;
                     }
                     Ok(true)
                 })
@@ -356,6 +353,22 @@ fn write_limited(reader: &mut dyn Read, path: &Path, expected: u64) -> std::io::
     Ok(())
 }
 
+/// The most memory unpacking may take. An archive names its own figure, up
+/// to 4 GiB, and a damaged or made-up one can name any. 7-Zip's strongest
+/// setting asks for 256 MiB.
+const MAX_UNPACK_MEMORY_KB: usize = 512 * 1024;
+
+fn open_seven_zip(path: &Path) -> std::result::Result<sevenz_rust2::ArchiveReader<File>, sevenz_rust2::Error> {
+    let mut archive = sevenz_rust2::ArchiveReader::new_with_memory_limit(
+        File::open(path)?,
+        sevenz_rust2::Password::empty(),
+        MAX_UNPACK_MEMORY_KB,
+    )?;
+    // The limit is per decoder, and one per processor core adds up.
+    archive.set_thread_count(1);
+    Ok(archive)
+}
+
 fn tar_reader(path: &Path, kind: Kind) -> Result<Box<dyn Read>> {
     let file = File::open(path)?;
     let reader: Box<dyn Read> = match kind {
@@ -371,6 +384,57 @@ fn tar_reader(path: &Path, kind: Kind) -> Result<Box<dyn Read>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Scarlet/settings.json`, `watched_groups.json` and `usr/usr_1.json`,
+    /// packed by 7-Zip's own method.
+    const SEVEN_ZIP: &str =
+        "N3q8ryccAATY6JSnxAAAAAAAAAAWAAAAAAAAANu2FbsBABJ7ImEiOjF9CnsicSI6Mn0KW10KAOABPwClXQAAgTMHrg\
+         /Pbu6MB7DD2irXWGSss3jOVN2o0NmZypQBE+h+9V0j3KXzXY060T0B0hzArXHeX8+lRQaCZeZXELNLY7uKz4VDPQmZ\
+         nAVz8LZ/LgEMkNWF5jRRKOueVgJjqS6S3IUqMYgdq1/Ly+xdQjWlX0qvGEh60Ic+GeCRJuKwdZzhgg8as+aJyJ6CAd\
+         plsdrAClEF4Hr4DviuP/ZluxH0e8ocYwAAFwYXAQmArQAHCwEAASEhARgMgUAAAA==";
+
+    /// The reader used before this one ended the program over a damaged
+    /// archive; one wrong byte in this very file was enough, in 16 places.
+    /// Twenty thousand folders took eight seconds, all of it here.
+    #[test]
+    fn many_folders_are_no_slower_than_many_files() {
+        let mut entries = Vec::new();
+        for folder in 0..20_000 {
+            push_entry(&mut entries, &format!("backup/{folder}/settings.json"), 1).unwrap();
+        }
+        for file in ["staff_list.json", "usr/usr_1.json"] {
+            push_entry(&mut entries, &format!("backup/777/{file}"), 1).unwrap();
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(find_root(&entries).unwrap(), ["backup", "777"]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_damaged_7z_is_refused_not_fatal() {
+        use base64::Engine;
+        let good = base64::engine::general_purpose::STANDARD.decode(SEVEN_ZIP).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("Scarlet.7z");
+        std::fs::write(&archive, &good).unwrap();
+        let staged = prepare(&archive, dir.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(staged.join("settings.json")).unwrap().trim(), r#"{"a":1}"#);
+        assert!(staged.join("usr").join("usr_1.json").is_file());
+        cleanup_staging(&staged, dir.path());
+
+        let staging = dir.path().join(".legacy-import-staging");
+        for at in 0..good.len() {
+            for flip in [0x01, 0x80, 0xff] {
+                let mut damaged = good.clone();
+                damaged[at] ^= flip;
+                std::fs::write(&archive, &damaged).unwrap();
+                if let Ok(staged) = prepare(&archive, dir.path()) {
+                    cleanup_staging(&staged, dir.path());
+                }
+            }
+        }
+        assert!(!staging.exists(), "a refused archive leaves nothing behind");
+    }
 
     #[test]
     fn normalizer_rejects_traversal_and_windows_prefixes() {

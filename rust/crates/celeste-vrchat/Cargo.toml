@@ -23,6 +23,8 @@ thiserror.workspace = true
 base64.workspace = true
 hmac.workspace = true
 sha1.workspace = true
+# Names the field of an answer that could not be read; see `tolerant`.
+serde_path_to_error = "0.1"
 
 [dev-dependencies]
 wiremock = "0.6"

@@ -90,9 +90,29 @@ impl Ord for Version {
             (None, None) => std::cmp::Ordering::Equal,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (Some(_), None) => std::cmp::Ordering::Less,
-            (Some(mine), Some(theirs)) => mine.cmp(theirs),
+            (Some(mine), Some(theirs)) => label_parts(mine).cmp(&label_parts(theirs)),
         }
     }
+}
+
+/// A pre-release label in pieces that compare the way they read, so that
+/// `prerelease.10` comes after `prerelease.9`. A number comes before a word.
+fn label_parts(label: &str) -> Vec<(bool, u64, &str)> {
+    // What follows a `+` names a build, not a version.
+    let label = label.split('+').next().unwrap_or(label);
+    let mut parts = Vec::new();
+    let mut rest = label;
+    while let Some(first) = rest.chars().next() {
+        let number = first.is_ascii_digit();
+        let end = rest.find(|c: char| c.is_ascii_digit() != number).unwrap_or(rest.len());
+        let (part, after) = rest.split_at(end);
+        parts.push(match part.parse() {
+            Ok(value) if number => (false, value, ""),
+            _ => (true, 0, part),
+        });
+        rest = after;
+    }
+    parts
 }
 
 impl PartialOrd for Version {
@@ -122,6 +142,15 @@ mod tests {
         assert!(is_update("v0.11.0", "0.10.0"));
         assert!(is_update("0.10.1", "0.10.0"));
         assert!(is_update("v1.0.0", "0.99.99"));
+    }
+
+    #[test]
+    fn numbers_in_a_pre_release_are_numbers() {
+        assert!(is_update("1.0.0-prerelease.10", "1.0.0-prerelease.9"));
+        assert!(!is_update("1.0.0-prerelease.9", "1.0.0-prerelease.10"));
+        assert!(is_update("1.0.0-prerelease2", "1.0.0-prerelease"));
+        assert!(is_update("1.0.0-beta", "1.0.0-alpha.7"));
+        assert!(!is_update("1.0.0-beta+build2", "1.0.0-beta+build1"));
     }
 
     #[test]

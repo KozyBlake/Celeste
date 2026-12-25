@@ -1,6 +1,5 @@
 //! Port target: `ScarletVRChat`'s `ApiClient` setup and `login()`/`refresh()`/
-//! `auditQuery*` methods (3,367 lines total; only the auth flow and the
-//! group-audit-log endpoints are ported so far -- see PORTING.md).
+//! `auditQuery*` methods, and the calls the rest of Celeste makes.
 //!
 //! ## Scope decision: no generated API client
 //!
@@ -77,11 +76,25 @@ pub const PERMISSION_GROUP_INSTANCE_RESTRICTED_CREATE: &str = "group-instance-re
 pub const PERMISSION_GROUP_INSTANCE_AGE_GATED_CREATE: &str = "group-instance-age-gated-create";
 pub const PERMISSION_GROUP_INSTANCE_MODERATE: &str = "group-instance-moderate";
 
+/// An error answer as shown in the log and in Discord. During an outage
+/// VRChat sends a whole web page, which filled a message and the log with it
+/// at every try.
+fn short_answer(body: &str) -> String {
+    let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if body.is_empty() {
+        return "no further details".to_string();
+    }
+    if body.starts_with('<') {
+        return "a web page instead of an answer".to_string();
+    }
+    celeste_core::misc_utils::maybe_ellipsis(300, &body)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum VrChatError {
     #[error("HTTP request failed: {0}")]
     Request(#[from] reqwest::Error),
-    #[error("VRChat API returned HTTP {status}: {body}")]
+    #[error("VRChat API returned HTTP {status}: {}", short_answer(body))]
     Api { status: StatusCode, body: String },
     #[error("unexpected response shape: {0}")]
     UnexpectedShape(String),
@@ -328,7 +341,7 @@ impl VrChatClient {
     /// persisting. Expired cookies are dropped, matching Java's
     /// `removeStale` on save.
     pub fn export_cookies(&self) -> String {
-        let store = self.cookies.lock().expect("cookie store poisoned");
+        let store = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = String::new();
         for cookie in store.iter_unexpired() {
             // `cookie.to_string()` on a `cookie_store` cookie renders the
@@ -344,7 +357,7 @@ impl VrChatClient {
     /// client with no `auth` cookie can skip straight to a credential login
     /// instead of making a doomed request.
     pub fn has_session_cookie(&self) -> bool {
-        let store = self.cookies.lock().expect("cookie store poisoned");
+        let store = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
         let has_auth = store.iter_unexpired().any(|cookie| cookie.name() == "auth");
         has_auth
     }
@@ -467,7 +480,7 @@ impl VrChatClient {
                 return Ok(LoginOutcome::RequiresTwoFactor(methods));
             }
         }
-        let user: CurrentUser = serde_json::from_value(value)
+        let user: CurrentUser = crate::tolerant::read_value(value)
             .map_err(|e| VrChatError::UnexpectedShape(e.to_string()))?;
         Ok(LoginOutcome::LoggedIn(user))
     }
@@ -560,6 +573,13 @@ impl VrChatClient {
         Self::parse_response(response).await
     }
 
+    /// The time by VRChat's clock, or by this computer's until VRChat has
+    /// answered anything. A ban's end has to be measured by the clock its
+    /// start is.
+    pub fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.limiter.server_now()
+    }
+
     /// Port of Java's `auditQuery`: fetches every page and returns entries
     /// oldest-to-newest, which is the ordering its history commands expect.
     pub async fn query_group_audit_logs(
@@ -569,17 +589,20 @@ impl VrChatClient {
     ) -> Result<Vec<crate::models::GroupAuditLogEntry>, VrChatError> {
         const PAGE_SIZE: u32 = 100;
         let mut offset = 0;
+        let mut seen = std::collections::HashSet::new();
         let mut entries = Vec::new();
         loop {
             let page = self
                 .get_group_audit_logs_filtered(group_id, PAGE_SIZE, offset, filter)
                 .await?;
-            // An empty page ends the walk whatever `hasNext` claims: with
-            // nothing to add, asking again could only loop, at the rate
-            // limiter's full ten requests a second.
-            let empty = page.results.is_empty();
-            entries.extend(page.results);
-            if !page.has_next || empty {
+            // A page with nothing new ends the walk whatever `hasNext`
+            // claims, or leaves out: asking again could only loop, at the
+            // rate limiter's full ten requests a second. Something new in the
+            // log moves the rest along, and the next page then starts with
+            // what the last one ended with.
+            let before = entries.len();
+            entries.extend(page.results.into_iter().filter(|entry| seen.insert(entry.id.clone())));
+            if page.has_next == Some(false) || entries.len() == before {
                 break;
             }
             offset = offset.saturating_add(PAGE_SIZE);
@@ -594,10 +617,8 @@ impl VrChatClient {
         group_id: &str,
         filter: &GroupAuditLogFilter<'_>,
     ) -> Result<i64, VrChatError> {
-        Ok(self
-            .get_group_audit_logs_filtered(group_id, 0, 0, filter)
-            .await?
-            .total_count)
+        let page = self.get_group_audit_logs_filtered(group_id, 0, 0, filter).await?;
+        page.total_count.ok_or_else(|| VrChatError::UnexpectedShape("the audit log came without a count".to_string()))
     }
 
     /// `GET /groups/{groupId}/auditLogTypes`, the list of audit event
@@ -614,7 +635,6 @@ impl VrChatClient {
         Self::parse_response(response).await
     }
 
-    /// Port of `getUser(String userId)`: `GET /users/{userId}`.
     /// Port of `getUser(String userId)`, i.e. `getUser(userId,
     /// Long.MAX_VALUE)`: no cached entry is ever new enough, so this always
     /// fetches — but it still short-circuits on a known 404 and still
@@ -740,7 +760,10 @@ impl VrChatClient {
                 .get(self.url(&format!("/users/{user_id}/groups"))?)
                 .send_limited(&self.limiter)
                 .await?;
-            Self::parse_response(response).await
+            // One that can't be read stays in the list, without an id, so
+            // that whoever asks can tell something is missing.
+            let groups: Vec<Value> = Self::parse_response(response).await?;
+            Ok(groups.into_iter().map(|group| crate::tolerant::read_value(group).unwrap_or_default()).collect())
         }
         .await;
         crate::entity_cache::record(cache, user_id, &result);
@@ -1094,7 +1117,7 @@ impl VrChatClient {
         if value.is_null() {
             return Ok(None);
         }
-        serde_json::from_value(value)
+        crate::tolerant::read_value(value)
             .map(Some)
             .map_err(|e| VrChatError::UnexpectedShape(e.to_string()))
     }
@@ -1663,16 +1686,12 @@ impl VrChatClient {
         Self::parse_response(request.send_limited(&self.limiter).await?).await
     }
 
-    /// Port of `checkUserHasVRChatPermission(GroupMember, GroupPermissions)`
-    /// plus the group-owner fallback from `checkSelfUserHasVRChatPermission`
-    /// (`this.currentUserId.equals(this.groupOwnerId)`). **Not ported**: the
-    /// `allGroupPermissions` live-event permission cache Java checks first —
-    /// that's a separate, not-yet-ported subsystem fed by gateway events;
-    /// this always does a fresh `get_group`/`get_group_member` fetch
-    /// instead, which is correct, just uncached (an extra round trip per
-    /// check rather than a cache hit).
     /// Port of `checkUserHasVRChatPermission`: does this *member* hold the
     /// permission through one of their group roles?
+    ///
+    /// Java first looks in `allGroupPermissions`, a cache kept up to date by
+    /// VRChat's live events, which Celeste doesn't receive. This always asks,
+    /// which is as correct and costs a request.
     ///
     /// **Group ownership is deliberately not a grant here.** Java's owner
     /// fallback lives only in `checkSelfUserHasVRChatPermission` — the check
@@ -1724,7 +1743,7 @@ impl VrChatClient {
         let Some(member) = self.get_group_member(group_id, user_id).await? else {
             return Ok(false);
         };
-        roles_grant_any(group.roles.as_deref(), &member.role_ids, permissions)
+        roles_grant_any(group.roles.as_deref(), member.role_ids.as_deref(), permissions)
             .map_err(VrChatError::UnexpectedShape)
     }
 
@@ -1745,17 +1764,8 @@ impl VrChatClient {
         let Some(member) = self.get_group_member(group_id, user_id).await? else {
             return Ok(false);
         };
-        let Some(roles) = &group.roles else {
-            return Ok(false);
-        };
-        Ok(roles
-            .iter()
-            .filter(|role| member.role_ids.contains(&role.id))
-            .any(|role| {
-                role.permissions
-                    .iter()
-                    .any(|p| p == PERMISSION_ALL || p == permission)
-            }))
+        roles_grant_any(group.roles.as_deref(), member.role_ids.as_deref(), &[permission])
+            .map_err(VrChatError::UnexpectedShape)
     }
 
     async fn parse_response<T: serde::de::DeserializeOwned>(
@@ -1766,7 +1776,7 @@ impl VrChatClient {
         if !status.is_success() {
             return Err(VrChatError::Api { status, body });
         }
-        serde_json::from_str(&body).map_err(|e| VrChatError::UnexpectedShape(e.to_string()))
+        crate::tolerant::read(&body).map_err(|e| VrChatError::UnexpectedShape(e.to_string()))
     }
 }
 
@@ -1812,8 +1822,6 @@ pub fn signed_out() -> bool {
     SIGNED_OUT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Unattended login that reports the two-factor case instead of swallowing
-/// it. See [`StoredLogin`].
 /// Encrypted-registry key Java's cookie jar uses for the primary account
 /// (`ScarletVRChatCookieJar`'s `domain + ".cookieStore"`, with domain
 /// `global`).
@@ -1926,6 +1934,8 @@ pub fn clear_session(settings: &celeste_core::settings::Settings) {
     registry_string_encrypted(settings.encrypted.clone(), COOKIE_STORE_KEY).clear();
 }
 
+/// Unattended login that reports the two-factor case instead of swallowing
+/// it. See [`StoredLogin`].
 pub async fn login_with_stored_credentials_detailed(
     settings: &celeste_core::settings::Settings,
 ) -> StoredLogin {
@@ -2061,48 +2071,50 @@ async fn login_with_stored_credentials_at(
 
 /// Whether the member's roles grant any of `permissions`.
 ///
-/// "No" needs every role the member holds to be described in the group
-/// response. A role the response leaves out could be the moderator role, so
-/// when nothing described grants the permission and something is missing,
-/// the answer is unknown -- an error -- rather than "no". The automatic ban
-/// treats an error as "could not check" and does not ban, which is the safe
-/// side: answering "no" here once made it ban someone whose rights simply
-/// had not been returned.
+/// "No" needs to know every role the member holds, and what each of them
+/// grants. What VRChat leaves out, or says in a way Celeste can't read, could
+/// be the moderator role, so then the answer is unknown -- an error -- rather
+/// than "no". The automatic ban treats an error as "could not check" and does
+/// not ban, which is the safe side: answering "no" here once made it ban
+/// someone whose rights simply had not been returned.
 fn roles_grant_any(
     group_roles: Option<&[crate::models::GroupRole]>,
-    member_role_ids: &[String],
+    member_role_ids: Option<&[String]>,
     permissions: &[&str],
 ) -> Result<bool, String> {
-    let described = group_roles.unwrap_or_default();
-    let granted = described
-        .iter()
-        .filter(|role| member_role_ids.contains(&role.id))
-        .any(|role| {
-            role.permissions
-                .iter()
-                .any(|held| held == PERMISSION_ALL || permissions.contains(&held.as_str()))
-        });
-    if granted {
+    let held = member_role_ids.ok_or("VRChat did not say which roles they have in a way Celeste can read")?;
+    let granted_by = |id: &String| {
+        let role = group_roles.unwrap_or_default().iter().find(|role| role.id == *id)?;
+        role.permissions.as_deref()
+    };
+    let grants = |granted: &String| granted == PERMISSION_ALL || permissions.contains(&granted.as_str());
+    if held.iter().filter_map(granted_by).flatten().any(grants) {
         return Ok(true);
     }
-    let unresolved: Vec<&str> = member_role_ids
-        .iter()
-        .filter(|id| !described.iter().any(|role| &role.id == *id))
-        .map(String::as_str)
-        .collect();
-    if unresolved.is_empty() {
+    let unknown: Vec<&str> = held.iter().filter(|id| granted_by(id).is_none()).map(String::as_str).collect();
+    if unknown.is_empty() {
         Ok(false)
     } else {
-        Err(format!(
-            "the group response did not describe the member's role(s) {}",
-            unresolved.join(", ")
-        ))
+        Err(format!("VRChat did not say what the member's role(s) {} allow", unknown.join(", ")))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_page_is_not_shown_in_full() {
+        let shown = |body: &str| {
+            VrChatError::Api { status: StatusCode::BAD_GATEWAY, body: body.to_string() }.to_string()
+        };
+        assert_eq!(
+            shown("<!DOCTYPE html>\n<html>lots"),
+            "VRChat API returned HTTP 502 Bad Gateway: a web page instead of an answer"
+        );
+        assert!(shown("{\"error\":\n \"no\"}").ends_with("{\"error\": \"no\"}"));
+        assert!(shown(&"x".repeat(5000)).chars().count() < 400);
+    }
 
     #[test]
     fn an_id_can_never_leave_its_place_in_the_path() {
@@ -2160,12 +2172,6 @@ mod tests {
             .contains("twoFactorAuth=2fa-token"));
     }
 
-    /// Pins the user endpoint's real response shape, including the two
-    /// fields the join checks depend on. `date_joined` is snake_case on the
-    /// wire while everything else on User is camelCase — getting that wrong
-    /// deserializes to `None` and silently disables the new-account
-    /// advisory rather than failing, which is exactly the kind of bug a
-    /// mock-server test catches and a compile does not.
     /// A temp directory for one test's caches. Tests must not share a
     /// caches root, and must not use the process-wide `entity_cache::install`
     /// (a `OnceLock` — the first test to touch it would decide for all).
@@ -2298,6 +2304,12 @@ mod tests {
         drop(server);
     }
 
+    /// Pins the user endpoint's real response shape, including the two
+    /// fields the join checks depend on. `date_joined` is snake_case on the
+    /// wire while everything else on User is camelCase — getting that wrong
+    /// deserializes to `None` and silently disables the new-account
+    /// advisory rather than failing, which is exactly the kind of bug a
+    /// mock-server test catches and a compile does not.
     #[tokio::test]
     async fn get_user_reads_date_joined_pronouns_and_tags() {
         let server = MockServer::start().await;
@@ -2322,7 +2334,49 @@ mod tests {
         );
         assert_eq!(user.pronouns.as_deref(), Some("she/her"));
         assert_eq!(user.age_verification_status.as_deref(), Some("18+"));
-        assert_eq!(user.tags, vec!["system_trust_basic".to_string()]);
+        assert_eq!(user.tags, Some(vec!["system_trust_basic".to_string()]));
+    }
+
+    /// VRChat answering every page with the first, or never saying which one
+    /// is the last, kept Celeste asking for ever.
+    #[tokio::test]
+    async fn reading_the_audit_log_always_ends() {
+        let entry = |id: &str| serde_json::json!({"id": id, "groupId": "grp_1", "createdAt": "2026-01-01T00:00:00Z", "eventType": "x"});
+        for (more, pages) in [(serde_json::Value::Null, 2), (serde_json::json!(true), 2), (serde_json::json!(false), 1)] {
+            let server = MockServer::start().await;
+            let answer = serde_json::json!({"results": [entry("a"), entry("b")], "totalCount": 2, "hasNext": more});
+            Mock::given(path("/groups/grp_1/auditLogs"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .expect(pages)
+                .mount(&server)
+                .await;
+            let client = VrChatClient::with_base_url(&server.uri()).unwrap();
+            let entries = client.query_group_audit_logs("grp_1", &GroupAuditLogFilter::between(client.now(), client.now())).await.unwrap();
+            assert_eq!(entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["a", "b"], "each once");
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_group_that_cannot_be_read_stays_in_the_list() {
+        let server = MockServer::start().await;
+        let groups = serde_json::json!([{"groupId": "grp_1"}, {"groupId": {"id": "grp_2"}}, "grp_3"]);
+        Mock::given(path("/users/usr_1/groups")).respond_with(ResponseTemplate::new(200).set_body_json(groups)).mount(&server).await;
+        let client = VrChatClient::with_base_url(&server.uri()).unwrap();
+        let ids: Vec<_> = client.get_user_groups("usr_1").await.unwrap().into_iter().map(|group| group.group_id).collect();
+        assert_eq!(ids, [Some("grp_1".to_string()), None, None]);
+    }
+
+    #[tokio::test]
+    async fn the_time_is_vrchats_once_it_has_answered() {
+        let server = MockServer::start().await;
+        let ahead = chrono::Utc::now() + chrono::Duration::hours(5);
+        let answer = ResponseTemplate::new(200).insert_header("date", ahead.format("%a, %d %b %Y %H:%M:%S GMT").to_string().as_str()).set_body_json(serde_json::json!([]));
+        Mock::given(path("/users/usr_1/groups")).respond_with(answer).mount(&server).await;
+        let client = VrChatClient::with_base_url(&server.uri()).unwrap();
+        assert!((client.now() - chrono::Utc::now()).num_seconds().abs() <= 1);
+        client.get_user_groups("usr_1").await.unwrap();
+        assert!((client.now() - ahead).num_seconds().abs() <= 2, "{}", client.now());
     }
 
     #[tokio::test]
@@ -2688,8 +2742,8 @@ mod tests {
 
         let client = VrChatClient::with_base_url(&server.uri()).unwrap();
         let page = client.get_group_audit_logs("grp_1", 50, 0).await.unwrap();
-        assert_eq!(page.total_count, 1);
-        assert!(!page.has_next);
+        assert_eq!(page.total_count, Some(1));
+        assert_eq!(page.has_next, Some(false));
         assert_eq!(page.results[0].event_type, "group.instance.kick");
     }
 
@@ -2849,7 +2903,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(member.role_ids, vec!["grol_1".to_string()]);
+        assert_eq!(member.role_ids, Some(vec!["grol_1".to_string()]));
     }
 
     #[tokio::test]
@@ -3749,17 +3803,22 @@ mod tests {
             group_id: None,
             name: id.to_string(),
             description: None,
-            permissions: permissions.iter().map(|p| p.to_string()).collect(),
+            permissions: Some(permissions.iter().map(|p| p.to_string()).collect()),
             ..serde_json::from_str::<crate::models::GroupRole>(r#"{"id":"x","name":"x"}"#).unwrap()
         };
         let moderator = ["group-bans-manage"];
         let held = vec!["grol_mod".to_string()];
         // Roles missing from the response entirely, or this role missing.
-        assert!(super::roles_grant_any(None, &held, &moderator).is_err());
-        assert!(super::roles_grant_any(Some(&[role("grol_other", &[])]), &held, &moderator).is_err());
+        let held = Some(held.as_slice());
+        assert!(super::roles_grant_any(None, held, &moderator).is_err());
+        assert!(super::roles_grant_any(Some(&[role("grol_other", &[])]), held, &moderator).is_err());
+        // Which roles they have, or what theirs allows, left out.
+        assert!(super::roles_grant_any(Some(&[role("grol_mod", &[])]), None, &moderator).is_err());
+        let silent = crate::models::GroupRole { permissions: None, ..role("grol_mod", &[]) };
+        assert!(super::roles_grant_any(Some(&[silent]), held, &moderator).is_err());
         // Described and granting, described and not granting, no roles at all.
-        assert_eq!(super::roles_grant_any(Some(&[role("grol_mod", &["group-bans-manage"])]), &held, &moderator), Ok(true));
-        assert_eq!(super::roles_grant_any(Some(&[role("grol_mod", &["group-galleries-manage"])]), &held, &moderator), Ok(false));
-        assert_eq!(super::roles_grant_any(None, &[], &moderator), Ok(false));
+        assert_eq!(super::roles_grant_any(Some(&[role("grol_mod", &["group-bans-manage"])]), held, &moderator), Ok(true));
+        assert_eq!(super::roles_grant_any(Some(&[role("grol_mod", &["group-galleries-manage"])]), held, &moderator), Ok(false));
+        assert_eq!(super::roles_grant_any(None, Some(&[]), &moderator), Ok(false));
     }
 }
